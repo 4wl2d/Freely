@@ -182,10 +182,17 @@ if [[ "$mode" == --ci-unsigned ]]; then
     codesign --force --options runtime "${signing[@]}" --entitlements "$PROJECT_ROOT/Resources/Freely.entitlements" "$item"
   done
   codesign --verify --deep --strict "$app"
-  if rejection="$(check_plan_helpers "$app/$plan_host" 2>&1)" || [[ "$rejection" != *PermissionDenied* ]]; then
-    die 'Expected explicit rejection of a replaced ChatGPT helper.'
-  fi
-  printf '%s\n' 'Rejected a mismatched ChatGPT helper in a valid ad hoc bundle.'
+  expect_plan_rejection() {
+    local rejection
+    if rejection="$(check_plan_helpers "$app/$plan_host" 2>&1)" || [[ "$rejection" != *PermissionDenied* ]]; then
+      die "Expected explicit rejection of a $1 ChatGPT helper."
+    fi
+    printf 'Rejected a %s ChatGPT helper.\n' "$1"
+  }
+  expect_plan_rejection mismatched
+  # A missing executable needs the same reinstall guidance in the panel.
+  mv "$session" "$staging/FreelySession.app"
+  expect_plan_rejection missing
 fi
 cmp "$freely_macos_model_manifest" "$mounted_app/Contents/Resources/model-manifest.json"
 if [[ "$mode" == --notarize ]]; then

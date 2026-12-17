@@ -180,7 +180,7 @@ fn installed_child(relative_path: &str) -> io::Result<PathBuf> {
         return Err(denied());
     }
     let expected = helpers.join(relative_path);
-    if expected.canonicalize()? != expected {
+    if expected.canonicalize().map_err(|_| denied())? != expected {
         return Err(denied());
     }
     Ok(expected)
