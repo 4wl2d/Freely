@@ -90,9 +90,13 @@ namespace Freely.InstalledTests
 
         private static void MeasureDesktop(IntPtr window, Rectangle bounds, PrivacySample sample)
         {
-            // A split black/white underlay proves actual omission, as opposed to a blank
-            // rectangle, a failed read or a hidden window. Neither half can activate.
+            // A two-tone underlay distinguishes omission from a blank rectangle,
+            // a failed read or a hidden window. Neither half can activate.
             const uint blackRect = 4, whiteRect = 6;
+            // STATIC paints these styles using the current window frame and
+            // background colors, which need not be pure black and white.
+            Color dark = SystemColor(6), light = SystemColor(5);
+            if (Near(dark, light)) { sample.Desktop = "indistinctMarker"; return; }
             int half = Math.Min(256, bounds.Width / 2 - 12);
             int height = Math.Min(160, bounds.Height - 24);
             var origin = new Point(bounds.Width / 2 - half, (bounds.Height - height) / 2);
@@ -101,6 +105,14 @@ namespace Freely.InstalledTests
             IntPtr left = IntPtr.Zero, right = IntPtr.Zero;
             try
             {
+                // Only the pinned test window on a disposable hosted desktop.
+                // Bring it above other windows without changing focus or size.
+                const uint noSizeMoveOrActivate = 0x13;
+                if (!SetWindowPos(window, IntPtr.Zero, 0, 0, 0, 0, noSizeMoveOrActivate))
+                {
+                    sample.Desktop = "placementUnavailable";
+                    return;
+                }
                 left = PlaceUnderlay(window, area.X, area.Y, half, height, blackRect);
                 right = PlaceUnderlay(window, area.X + half, area.Y, half, height, whiteRect);
                 Thread.Sleep(100);
@@ -131,14 +143,12 @@ namespace Freely.InstalledTests
                         for (int column = 1; column < 32; column += 2)
                         {
                             Color pixel = image.GetPixel(area.Width * column / 32, area.Height * row / 16);
-                            int expected = column < 16 ? 0 : 255;
                             sample.Samples++;
-                            if (Math.Abs(pixel.R - expected) <= 8 && Math.Abs(pixel.G - expected) <= 8 &&
-                                Math.Abs(pixel.B - expected) <= 8) sample.BackgroundMatches++;
+                            if (Near(pixel, column < 16 ? dark : light)) sample.BackgroundMatches++;
                         }
                     }
-                    sample.Desktop = HasContent(image) ? "detail" :
-                        (sample.BackgroundMatches == sample.Samples ? "underlay" : "noDetail");
+                    sample.Desktop = sample.BackgroundMatches == sample.Samples ? "underlay" :
+                        (HasContent(image) ? "detail" : "noDetail");
                 }
             }
             finally
@@ -148,13 +158,35 @@ namespace Freely.InstalledTests
             }
         }
 
+        private static Color SystemColor(int index)
+        {
+            uint color = GetSysColor(index);
+            return Color.FromArgb((byte)color, (byte)(color >> 8), (byte)(color >> 16));
+        }
+
+        private static bool Near(Color a, Color b) => Math.Abs(a.R - b.R) <= 8 &&
+            Math.Abs(a.G - b.G) <= 8 && Math.Abs(a.B - b.B) <= 8;
+
         private static bool Unobscured(IntPtr window, Rectangle area)
         {
-            const uint root = 2;
-            foreach (int x in new[] { area.Left, area.Left + area.Width / 2, area.Right - 1 })
-                foreach (int y in new[] { area.Top, area.Top + area.Height / 2, area.Bottom - 1 })
-                    if (GetAncestor(WindowFromPoint(new Point(x, y)), root) != window) return false;
-            return true;
+            // A hosted desktop can have no input surface for WindowFromPoint.
+            // Verify the entire sampled rectangle and the actual stacking order
+            // before and after the read. Never record or return desktop pixels.
+            if (!GetWindowRect(window, out Rect target) ||
+                !Rectangle.FromLTRB(target.Left, target.Top, target.Right, target.Bottom).Contains(area))
+                return false;
+            const uint previous = 3; // GW_HWNDPREV
+            IntPtr above = window;
+            for (int i = 0; i < 256; i++)
+            {
+                above = GetWindow(above, previous);
+                if (above == IntPtr.Zero) return true;
+                if (!IsWindowVisible(above)) continue;
+                if (!GetWindowRect(above, out Rect frame) ||
+                    Rectangle.FromLTRB(frame.Left, frame.Top, frame.Right, frame.Bottom).IntersectsWith(area))
+                    return false;
+            }
+            return false;
         }
 
         private static IntPtr PlaceUnderlay(IntPtr window, int x, int y, int width, int height, uint style)
@@ -310,9 +342,11 @@ namespace Freely.InstalledTests
         [DllImport("user32.dll")]
         private static extern bool ClientToScreen(IntPtr window, ref Point location);
         [DllImport("user32.dll")]
-        private static extern IntPtr WindowFromPoint(Point location);
+        private static extern IntPtr GetWindow(IntPtr window, uint command);
         [DllImport("user32.dll")]
-        private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+        private static extern bool GetWindowRect(IntPtr window, out Rect bounds);
+        [DllImport("user32.dll")]
+        private static extern uint GetSysColor(int index);
         [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern IntPtr CreateWindowExW(uint extended, string type, string title, uint style,
             int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);

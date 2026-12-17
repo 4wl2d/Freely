@@ -316,6 +316,10 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
             throw 'The installed meeting lost its original window or session while switching privacy.'
         }
         Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-recovering' $proof
+        $proof.privacy.printWindowTransition = @(
+            $proof.privacy.before.PrintWindowClient, $proof.privacy.enabled.PrintWindowClient,
+            $proof.privacy.restored.PrintWindowClient
+        ) -join '/'
         $proof.privacy.status = Confirm-FreelyHostedPrivacy $proof.privacy
         Write-Host "Installed privacy evidence: $($proof.privacy | ConvertTo-Json -Depth 4 -Compress)"
 

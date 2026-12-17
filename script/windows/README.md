@@ -53,6 +53,14 @@ The panel closes before the test replaces the source with an unavailable app.
 Only that separate launch attempts a meeting. This verifies navigation,
 consent and recovery without recording audio or validating a live provider.
 
+The installed meeting test switches screen privacy off, on and back off
+while retaining the same window and session process. The owned-meeting JSON
+records the Windows affinity and two independent pixel checks. A desktop
+result of `excluded` requires the two-tone background to replace the panel
+between visible control frames. A blank or unavailable desktop cannot prove
+omission. `printWindowTransition` reports detail in the direct client render
+separately. Neither result covers every recorder or a physical recipient.
+
 [Hosted surface capture](Capture-HostedSurfaces.ps1) saves a PNG and JSON
 receipt for each `guide-*` page. These read-only GPUI windows use a synthetic
 device list and model state. Their controls are disabled and each frame is
