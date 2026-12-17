@@ -818,16 +818,21 @@ class Journey:
         x = int(bounds["X"] + bounds["Width"] / 2)
         y = int(bounds["Y"]) + 11
 
-        def floating_windows():
-            return [w for w in probe("windows")["windows"] if w["pid"] == self.panel and w["layer"] == 3]
+        def guide_windows():
+            # AppKit may add a temporary, panel-sized window for its order-out
+            # animation. Only the two thin strips are alignment guides.
+            return [w for w in probe("windows")["windows"]
+                    if w["pid"] == self.panel and w["layer"] == 3
+                    and min(w["bounds"]["Width"], w["bounds"]["Height"]) <= 8]
 
         probe("drag-start", x, y)
         try:
             probe("drag-move", x + 40, y)
-            wait("Missing guides before Settings", lambda: len(floating_windows()) == 3)
+            wait("Missing guides before Settings", lambda: len(guide_windows()) == 2)
             self.menu("Settings…")
             self.control("panel-opacity-current")
-            require(not floating_windows(), "Settings left alignment guides behind")
+            remaining = guide_windows()
+            require(not remaining, f"Settings left alignment guides behind: {remaining}")
             self.record("settings-interrupted-drag")
         finally:
             probe("drag-end", x + 40, y)
