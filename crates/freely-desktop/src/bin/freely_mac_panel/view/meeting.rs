@@ -43,7 +43,10 @@ impl PanelView {
         }
         let screen_open = self.screen_picker.is_open();
         let controls = self.meeting_controls(language, width, accessibility, cx);
-        let tabs = self.meeting_tabs(language, accessibility, cx);
+        let narrow = self.narrow_header(width);
+        let answer_open = matches!(self.route, Route::Answer) && !screen_open;
+        let notice_after_answer = narrow && answer_open;
+        let tabs = self.meeting_tabs(language, narrow, accessibility, cx);
         let scroll = if screen_open {
             &self.screen_picker.scroll
         } else {
@@ -58,7 +61,7 @@ impl PanelView {
             .flex()
             .flex_col()
             .gap_2()
-            .p_3()
+            .when_else(narrow, |body| body.p(px(8.)), |body| body.p_3())
             .bg(colors().card())
             .rounded_lg()
             .when(scroll_controls, |body| body.flex_none())
@@ -95,12 +98,12 @@ impl PanelView {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .gap(px(PANEL_GAP))
+            .gap(px(if narrow { 6.0 } else { PANEL_GAP }))
             .when(scroll_controls, |content| {
                 content.overflow_y_scroll().track_scroll(scroll)
             })
             .child(controls)
-            .when(self.capture_privacy, |row| {
+            .when(self.capture_privacy && !notice_after_answer, |row| {
                 row.child(self.privacy_notice(accessibility, false))
             })
             .child(tabs)
@@ -132,7 +135,14 @@ impl PanelView {
                         .child(error.to_string()),
                 )
             })
-            .child(body);
+            .child(body)
+            .when(self.capture_privacy && notice_after_answer, |row| {
+                row.child(self.privacy_notice(accessibility, false))
+            })
+            .when(
+                narrow && answer_open && self.narrow_audio_below_answer(language),
+                |row| row.child(audio_sources(self, language, accessibility, cx)),
+            );
         panel
             .when(!self.session.transcription_only, |panel| {
                 panel.child(self.composer(language, accessibility, cx))
@@ -213,7 +223,7 @@ impl PanelView {
                 MeetingAudioAction::Resume,
                 text(language, "Resume", "Продолжить"),
             )
-        } else if self.compact_meeting {
+        } else if self.compact_meeting || self.uses_large_text() {
             (MeetingAudioAction::Pause, text(language, "Pause", "Пауза"))
         } else {
             (
@@ -262,7 +272,12 @@ impl PanelView {
         let has_actions = self.header_has_actions(width);
         let audio =
             self.session_running && self.preparation.is_some() && !self.screen_picker.is_open();
+        if narrow_header && self.preparation.is_some() && self.session_running {
+            return self.narrow_session_controls(language, accessibility, cx);
+        }
         let inline = has_actions
+            && !self.waiting_for_call()
+            && super::audio::audio_recovery(&self.session, language).is_none()
             && self
                 .meeting_audio_control(MeetingAudioAction::RevokeCloudSpeech)
                 .is_none();
@@ -271,38 +286,9 @@ impl PanelView {
             .items_center()
             .flex_wrap()
             .gap_2()
-            .when(narrow_header && self.session_running, |row| {
-                let timer = super::audio::meeting_timer(self.session.elapsed_seconds);
-                row.child(
-                    div()
-                        .relative()
-                        .text_sm()
-                        .when_some(accessibility, |view, frame| {
-                            view.child(frame.marker(
-                                Target::MeetingTimer,
-                                tr("Elapsed time", "Время встречи").into(),
-                                Some(timer.clone()),
-                            ))
-                        })
-                        .child(timer),
-                )
-            })
             .children(self.pause_control(language, accessibility, cx))
             .when(!has_actions && self.can_show_actions(), |row| {
                 row.child(self.actions_button(accessibility, cx))
-            })
-            .when(narrow_header && self.can_collapse_meeting(), |row| {
-                row.child(
-                    self.meeting_panel_control(
-                        "collapse-meeting",
-                        tr("Collapse", "Свернуть"),
-                        MeetingPanelControl::Collapse,
-                        accessibility,
-                        cx,
-                    )
-                    .text_sm()
-                    .px_2(),
-                )
             })
             .when_some(
                 self.meeting_audio_control(MeetingAudioAction::RevokeCloudSpeech),
@@ -354,9 +340,66 @@ impl PanelView {
             })
     }
 
+    // Moving the normal source meters below an answer keeps its first line
+    // visible. Keep the transcript last so following the latest line works.
+    fn narrow_audio_below_answer(&self, language: MeetingLanguage) -> bool {
+        self.session_running
+            && self.preparation.is_some()
+            && super::audio::audio_recovery(&self.session, language).is_none()
+    }
+
+    // At large text sizes keep the frequent commands in one row. Individual
+    // sources and secondary answer tools remain in Actions, but recovery,
+    // revocation, stop and retry must never depend on opening a menu.
+    fn narrow_session_controls(
+        &self,
+        language: MeetingLanguage,
+        frame: Option<&AccessibilityFrame>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let show_sources = !self.screen_picker.is_open()
+            && (matches!(self.route, Route::Transcript)
+                || !self.narrow_audio_below_answer(language));
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .items_center()
+                    .children(self.pause_control(language, frame, cx))
+                    .when(self.can_quick_actions(), |row| {
+                        row.child(self.hint_button(language, frame))
+                    })
+                    .when(self.can_show_actions(), |row| {
+                        row.child(self.actions_button(frame, cx))
+                    })
+                    .when_some(
+                        self.meeting_audio_control(MeetingAudioAction::RevokeCloudSpeech),
+                        |row, control| {
+                            row.child(self.meeting_panel_control(
+                                "speech-revoke",
+                                text(language, "Stop sending audio", "Остановить передачу аудио"),
+                                MeetingPanelControl::Audio(control),
+                                frame,
+                                cx,
+                            ))
+                        },
+                    ),
+            )
+            .when(show_sources, |row| {
+                row.child(audio_sources(self, language, frame, cx))
+            })
+    }
+
     fn meeting_tabs(
         &self,
         language: MeetingLanguage,
+        narrow: bool,
         accessibility: Option<&AccessibilityFrame>,
         cx: &Context<Self>,
     ) -> Div {
@@ -387,7 +430,11 @@ impl PanelView {
             ))
             .child(div().flex_1())
             .when(
-                matches!(self.route, Route::Transcript) && !screen_open,
+                narrow && self.session_running && self.preparation.is_some(),
+                |tabs| tabs.child(self.end_button(language, accessibility, cx)),
+            )
+            .when(
+                matches!(self.route, Route::Transcript) && !screen_open && !narrow,
                 |tabs| {
                     tabs.child(self.meeting_panel_control(
                         "jump-to-latest",
@@ -407,11 +454,12 @@ impl PanelView {
                     cx,
                 ))
             })
-            .when(self.uses_large_text() && self.can_quick_actions(), |tabs| {
-                tabs.child(self.hint_button(language, accessibility))
-            })
+            .when(
+                !narrow && self.uses_large_text() && self.can_quick_actions(),
+                |tabs| tabs.child(self.hint_button(language, accessibility)),
+            )
             .when_some(
-                self.answer_controls(language, accessibility, cx),
+                self.answer_controls(language, narrow, accessibility, cx),
                 |tabs, controls| tabs.child(controls),
             )
             .when(
@@ -538,6 +586,7 @@ impl PanelView {
     fn answer_controls(
         &self,
         language: MeetingLanguage,
+        narrow: bool,
         accessibility: Option<&AccessibilityFrame>,
         cx: &Context<Self>,
     ) -> Option<Div> {
@@ -554,7 +603,9 @@ impl PanelView {
         let mut displayed = AnswerAction::ALL
             .into_iter()
             // Keep clearing out of the row of non-destructive answer tools.
-            .filter(|action| *action != AnswerAction::Clear)
+            .filter(|action| {
+                *action != AnswerAction::Clear && (!narrow || *action == AnswerAction::Unfreeze)
+            })
             .filter_map(|action| {
                 let control = self.answer_control(action)?;
                 let (english, russian) = action.name();
@@ -625,6 +676,12 @@ impl PanelView {
             _ => false,
         };
         let caption = match control {
+            MeetingPanelControl::Actions if self.uses_large_text() => {
+                text(self.settings_language(), "Actions", "Действия")
+            }
+            MeetingPanelControl::SetCapturePrivacy(false) if self.uses_large_text() => {
+                text(self.settings_language(), "Privacy on ⚠︎", "Защита вкл. ⚠︎")
+            }
             // The source and live activity are adjacent. Keep the full
             // command in VoiceOver and the searchable menu.
             MeetingPanelControl::Audio(control)
@@ -640,7 +697,7 @@ impl PanelView {
             MeetingPanelControl::UnlockPosition if self.uses_large_text() => {
                 text(self.settings_language(), label, "Разблокировать")
             }
-            MeetingPanelControl::End if self.compact_meeting => {
+            MeetingPanelControl::End if self.compact_meeting || self.uses_large_text() => {
                 text(self.settings_language(), "End…", "Завершить…")
             }
             _ => label,
@@ -658,6 +715,9 @@ impl PanelView {
         };
         button
             .when(self.session_running, |button| button.text_sm().px_2())
+            .when(self.uses_large_text() && self.session_running, |button| {
+                button.px(px(8.0))
+            })
             .on_click(cx.listener(move |view, _, _, _| {
                 let _ = view.send.send(control.message());
             }))

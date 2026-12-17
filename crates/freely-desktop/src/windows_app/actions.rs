@@ -268,7 +268,7 @@ fn rows(
         )
         .group(Group::Interface),
     );
-    if live.has_answers {
+    if live.has_answers && !live.screen_control.blocks_questions() {
         rows.push(
             Row::new(
                 "Interface and shortcuts",

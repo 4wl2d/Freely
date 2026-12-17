@@ -41,7 +41,10 @@ pub enum Effect<T> {
 }
 
 impl<T: Copy> Menu<T> {
-    pub fn new(rows: Vec<Row<T>>, russian: bool) -> Self {
+    pub fn new(mut rows: Vec<Row<T>>, russian: bool) -> Self {
+        // Clearing an answer and ending a meeting share a separate final
+        // section. Keep all other groups and their keyboard order intact.
+        rows.sort_by_key(|row| row.group == Some(Group::End));
         let mut menu = Self {
             id: Uuid::new_v4(),
             selected: 0,
@@ -74,6 +77,20 @@ impl<T: Copy> Menu<T> {
             .extend(self.rows.iter().enumerate().filter_map(|(i, row)| {
                 ((show_unavailable || row.action.is_some()) && row.matches(&query)).then_some(i)
             }));
+        // A full command name takes precedence over matches assembled from
+        // aliases. For example, "Pause meeting audio" must target one source
+        // even though "Pause meeting" also has the search keyword "audio".
+        let exact = query.trim().trim_end_matches('…');
+        if !exact.is_empty() {
+            if let Some(position) = self.matches.iter().position(|&index| {
+                let (en, ru) = self.rows[index].name;
+                [en, ru]
+                    .iter()
+                    .any(|label| label.trim_end_matches('…').to_lowercase() == exact)
+            }) {
+                self.matches[..=position].rotate_right(1);
+            }
+        }
         self.selected = 0;
     }
 
@@ -217,12 +234,56 @@ mod tests {
     }
 
     #[test]
+    fn exact_source_names_win_over_meeting_aliases_in_both_languages() {
+        for query in ["Pause meeting audio", "ПРИОСТАНОВИТЬ ЗВУК ВСТРЕЧИ"] {
+            let mut menu = Menu::new(
+                vec![
+                    Row::new("Pause meeting", "Приостановить встречу", "audio звук", 1)
+                        .group(Group::Session),
+                    Row::new(
+                        "Pause meeting audio",
+                        "Приостановить звук встречи",
+                        "mute",
+                        2,
+                    )
+                    .group(Group::Audio),
+                ],
+                true,
+            );
+            menu.input(Input::Type(query.to_owned()));
+            assert!(menu
+                .selection_text()
+                .starts_with("Приостановить звук встречи"));
+            assert_eq!(menu.input(Input::Enter), Effect::Invoke(2));
+            menu.input(Input::Next);
+            // Only the English query also matches the whole-meeting alias.
+            // The Russian commands use different inflections of "meeting".
+            assert_eq!(
+                menu.input(Input::Enter),
+                Effect::Invoke(if query.is_ascii() { 1 } else { 2 })
+            );
+        }
+    }
+
+    #[test]
     fn clicks_cannot_activate_a_replaced_menu_or_a_filtered_out_action() {
         let mut menu = actions();
         assert_eq!(menu.input(Input::Click(actions().id, 1)), Effect::Stay);
         menu.input(Input::Type("microphone".into()));
         assert_eq!(menu.input(Input::Click(menu.id, 1)), Effect::Stay);
         assert_eq!(menu.input(Input::Click(menu.id, 0)), Effect::Invoke(1));
+    }
+
+    #[test]
+    fn the_last_two_commands_are_isolated_from_copy_and_other_routine_commands() {
+        let mut rows = Row::answer_commands(|action| Some(action.id()));
+        rows.push(Row::position(false, "position"));
+        rows.push(Row::new("End meeting…", "Завершить встречу…", "", "end").group(Group::End));
+        let mut menu = Menu::new(rows, false);
+        for expected in ["end", "answer-clear", "position"] {
+            menu.input(Input::Previous);
+            assert_eq!(menu.input(Input::Enter), Effect::Invoke(expected));
+        }
     }
 
     #[test]

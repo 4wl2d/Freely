@@ -124,7 +124,7 @@ impl PanelView {
     }
 
     pub(super) fn narrow_header(&self, width: Pixels) -> bool {
-        width < px(440.0 * f32::from(self.text_size.saved) / 100.0)
+        width < px(crate::appearance::NARROW_WIDTH * f32::from(self.text_size.saved) / 100.0)
     }
 
     pub(super) fn header_has_actions(&self, width: Pixels) -> bool {
@@ -173,7 +173,7 @@ impl PanelView {
                 MeetingLanguage::Russian => format!("Шаг {number} из {count}"),
             }
         } else if self.waiting_for_call() {
-            tr("Waiting for meeting audio", "Ожидание звука встречи").into()
+            tr("Waiting for audio", "Ждём звук").into()
         } else {
             meeting_status(&self.session, language)
         }
@@ -255,6 +255,7 @@ impl PanelView {
         let tight = unlock && width < px(480.0 * scale);
         let short_step = unlock && width < px(350.0 * scale);
         let narrow = self.narrow_header(width);
+        let timer_in_title = narrow && self.session_running;
         let gap = px(if self.session_running {
             6.0
         } else if tight {
@@ -296,7 +297,25 @@ impl PanelView {
                             Some(self.header_status(language, update, false)),
                         ))
                     })
-                    .child(self.header_status(language, header_update, short_step)),
+                    .when_else(
+                        timer_in_title,
+                        |title| {
+                            let timer = meeting_timer(self.session.elapsed_seconds);
+                            title
+                                .text_sm()
+                                .when_some(accessibility, |title, frame| {
+                                    title.child(frame.marker(
+                                        Target::MeetingTimer,
+                                        tr("Elapsed time", "Время встречи").into(),
+                                        Some(timer.clone()),
+                                    ))
+                                })
+                                .child(timer)
+                        },
+                        |title| {
+                            title.child(self.header_status(language, header_update, short_step))
+                        },
+                    ),
             )
             .when(self.can_drag(), |title| self.drag_header.mark(title));
         let controls = div()

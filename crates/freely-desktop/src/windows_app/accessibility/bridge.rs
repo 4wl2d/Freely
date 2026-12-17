@@ -157,7 +157,7 @@ impl Bridge {
             let mut published = self.published.borrow_mut();
             let show_choices = matches!(
                 scope,
-                Some(Scope::Meeting(_) | Scope::Setup(_) | Scope::Actions)
+                Some(Scope::Meeting(_) | Scope::Setup(_) | Scope::Actions | Scope::PrivacyOnly)
             );
             let changed = published.update(scope, samples);
             published.update_choices(if show_choices { choices } else { Vec::new() }) || changed

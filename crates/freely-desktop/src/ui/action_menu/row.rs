@@ -21,7 +21,7 @@ impl Group {
             Self::AI => ("AI and answers", "ИИ и ответы"),
             Self::Sharing => ("Screen and sharing", "Экран и показ"),
             Self::Interface => ("View and settings", "Вид и настройки"),
-            Self::End => ("End meeting", "Завершение встречи"),
+            Self::End => ("Finish", "Завершение"),
         }
     }
 }
@@ -84,7 +84,11 @@ impl<T> Row<T> {
                 )
             })
             .map(|action| Self {
-                group: Some(Group::AI),
+                group: Some(if action == AnswerAction::Clear {
+                    Group::End
+                } else {
+                    Group::AI
+                }),
                 name: action.name(),
                 search_text: Self::keywords(
                     action.name(),

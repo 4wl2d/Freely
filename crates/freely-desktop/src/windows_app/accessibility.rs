@@ -186,6 +186,7 @@ impl MeetingScope {
 #[derive(Clone, PartialEq)]
 enum Scope {
     Actions,
+    PrivacyOnly,
     Meeting(MeetingScope),
     Setup(Box<setup::Scope>),
     EndDialog(EndDialog),
@@ -309,6 +310,9 @@ impl Choice {
     fn allowed(&self, previous: &Scope, current: &Scope) -> bool {
         match (self, previous, current) {
             (Self::Menu(..), Scope::Actions, Scope::Actions) => true,
+            (Self::Privacy(_) | Self::RetryPrivacy(_), Scope::PrivacyOnly, Scope::PrivacyOnly) => {
+                true
+            }
             (Self::Privacy(_) | Self::RetryPrivacy(_), Scope::Setup(old), Scope::Setup(new)) => {
                 old == new
             }
@@ -567,7 +571,13 @@ impl SetupWindow {
             return Some(Scope::Actions);
         }
         let Some(live) = meeting else {
-            return setup::Scope::current(self, cx).map(|scope| Scope::Setup(Box::new(scope)));
+            // Some setup editors have their own input handling. Publish just
+            // the global privacy switch there, without authorizing setup edits.
+            return setup::Scope::current(self, cx)
+                .map(|scope| Scope::Setup(Box::new(scope)))
+                .or_else(|| {
+                    (!desktop.stopping && !self.native_dialog_open()).then_some(Scope::PrivacyOnly)
+                });
         };
         if live.saving {
             return None;

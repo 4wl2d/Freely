@@ -7,12 +7,28 @@ use crate::native::meeting_accessibility::{
 };
 use crate::native::COMPACT_DRAG_HEIGHT;
 use crate::view::text;
-use freely_mac_host::protocol::MeetingAudioAction;
+use freely_mac_host::protocol::{AudioSourceActivity, MeetingAudioAction, MeetingLanguage};
 use gpui::{div, prelude::*, px, rgb, Context, Div, Pixels};
+
+// Keep the full source descriptions on the accessibility element even when
+// both meters have to share the last line of the strip at 200% text size.
+fn brief_level(activity: AudioSourceActivity, language: MeetingLanguage) -> &'static str {
+    match activity {
+        AudioSourceActivity::Waiting | AudioSourceActivity::Starting => {
+            text(language, "Waiting", "Ждём")
+        }
+        AudioSourceActivity::NoAudio => text(language, "Silent", "Нет звука"),
+        AudioSourceActivity::Low => text(language, "Low", "Слабо"),
+        AudioSourceActivity::Medium => text(language, "Medium", "Средне"),
+        AudioSourceActivity::High => text(language, "High", "Громко"),
+        _ => audio_activity(activity, language),
+    }
+}
 
 impl PanelView {
     pub(super) fn render_compact_meeting(&self, width: Pixels, cx: &Context<Self>) -> Div {
-        let roomy = width >= px(620.0 * f32::from(self.text_size.saved) / 100.0);
+        let roomy = self.header_has_actions(width);
+        let stacked = self.narrow_header(width);
         let language = self.settings_language();
         let tr = |english, russian| text(language, english, russian);
         let accessibility = self.accessibility.clone().map(AccessibilityFrame::new);
@@ -39,6 +55,22 @@ impl PanelView {
             audio_activity(self.session.system_audio_activity, language)
         );
         let sources = format!("{microphone}. {system}");
+        let (microphone, system) = if !roomy || self.session.cloud_speech_active {
+            (
+                format!(
+                    "{} · {}",
+                    tr("Mic", "Микр."),
+                    brief_level(self.session.microphone_activity, language)
+                ),
+                format!(
+                    "{} · {}",
+                    tr("Audio", "Звук"),
+                    brief_level(self.session.system_audio_activity, language)
+                ),
+            )
+        } else {
+            (microphone, system)
+        };
         let frame = accessibility.as_ref();
         let header = div()
             .flex()
@@ -83,30 +115,53 @@ impl PanelView {
                     })
                     .child(status),
             )
-            .child(self.privacy_button(frame, cx))
-            .when(roomy && self.can_collapse_meeting(), |row| {
-                row.child(self.actions_button(frame, cx))
+            .child(self.privacy_button(frame, cx));
+        let expand = self.meeting_panel_control(
+            "compact-expand",
+            tr("Expand", "Развернуть"),
+            MeetingPanelControl::Expand,
+            frame,
+            cx,
+        );
+        let hide = self.meeting_panel_control(
+            "compact-hide",
+            tr("Hide", "Скрыть"),
+            MeetingPanelControl::Hide,
+            frame,
+            cx,
+        );
+        let end = self.end_button(language, frame, cx);
+        let levels = div()
+            .relative()
+            .text_sm()
+            .text_color(rgb(colors().muted))
+            .when_some(frame, |row, frame| {
+                row.child(frame.marker(
+                    Target::MeetingSources,
+                    tr("Audio sources", "Источники звука").into(),
+                    Some(sources),
+                ))
             })
-            .child(self.meeting_panel_control(
-                "compact-expand",
-                tr("Expand", "Развернуть"),
-                MeetingPanelControl::Expand,
-                frame,
-                cx,
-            ))
-            .child(self.meeting_panel_control(
-                "compact-hide",
-                tr("Hide", "Скрыть"),
-                MeetingPanelControl::Hide,
-                frame,
-                cx,
-            ));
-        let actions = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .flex_none()
-            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x_2()
+                    .child(microphone)
+                    .child(system),
+            )
+            .when(self.screen_picker.has_automatic(), |row| {
+                row.child(tr("Screen context active", "Контекст экрана включён"))
+            });
+        let row = || {
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .flex_none()
+                .gap(px(6.0))
+        };
+        let actions = row()
             .children(self.pause_control(language, frame, cx))
             .when(self.can_quick_actions(), |row| {
                 let (en, ru) = freely_desktop::quick_actions::HINT.label;
@@ -129,49 +184,50 @@ impl PanelView {
                         cx,
                     ))
                 },
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .pl_2()
-                    .relative()
-                    .text_sm()
-                    .text_color(rgb(colors().muted))
-                    .when_some(frame, |row, frame| {
-                        row.child(frame.marker(
-                            Target::MeetingSources,
-                            tr("Audio sources", "Источники звука").into(),
-                            Some(sources),
-                        ))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_x_2()
-                            .child(microphone)
-                            .child(system),
-                    )
-                    .when(self.screen_picker.has_automatic(), |row| {
-                        row.child(tr("Screen context active", "Контекст экрана включён"))
-                    }),
-            )
-            .child(self.end_button(language, frame, cx).ml_2());
-        panel_surface()
+            );
+        let panel = panel_surface()
             .gap(px(6.0))
-            .child(self.drag_grip(COMPACT_DRAG_HEIGHT))
-            .child(
-                div()
-                    .id("compact-meeting-content")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .gap(px(5.0))
-                    .child(header)
-                    .child(actions),
+            .child(self.drag_grip(COMPACT_DRAG_HEIGHT));
+        let body = div()
+            .id("compact-meeting-content")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap(px(5.0));
+        if stacked {
+            // Keep the privacy state stationary while the lower rows scroll.
+            // Never squeeze a multi-word source name between two buttons.
+            panel.child(header).child(
+                body.child(actions.when(self.can_collapse_meeting(), |row| {
+                    row.child(self.actions_button(frame, cx))
+                }))
+                .child(
+                    row()
+                        .child(expand)
+                        .child(hide)
+                        .child(div().flex_1())
+                        .child(end),
+                )
+                .child(levels.flex_none()),
             )
+        } else {
+            panel.child(
+                body.child(
+                    header
+                        .when(roomy && self.can_collapse_meeting(), |row| {
+                            row.child(self.actions_button(frame, cx))
+                        })
+                        .child(expand)
+                        .child(hide),
+                )
+                .child(
+                    actions
+                        .child(levels.flex_1().min_w_0().pl_2())
+                        .child(end.ml_2()),
+                ),
+            )
+        }
     }
 }

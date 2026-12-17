@@ -91,6 +91,7 @@ impl StatusItem {
         mtm: MainThreadMarker,
         title: &str,
         items: &'static [(&'static str, A)],
+        separate_last: bool,
         handle: impl Fn(A) + 'static,
     ) -> Self {
         let bar = NSStatusBar::systemStatusBar();
@@ -101,6 +102,9 @@ impl StatusItem {
             }
         }
         let (menu, target) = Self::menu(mtm, items, handle);
+        if separate_last && items.len() > 1 {
+            menu.insertItem_atIndex(&NSMenuItem::separatorItem(mtm), items.len() as isize - 1);
+        }
         item.setMenu(Some(&menu));
         let status = Self {
             bar,
@@ -119,7 +123,7 @@ impl StatusItem {
         if let Some(entry) = self
             .item
             .menu(self.target.mtm())
-            .and_then(|menu| menu.itemAtIndex(index as isize))
+            .and_then(|menu| menu.itemWithTag(index as isize))
         {
             entry.setTitle(&NSString::from_str(label));
             entry.setHidden(hidden);

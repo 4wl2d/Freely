@@ -508,7 +508,14 @@ impl NativePanel {
             }
             self.set_editor_visible(false);
             self.expanded_size.set(frame.size);
-            let height = COMPACT_HEIGHT * f64::from(text_size_percent) / 100.0;
+            let scale = f64::from(text_size_percent) / 100.0;
+            let height = if frame.size.width < f64::from(crate::appearance::NARROW_WIDTH) * scale {
+                // Three scaled control rows plus the audio readout. Leave
+                // enough room for the grip and insets at every text size.
+                72.0 + 113.0 * scale
+            } else {
+                COMPACT_HEIGHT * scale
+            };
             frame.size.height = height;
             height
         } else {

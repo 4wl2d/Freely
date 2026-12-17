@@ -31,6 +31,7 @@ impl Style {
             ink: self.ink,
             muted: self.muted,
             accent: self.accent,
+            danger: self.warning,
         }
     }
 

@@ -1,5 +1,5 @@
 //! GPUI composition only. Keyboard, mouse and accessibility all use Menu::input.
-use super::{Input, Menu};
+use super::{Group, Input, Menu};
 use gpui::{div, prelude::*, px, rgb, rgba, App, Div, MouseButton, Window};
 
 #[derive(Clone, Copy)]
@@ -8,6 +8,7 @@ pub struct Colors {
     pub ink: u32,
     pub muted: u32,
     pub accent: u32,
+    pub danger: u32,
 }
 
 impl<T: Copy> Menu<T> {
@@ -63,14 +64,21 @@ impl<T: Copy> Menu<T> {
             let row = &self.rows[index];
             let send = send.clone();
             let selected = position == self.selected;
+            let destructive = row.group == Some(Group::End);
+            let accent = if destructive {
+                colors.danger
+            } else {
+                colors.accent
+            };
             let item = div()
                 .id(("action-row", index))
                 .relative()
                 .rounded_md()
                 .px_3()
                 .py_1()
+                .when(destructive, |item| item.text_color(rgb(colors.danger)))
                 .when(selected, |item| {
-                    item.bg(rgb(colors.accent)).text_color(rgb(colors.panel))
+                    item.bg(rgb(accent)).text_color(rgb(colors.panel))
                 })
                 .child(div().child(self.label(row.name)))
                 .children(mark(id, index, self.label(row.name), row.action.is_some()))
@@ -85,7 +93,7 @@ impl<T: Copy> Menu<T> {
                 .when(row.action.is_some(), |item| {
                     item.cursor_pointer()
                         .when(!selected, |item| {
-                            item.hover(move |style| style.bg(rgba((colors.accent << 8) | 0x1c)))
+                            item.hover(move |style| style.bg(rgba((accent << 8) | 0x1c)))
                         })
                         .on_click(move |_, window, cx| send(Input::Click(id, index), window, cx))
                 });

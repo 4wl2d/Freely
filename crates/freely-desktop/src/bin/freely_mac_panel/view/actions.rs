@@ -42,6 +42,9 @@ impl Command {
             Self::Panel(MeetingPanelControl::SetCapturePrivacy(_)) => {
                 Target::CapturePrivacy.identifier()
             }
+            Self::Panel(MeetingPanelControl::Collapse) => Target::MeetingCollapse.identifier(),
+            Self::Panel(MeetingPanelControl::End) => Target::MeetingEnd.identifier(),
+            Self::Panel(MeetingPanelControl::JumpToLatest) => Target::JumpToLatest.identifier(),
             Self::Diagnostics => Target::DiagnosticsSave.identifier(),
             Self::Presentation => "freely-presentation",
             Self::Screen => "freely-screen-context",
@@ -391,7 +394,7 @@ impl PanelView {
             cx,
         )
         .text_sm()
-        .px_2()
+        .px(gpui::px(8.0))
     }
 
     pub(super) fn render_actions(&self, window: &Window) -> Option<Div> {
@@ -407,6 +410,7 @@ impl PanelView {
                 ink: colors.foreground,
                 muted: colors.muted,
                 accent: colors.focus,
+                danger: colors.danger,
             },
             move |input, _, _| {
                 let _ = send.send(Message::Actions(input));
@@ -444,6 +448,89 @@ impl PanelView {
 mod tests {
     use super::*;
     use freely_mac_host::protocol::{AudioSourceActivity, SessionSnapshot, SessionStatus};
+
+    fn invoke(view: &PanelView, query: &str) -> Option<Message> {
+        let mut menu = Menu::new(view.rows(), !query.is_ascii());
+        menu.input(Input::Type(query.to_owned()));
+        match menu.input(Input::Enter) {
+            Effect::Invoke(command) => Some(command.message()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn privacy_commands_are_independent_of_end_hide_and_the_meeting_language() {
+        let mut view = super::super::tests::active_panel(SessionSnapshot {
+            status: SessionStatus::Running,
+            diagnostics_session_id: Some(Uuid::new_v4().to_string()),
+            transcription_only: true,
+            ..Default::default()
+        });
+        assert!(matches!(
+            invoke(&view, "screen privacy"),
+            Some(Message::SetCapturePrivacy(true))
+        ));
+        view.capture_privacy = true;
+        view.select_route(Route::Transcript);
+        assert!(matches!(
+            invoke(&view, "Выключить защиту"),
+            Some(Message::SetCapturePrivacy(false))
+        ));
+        assert!(matches!(
+            invoke(&view, "Hide for display sharing"),
+            Some(Message::OpenMeetingPrivacy)
+        ));
+        assert!(matches!(
+            invoke(&view, "Next meeting language"),
+            Some(Message::OpenNextMeetingAnswerLanguage)
+        ));
+        assert!(matches!(
+            invoke(&view, "диагностику"),
+            Some(Message::ChooseDiagnostics(DiagnosticsOrigin::Primary))
+        ));
+        assert!(matches!(
+            invoke(&view, "End meeting"),
+            Some(Message::ConfirmEnd)
+        ));
+        assert!(invoke(&view, "Уточнить").is_none());
+        view.compact_meeting = true;
+        let pause = view
+            .meeting_audio_control(MeetingAudioAction::Pause)
+            .unwrap();
+        assert!(pause.compact);
+        view.compact_meeting = false;
+        assert!(view.meeting_audio_control(MeetingAudioAction::Pause) != Some(pause));
+    }
+
+    #[test]
+    fn keyboard_search_can_select_an_audio_source_or_the_answer_tab_by_name() {
+        let view = super::super::tests::active_panel(SessionSnapshot {
+            status: SessionStatus::Running,
+            diagnostics_session_id: Some(Uuid::new_v4().to_string()),
+            system_audio_activity: AudioSourceActivity::Low,
+            ..Default::default()
+        });
+        assert!(
+            matches!(invoke(&view, "Pause meeting audio"), Some(Message::MeetingAudio(control))
+            if control.action == MeetingAudioAction::PauseSource(MeetingAudioSource::SystemAudio))
+        );
+        assert!(matches!(
+            invoke(&view, "Answer"),
+            Some(Message::SelectRoute(Route::Answer))
+        ));
+        assert!(matches!(
+            invoke(&view, "Уточнить"),
+            Some(Message::Action(ShellAction::QuickAction {
+                action: MeetingQuickAction::Clarify
+            }))
+        ));
+        assert!(matches!(
+            invoke(&view, "Итоги"),
+            Some(Message::Action(ShellAction::QuickAction {
+                action: MeetingQuickAction::Summary
+            }))
+        ));
+    }
 
     #[test]
     fn meeting_action_menu_keeps_the_offered_source_and_retires_with_the_meeting() {

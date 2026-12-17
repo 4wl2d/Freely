@@ -167,9 +167,15 @@ impl SessionUi {
             } else {
                 TRAY_ITEMS
             };
-            *tray = Some(StatusItem::new(mtm, "Freely", actions, move |action| {
-                let _ = send.try_send(Input::Tray(action));
-            }));
+            *tray = Some(StatusItem::new(
+                mtm,
+                "Freely",
+                actions,
+                true,
+                move |action| {
+                    let _ = send.try_send(Input::Tray(action));
+                },
+            ));
         }
         self.applied.send_replace(Some(mode));
         Ok(())

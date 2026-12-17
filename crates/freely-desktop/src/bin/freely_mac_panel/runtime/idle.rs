@@ -63,7 +63,8 @@ pub(super) fn status_item(
             IdleMenuAction::Quit => Message::Quit,
         });
     };
-    let mut item = previous.unwrap_or_else(|| StatusItem::new(mtm, "Freely", menu, dispatch));
+    let mut item = previous
+        .unwrap_or_else(|| StatusItem::new(mtm, "Freely", menu, language.is_some(), dispatch));
     for (index, (label, action)) in menu.iter().enumerate() {
         let always_visible = matches!(
             action,

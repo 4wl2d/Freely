@@ -23,6 +23,7 @@ pub(super) const HEADER_HEIGHT: f32 = 26.0;
 pub(super) const EDITOR_HEIGHT: f64 = 62.0;
 // A fixed-width column beside the native editor stays clear of its scroller.
 pub(super) const QUESTION_ACTIONS: f32 = 112.0;
+pub(super) const NARROW_WIDTH: f32 = 440.0;
 // Native inputs and their GPUI placeholder rows must share these dimensions.
 pub(super) const ENDPOINT_FIELD_HEIGHT: f32 = 30.0;
 pub(super) const ENDPOINT_LABEL_WIDTH: f32 = 142.0;

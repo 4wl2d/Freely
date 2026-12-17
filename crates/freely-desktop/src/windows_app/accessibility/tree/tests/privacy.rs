@@ -16,6 +16,7 @@ fn button(choice: Choice) -> Vec<(Option<Choice>, Sample)> {
 #[test]
 fn a_privacy_toggle_never_retargets_a_replaced_window_or_request() {
     for scope in [
+        Scope::PrivacyOnly,
         Scope::Setup(Box::new(setup::Scope::fixture(None, true))),
         Scope::Meeting(expanded_meeting()),
         Scope::Meeting(MeetingScope {
@@ -52,6 +53,35 @@ fn a_privacy_toggle_never_retargets_a_replaced_window_or_request() {
             Some(Invocation::Choice(retry))
         );
     }
+}
+
+#[test]
+fn private_setup_editors_expose_only_the_global_switch_and_its_status() {
+    let mut published = Published::default();
+    let toggle = Choice::Privacy(Status::default());
+    let mut samples = empty_samples();
+    let sample = || button(toggle.clone()).pop().unwrap().1;
+    samples[Target::StartMeeting as usize] = Some(sample());
+    samples[Target::PrivacyStatus as usize] = Some(sample());
+    published.update(Some(Scope::PrivacyOnly), samples);
+    let mut choices = button(Choice::Menu(Uuid::new_v4(), 0));
+    choices.extend(button(toggle.clone()));
+    published.update_choices(choices);
+    let tree = published.tree();
+    assert_eq!(tree.nodes.len(), 3); // status, toggle, root
+    let id = tree.nodes[1].0;
+    assert_eq!(
+        published.invoke(id, &Scope::PrivacyOnly),
+        Some(Invocation::Choice(toggle))
+    );
+    assert_eq!(published.invoke(id, &Scope::Actions), None);
+    assert_eq!(
+        published.invoke(
+            id,
+            &Scope::Setup(Box::new(setup::Scope::fixture(None, true)))
+        ),
+        None
+    );
 }
 
 #[test]

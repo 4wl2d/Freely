@@ -40,6 +40,8 @@ See [connection checks](connection-checks.md) for each credential type, test req
 
 Choose **Privacy off** on the compact or expanded panel to ask the operating system to exclude Freely from screenshots, screen sharing and recording. Freely stays visible and interactive on your display. Choose **Privacy on** again to restore normal capture. You can also search **Actions** for “screen privacy”. The choice applies across meetings and newly opened windows until you turn it off or quit. It starts off at the next launch.
 
+On Mac, **Limited** or a warning triangle beside **Privacy on** means that an app may still capture the window. On Windows, **Check capture** means that a request failed or only partial protection was available.
+
 This covers the panel, Settings, app-owned menus, popovers, guides and dialogs, and the separate **Freely Presentation** window. You can use it without starting Presentation. If you do intend to share Presentation, the same protection may hide its output. Check the recipient’s view. Turning protection off also makes other Freely windows eligible for capture.
 
 The switch leaves audio, transcription, pending answers and screen-context approvals alone. It cannot retract frames already captured. Allow time for a change to reach other windows and the recipient. The status shows Freely’s request. Only the recipient or recording can confirm what was captured.
@@ -54,9 +56,10 @@ Even when a window disappears from a recording, its title may remain in a window
 ## Before sharing a display
 
 Choose the specific window you intend to share. For full-display sharing,
-use the separate **Hide for display sharing** command in **Actions** on Mac or **Hide…** on Windows if you need Freely removed from your own display too. Check
-what the other participant can see, including the transition back to the
-meeting panel. End the broadcast before unlocking and showing the panel.
+use the separate **Hide for display sharing** command in **Actions** on Mac
+or **Hide…** on Windows if you need Freely removed from your own display too.
+Check what the other participant can see, including the transition back to
+the meeting panel. End the broadcast before unlocking and showing the panel.
 
 Visual context for an answer has a different recipient. A one-frame approval
 belongs to the reviewed pixels and verified answer connection. Turning it off,

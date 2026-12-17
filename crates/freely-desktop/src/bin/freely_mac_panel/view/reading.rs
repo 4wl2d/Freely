@@ -46,6 +46,28 @@ impl PanelView {
         } else {
             answer_status(&self.session)
         };
+        let status_line = |status: &str| {
+            let label = match status {
+                "Completed" => tr("Completed", "Готово"),
+                "Streaming" => tr("Streaming", "Ответ поступает"),
+                "Waiting for response" => tr("Waiting for response", "Ждём ответ"),
+                _ => status,
+            };
+            div()
+                .flex_none()
+                .text_sm()
+                .text_color(rgb(colors().muted))
+                .relative()
+                .when_some(accessibility, |row, frame| {
+                    row.child(frame.marker(
+                        Target::AnswerStatus,
+                        tr("Answer status", "Статус ответа").into(),
+                        Some(label.to_owned()),
+                    ))
+                })
+                .child(label.to_owned())
+        };
+        let complete = status == Some("Completed") && self.uses_large_text();
         body.when_some(
             self.presentation_status()
                 .filter(|_| self.presentation_picker.is_open()),
@@ -60,22 +82,8 @@ impl PanelView {
                 ))
             },
         )
-        .when_some(status, |body, status| {
-            body.child(
-                div()
-                    .flex_none()
-                    .text_sm()
-                    .text_color(rgb(colors().muted))
-                    .relative()
-                    .when_some(accessibility, |row, frame| {
-                        row.child(frame.marker(
-                            Target::AnswerStatus,
-                            tr("Answer status", "Статус ответа").into(),
-                            Some(status.to_owned()),
-                        ))
-                    })
-                    .child(status.to_owned()),
-            )
+        .when_some(status.filter(|_| !complete), |body, status| {
+            body.child(status_line(status))
         })
         .child(
             div()
@@ -93,6 +101,9 @@ impl PanelView {
                     self.selectable_text(answer, 0, answer_scene, cx)
                 }),
         )
+        .when_some(status.filter(|_| complete), |body, status| {
+            body.child(status_line(status))
+        })
         .when_some(
             presentation::answer_control(
                 &self.presentation_picker,

@@ -44,7 +44,7 @@ impl PanelView {
         )
         .text_sm()
         .flex_none()
-        .px_2()
+        .px(px(8.0))
         .rounded_full()
         .when(self.capture_privacy, |pill| {
             pill.text_color(rgb(colors().focus))

@@ -71,10 +71,14 @@ pub(super) fn audio_sources(
 ) -> Div {
     let session = &view.session;
     let tr = |english, russian| text(language, english, russian);
-    let recovery = audio_recovery(session, language).or_else(|| view.waiting_for_call().then(|| tr(
-        "No meeting audio yet. If you can hear the call, check Freely’s system audio access in System Settings › Privacy & Security. Then pause and resume meeting audio.",
-        "Звука встречи пока нет. Если вы слышите собеседников, проверьте доступ Freely к системному звуку в Системных настройках › Конфиденциальность и безопасность. Затем поставьте звук встречи на паузу и возобновите его.",
-    )));
+    let recovery = audio_recovery(session, language).or_else(|| {
+        view.waiting_for_call().then(|| {
+            tr(
+                "If you hear the call, check system audio access in Privacy & Security.",
+                "Слышите собеседника? Проверьте доступ Freely к системному звуку.",
+            )
+        })
+    });
     let needs_input = |activity| {
         matches!(
             activity,
