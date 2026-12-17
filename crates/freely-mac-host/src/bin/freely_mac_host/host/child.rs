@@ -340,6 +340,34 @@ mod tests {
     const LIFETIME_FD: &str = "FREELY_TEST_INHERITED_LIFETIME_FD";
     const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+    // On macOS the system's _notify_fork_child can abort before pre_exec
+    // when another test is initializing Foundation. Re-exec just this case
+    // with a normal Command (posix_spawn), then exercise the real fd transfer
+    // in a process without competing GUI tests.
+    fn in_fork_fixture(name: &str) -> bool {
+        const CASE: &str = "FREELY_TEST_FORK_CASE";
+        if std::env::var_os(CASE).as_deref() == Some(std::ffi::OsStr::new(name)) {
+            return true;
+        }
+        let test = format!("host::child::tests::{name}");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &test,
+                "--test-threads=1",
+                "--color=never",
+                "--format=pretty",
+            ])
+            .env(CASE, name)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated {test}: {output:?}"
+        );
+        false
+    }
+
     struct FixtureChild(Child);
 
     impl Drop for FixtureChild {
@@ -382,6 +410,9 @@ mod tests {
 
     #[test]
     fn only_selected_socket_ends_survive_exec() {
+        if !in_fork_fixture("only_selected_socket_ends_survive_exec") {
+            return;
+        }
         let (mut control, child_control) = UnixStream::pair().unwrap();
         let (lifetime, child_lifetime) = UnixStream::pair().unwrap();
         let (mut unlisted_peer, unlisted) = UnixStream::pair().unwrap();
@@ -418,6 +449,9 @@ mod tests {
 
     #[test]
     fn a_failed_spawn_releases_transferred_descriptors() {
+        if !in_fork_fixture("a_failed_spawn_releases_transferred_descriptors") {
+            return;
+        }
         let (mut peer, selected) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
         // The test executable is a file, so this path cannot refer to a child.
