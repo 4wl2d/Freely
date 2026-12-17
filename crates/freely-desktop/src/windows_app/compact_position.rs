@@ -1,3 +1,5 @@
+mod guides;
+
 use super::{Desktop, SetupWindow};
 use freely_desktop::panel_snap::PanelSnap;
 use freely_storage::WindowsPanelPosition;
@@ -14,8 +16,8 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LBUTTON, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, SetWindowPos,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_DISPLAYCHANGE,
-    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_WINDOWPOSCHANGED,
 };
 
 pub(super) enum Event {
@@ -29,6 +31,7 @@ pub(super) struct NativeEvents {
     moving: Cell<bool>,
     snap: Cell<PanelSnap>,
     grab: Cell<Option<(u32, POINT)>>,
+    guides: Cell<guides::Guides>,
 }
 
 impl NativeEvents {
@@ -39,14 +42,20 @@ impl NativeEvents {
             moving: Cell::new(false),
             snap: Cell::default(),
             grab: Cell::default(),
+            guides: Cell::default(),
         }
     }
 
     pub(super) fn cancel_drag(&self) {
         self.drag_origin.set(None);
         self.moving.set(false);
+        self.end_pointer_tracking();
+    }
+
+    fn end_pointer_tracking(&self) {
         self.snap.take();
         self.grab.take();
+        self.guides.take();
     }
 
     pub(super) fn on_moving(&self, hwnd: HWND, bounds: &mut RECT) -> bool {
@@ -55,6 +64,8 @@ impl NativeEvents {
         }
         self.moving.set(true);
         let mut snap = self.snap.take();
+        // Early returns (keyboard, Alt, unavailable monitor) drop both strips.
+        let mut guides = self.guides.take();
         // Leave keyboard moves alone. For a pointer drag, retain its initial
         // offset so slow movement can escape a guide even if the next native
         // proposal starts from the previously snapped rectangle.
@@ -77,6 +88,15 @@ impl NativeEvents {
         };
         *bounds = snap_rect(&mut snap, *bounds, work, dpi);
         self.snap.set(snap);
+        let lines = snap.guides([
+            f64::from(bounds.right.saturating_sub(bounds.left)),
+            f64::from(bounds.bottom.saturating_sub(bounds.top)),
+        ]);
+        guides.update(hwnd, lines, work, dpi);
+        // Native window calls can synchronously cancel a drag.
+        if self.grab.get().is_some() {
+            self.guides.set(guides);
+        }
         true
     }
 
@@ -92,8 +112,10 @@ impl NativeEvents {
                 return;
             }
             WM_EXITSIZEMOVE => {
-                let start = self.drag_origin.take();
-                if !self.moving.replace(false) || !visible_normal(hwnd) {
+                let start = self.drag_origin.get();
+                let moved = self.moving.get();
+                self.cancel_drag();
+                if !moved || !visible_normal(hwnd) {
                     return;
                 }
                 let Some((start, end)) = start.zip(window_rect(hwnd)) else {
@@ -103,6 +125,15 @@ impl NativeEvents {
                     return;
                 }
                 Event::Moved(end)
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                // Capture may end before WM_EXITSIZEMOVE reports the final frame.
+                self.end_pointer_tracking();
+                return;
+            }
+            WM_WINDOWPOSCHANGED if self.moving.get() && !visible_normal(hwnd) => {
+                self.cancel_drag();
+                return;
             }
             WM_DISPLAYCHANGE => {
                 self.cancel_drag();

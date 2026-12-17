@@ -1,9 +1,9 @@
 //! AppKit owns pointer tracking. GPUI supplies the actual bounds of the
 //! non-interactive part of the header, including at large text sizes.
-use super::select_screen;
+use super::{guides::Guides, select_screen};
 use freely_desktop::panel_snap::PanelSnap;
 use gpui::{canvas, point, prelude::*, px, Bounds, CursorStyle, Div, Pixels};
-use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSWindow};
+use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSWindow};
 use objc2_core_graphics::CGEvent;
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect};
 use std::cell::Cell;
@@ -43,6 +43,7 @@ pub(crate) struct PanelDrag {
     grab: NSPoint,
     moving: bool,
     snap: PanelSnap,
+    guides: Guides,
 }
 
 impl PanelDrag {
@@ -52,6 +53,7 @@ impl PanelDrag {
             grab,
             moving: false,
             snap: PanelSnap::default(),
+            guides: Guides::default(),
         }
     }
 
@@ -70,17 +72,30 @@ impl PanelDrag {
         };
         let current = window.frame();
         let desired = NSRect::new(origin, current.size);
-        let target = if event.modifierFlags().contains(NSEventModifierFlags::Option) {
-            self.snap = PanelSnap::default();
-            origin
-        } else if let Some(screen) = select_screen(mtm, desired, None) {
-            self.align(desired, screen.visibleFrame())
+        let precise = event.modifierFlags().contains(NSEventModifierFlags::Option);
+        let screen = (!precise)
+            .then(|| select_screen(mtm, desired, None))
+            .flatten();
+        let target = if let Some(screen) = screen {
+            let work = screen.visibleFrame();
+            let target = self.align(desired, work);
+            if event.r#type() == NSEventType::LeftMouseDragged {
+                let lines = self.snap.guides([current.size.width, current.size.height]);
+                self.guides.update(window, work, lines, mtm);
+            }
+            target
         } else {
+            self.release_guides();
             origin
         };
         if current.origin != target {
             window.setFrameOrigin(target);
         }
+    }
+
+    pub(crate) fn release_guides(&mut self) {
+        self.snap = PanelSnap::default();
+        self.guides = Guides::default();
     }
 
     fn desired(&mut self, mouse: NSPoint) -> Option<NSPoint> {

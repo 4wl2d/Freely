@@ -93,6 +93,7 @@ impl LocalMonitor {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(
                 NSEventMask::KeyDown
                     | NSEventMask::KeyUp
+                    | NSEventMask::FlagsChanged
                     | NSEventMask::LeftMouseDown
                     | NSEventMask::LeftMouseDragged
                     | NSEventMask::LeftMouseUp,
@@ -105,11 +106,31 @@ impl LocalMonitor {
 
 impl EventRouter {
     fn consume(&self, native: &NSEvent, mtm: MainThreadMarker) -> bool {
+        if native.r#type() == NSEventType::FlagsChanged {
+            if native
+                .modifierFlags()
+                .contains(NSEventModifierFlags::Option)
+            {
+                if let Some(mut drag) = self.state.drag.take() {
+                    drag.release_guides();
+                    self.state.drag.set(Some(drag));
+                }
+            }
+            return false;
+        }
         let Some(window) = self.window.load().filter(|window| {
             native
                 .window(mtm)
                 .is_some_and(|target| Retained::as_ptr(&target) == Retained::as_ptr(window))
         }) else {
+            // A native sheet or a second window can receive the final up.
+            if matches!(
+                native.r#type(),
+                NSEventType::LeftMouseUp | NSEventType::LeftMouseDown
+            ) && self.state.drag.take().is_some()
+            {
+                let _ = self.send.send(Message::PanelDragEnded);
+            }
             return false;
         };
         if native.r#type() == NSEventType::KeyUp {
