@@ -18,7 +18,9 @@
 
 On Mac, drag the grip, title or empty header space at any setup step. If the panel is locked, choose **Unlock position** beside **Hide** first. Freely remembers the new position when you hide it or quit.
 
-The panel snaps to screen edges, corners, either centerline and a position above center. Keep dragging to release it, or hold <kbd>Option</kbd> for precise placement.
+While you drag, dotted lines mark the center of the usable screen. A line brightens when the panel snaps to it. You can also align the panel with an edge, a corner or the upper guide. Keep dragging to pass a guide, or hold <kbd>Option</kbd> on Mac or <kbd>Alt</kbd> on Windows for precise placement. The guides disappear when you let go.
+
+The panel starts at 76% backdrop opacity, including during setup. In **Settings → Interface**, choose 85% for a darker tint in Dark Mode or 100% for a solid background. Freely 1.2.0 treats the previous 94% preset as the new default. macOS Reduce Transparency and high-contrast modes keep the background solid.
 
 On Mac, press <kbd>⌘</kbd> + <kbd>&#92;</kbd> (Command–backslash) to hide or show Freely from any app. The shortcut works without Accessibility permission. **Hide** keeps your meeting, transcription, answers and drafts alive. Press the shortcut again or choose **Show Freely** in the menu bar. Use the [display-sharing control](docs/privacy-and-permissions.md#before-sharing-a-display) before broadcasting a full display.
 

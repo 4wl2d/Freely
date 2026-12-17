@@ -34,9 +34,14 @@ Finder active, holds the chord, clicks Hide and uses the menu item. It
 checks the process IDs, window number, focus, exact visibility revision and
 window position. A guest observer retains the native menu bar item and
 **Show Freely** command to detect replacement. It also checks releasing
-Command first. The driver drags to the edges and interior guides,
-uses Option for precise placement and restores an unsaved Settings
-draft after hiding the panel with the profile import sheet open.
+Command first. The driver holds the grip and checks both dotted guides
+against the center of the usable screen. It captures the desktop mid-drag,
+moves through the snap, holds Option for precise placement and checks that
+mouse-up removes both guides without changing focus. Look for
+`dragging-onboarding.png` and, in a meeting, `dragging-compact.png` and
+`dragging-meeting.png`. The English smoke run at 100% text size also saves
+each backdrop opacity in Settings, then restores an unsaved draft after
+hiding the panel with the profile import sheet open.
 It also checks 100 passive updates and deliberate panel retirement for
 full-display privacy. `--conflict` reserves the chord before launch and
 checks the conflict message and automatic recovery when the other owner

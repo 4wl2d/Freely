@@ -476,9 +476,65 @@ class Journey:
         visit("review")
         require(self.current()["session_pid"] is None, "Setup started a meeting")
 
+    def alignment_guides(self, before, work):
+        left, top, width, height = work
+        compact = before["Height"] < 360
+        grip = (int(before["Width"] / 2), 24 if compact else 11)
+        x = int(left + round((width - before["Width"]) / 2))
+        y = int(top + round((height - before["Height"]) / 2))
+        front = probe("check")["front"]
+
+        def observe():
+            windows = [w for w in probe("windows")["windows"] if w["pid"] == self.panel and w["layer"] == 3]
+            panel = next(w["bounds"] for w in windows if w["number"] == self.window)
+            lines = [w["bounds"] for w in windows if w["number"] != self.window]
+            return panel, sorted(lines, key=lambda rect: rect["Width"])
+
+        def move(offset, expected_x, precise=False):
+            probe("drag-move", x + grip[0] + offset, y + grip[1] + 4, "option" if precise else "snap")
+            # A new overlay can enter the WindowServer list a frame after
+            # the panel moves. Observe the original input without replaying it.
+            deadline = time.monotonic() + 1
+            while True:
+                panel, lines = observe()
+                if panel["X"] == expected_x and len(lines) == (0 if precise else 2):
+                    return panel, lines
+                require(time.monotonic() < deadline, f"Drag {offset} expected X={expected_x}, got {panel}, {lines}")
+                time.sleep(.02)
+
+        probe("drag-start", int(before["X"]) + grip[0], int(before["Y"]) + grip[1])
+        try:
+            require(observe() == (before, []), "Mouse-down alone showed guides or moved the panel")
+            panel, lines = move(-5, x)
+            require(abs(panel["X"] - x) <= 1 and abs(panel["Y"] - y) <= 1, "Missed center snap")
+            require(len(lines) == 2, "Expected two alignment guides during drag")
+            vertical, horizontal = lines
+            require(vertical["Height"] == height and vertical["Y"] == top and vertical["Width"] <= 8
+                    and abs(vertical["X"] + vertical["Width"] / 2 - (left + width / 2)) <= 1,
+                    "Vertical guide missed the work area center")
+            require(horizontal["Width"] == width and horizontal["X"] == left and horizontal["Height"] <= 8
+                    and abs(horizontal["Y"] + horizontal["Height"] / 2 - (top + height / 2)) <= 1,
+                    "Horizontal guide missed the work area center")
+            mode = "compact" if compact else ("meeting" if self.session else "onboarding")
+            capture("dragging-" + mode)
+            require(move(9, x)[0] == panel, "Small movement broke the center snap")
+            escaped, _ = move(11, x + 11)
+            require(escaped["X"] == x + 11 and escaped["Y"] == panel["Y"], "Sticky center snap")
+            free, bypass = move(5, x + 5, precise=True)
+            require(not bypass and free["X"] == x + 5 and free["Y"] == y + 4, "Option retained a guide")
+            restored = move(4, x)
+            require(restored == (panel, lines), f"Guides changed after Option: {restored} vs {(panel, lines)}")
+        finally:
+            probe("drag-end", x + grip[0] + 4, y + grip[1] + 4)
+        require(observe() == (panel, []), "Mouse-up changed the snap or left guides behind")
+        require(probe("check")["front"] == front, "Dragging stole focus")
+        self.record("alignment-guides", mode=mode, bounds=panel, guides=lines)
+
     def movement(self):
         before = self.frame()
-        left, top, width, height = probe("windows")["work"]
+        work = probe("windows")["work"]
+        self.alignment_guides(before, work)
+        left, top, width, height = work
         dx, dy = width - before["Width"], height - before["Height"]
         center = left + round(dx / 2)
         for x, y, snap_x, snap_y, precise in (
@@ -749,6 +805,12 @@ class Journey:
         # Use the actual AppKit status item and a second GPUI window. An
         # unsaved edit should survive a toggle from the native text editor.
         self.menu("Settings…")
+        for index, percent in ((2, 100), (1, 85), (0, 76)):
+            self.press(f"panel-opacity-{index}")
+            wait("Opacity did not update", lambda: self.control("panel-opacity-current")["status"].endswith(f"{percent}%"))
+            profile = json.loads((PROFILE / "settings.json").read_text())
+            require(profile["preferences"]["overlay"]["opacity"] == percent / 100, "Opacity was not saved")
+        self.record("backdrop-choices")
         self.press("settings-context-and-instructions")
         self.press("context-open")
         self.press("context-general")

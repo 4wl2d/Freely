@@ -71,7 +71,7 @@ func describe(_ element: AXUIElement) -> [String: Any] {
     // Do not export field contents, transcript text or generated answers.
     let identifier = string(element, kAXIdentifierAttribute)
     let value = ["freely-local-status", "freely-custom-status", "freely-local-speech-model-status", "freely-meeting-status",
-                 "freely-meeting-sources", "freely-action-selection"].contains(identifier)
+                 "freely-meeting-sources", "freely-action-selection", "freely-panel-opacity-current"].contains(identifier)
         ? string(element, kAXValueAttribute) : ""
     return ["id": string(element, kAXIdentifierAttribute), "frame": frame(element),
             "role": string(element, kAXRoleAttribute),
@@ -92,11 +92,15 @@ func pointer(_ type: CGEventType, _ point: CGPoint, _ precise: Bool = false) {
     event.post(tap: .cghidEventTap)
 }
 
-func move(from start: CGPoint, to end: CGPoint, precise: Bool) {
+func beginDrag(_ start: CGPoint, precise: Bool) {
     pointer(.mouseMoved, start, precise)
     usleep(60_000)
     pointer(.leftMouseDown, start, precise)
     usleep(60_000)
+}
+
+func move(from start: CGPoint, to end: CGPoint, precise: Bool) {
+    beginDrag(start, precise: precise)
     if start != end {
         for i in 1...14 {
             let t = CGFloat(i) / 14
@@ -381,6 +385,10 @@ case "click":
     move(from: at, to: at, precise: false)
 case "drag":
     move(from: point(1), to: point(3), precise: args.contains("option"))
+case "drag-start":
+    beginDrag(point(1), precise: false)
+case "drag-move", "drag-end":
+    pointer(args[0] == "drag-end" ? .leftMouseUp : .leftMouseDragged, point(1), args.contains("option"))
 case "actions":
     key(CGKeyCode(kVK_Command), true, .maskCommand)
     key(CGKeyCode(kVK_ANSI_K), true, .maskCommand)
