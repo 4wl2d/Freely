@@ -32,7 +32,7 @@ For offline answers, connect a local server such as Ollama. If you choose a remo
 
 ## Build from source
 
-Freely 1.1.1 targets **macOS 15 or later on Apple Silicon**. Build from the project root with [Rust](rust-toolchain.toml), Xcode, Metal tools and CMake installed.
+Freely 1.2.0 targets **macOS 15 or later on Apple Silicon**. Build from the project root with [Rust](rust-toolchain.toml), Xcode, Metal tools and CMake installed.
 
 ```sh
 ./script/build_and_run.sh --release --build-only
