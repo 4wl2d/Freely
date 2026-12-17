@@ -57,9 +57,12 @@ The installed meeting test switches screen privacy off, on and back off
 while retaining the same window and session process. The owned-meeting JSON
 records the Windows affinity and two independent pixel checks. A desktop
 result of `excluded` requires the two-tone background to replace the panel
-between visible control frames. A blank or unavailable desktop cannot prove
-omission. `printWindowTransition` reports detail in the direct client render
-separately. Neither result covers every recorder or a physical recipient.
+between visible control frames. Each frame must also show the reversed test
+pattern when it moves in front of the panel. A blank desktop, an unverified
+pattern or a desktop that never changes under the foreground control cannot
+prove omission. The raw counts stay in the report. Independently,
+`printWindowTransition` must show `detail/noDetail/detail` in the direct
+client render. Neither result covers every recorder or a physical recipient.
 
 [Hosted surface capture](Capture-HostedSurfaces.ps1) saves a PNG and JSON
 receipt for each `guide-*` page. These read-only GPUI windows use a synthetic

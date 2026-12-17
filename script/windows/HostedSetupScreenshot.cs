@@ -55,6 +55,8 @@ namespace Freely.InstalledTests
             public string Desktop { get; internal set; } = "unavailable";
             public string PrintWindowClient { get; internal set; } = "unavailable";
             public int BackgroundMatches { get; internal set; }
+            public int? ForegroundMatches { get; internal set; }
+            public int? UnchangedWithForeground { get; internal set; }
             public int Samples { get; internal set; }
         }
 
@@ -118,37 +120,30 @@ namespace Freely.InstalledTests
                 Thread.Sleep(100);
                 if (DwmFlush() < 0) { sample.Desktop = "noComposition"; return; }
                 if (!Unobscured(window, area)) { sample.Desktop = "obscured"; return; }
-                using (var image = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppRgb))
+                using (var image = ReadDesktop(area))
                 {
-                    using (Graphics graphics = Graphics.FromImage(image))
-                    {
-                        IntPtr screen = GetDC(IntPtr.Zero);
-                        if (screen == IntPtr.Zero) return;
-                        try
-                        {
-                            IntPtr dc = graphics.GetHdc();
-                            try
-                            {
-                                const uint sourceCopy = 0x00CC0020, captureBlt = 0x40000000;
-                                if (!BitBlt(dc, 0, 0, area.Width, area.Height, screen, area.X, area.Y,
-                                        sourceCopy | captureBlt)) return;
-                            }
-                            finally { graphics.ReleaseHdc(dc); }
-                        }
-                        finally { ReleaseDC(IntPtr.Zero, screen); }
-                    }
+                    if (image == null) return;
                     if (!Unobscured(window, area)) { sample.Desktop = "obscured"; return; }
-                    for (int row = 1; row < 16; row += 2)
-                    {
-                        for (int column = 1; column < 32; column += 2)
-                        {
-                            Color pixel = image.GetPixel(area.Width * column / 32, area.Height * row / 16);
-                            sample.Samples++;
-                            if (Near(pixel, column < 16 ? dark : light)) sample.BackgroundMatches++;
-                        }
-                    }
+                    sample.BackgroundMatches = CountMatches(image, dark, light, sample);
                     sample.Desktop = sample.BackgroundMatches == sample.Samples ? "underlay" :
                         (HasContent(image) ? "detail" : "noDetail");
+
+                    // A disconnected desktop can return a detailed but static
+                    // image. Reverse the marker and put it ABOVE the client
+                    // to check that BitBlt actually sees these windows.
+                    IntPtr topmost = new IntPtr(-1);
+                    const uint noSizeOrActivate = 0x11;
+                    var first = new Rectangle(area.X, area.Y, half, height);
+                    var second = new Rectangle(area.X + half, area.Y, half, height);
+                    if (!SetWindowPos(right, topmost, first.X, first.Y, 0, 0, noSizeOrActivate) ||
+                        !SetWindowPos(left, topmost, second.X, second.Y, 0, 0, noSizeOrActivate)) return;
+                    Thread.Sleep(100);
+                    if (DwmFlush() < 0 || !Unobscured(right, first) || !Unobscured(left, second)) return;
+                    using (var foreground = ReadDesktop(area))
+                    {
+                        if (foreground == null || !Unobscured(right, first) || !Unobscured(left, second)) return;
+                        sample.ForegroundMatches = CountMatches(foreground, light, dark, sample, image);
+                    }
                 }
             }
             finally
@@ -156,6 +151,54 @@ namespace Freely.InstalledTests
                 if (right != IntPtr.Zero) DestroyWindow(right);
                 if (left != IntPtr.Zero) DestroyWindow(left);
             }
+        }
+
+        private static int CountMatches(Bitmap image, Color left, Color right, PrivacySample sample,
+            Bitmap previous = null)
+        {
+            int matches = 0, unchanged = 0, count = 0;
+            for (int row = 1; row < 16; row += 2)
+            {
+                for (int column = 1; column < 32; column += 2)
+                {
+                    int x = image.Width * column / 32, y = image.Height * row / 16;
+                    Color pixel = image.GetPixel(x, y);
+                    count++;
+                    if (Near(pixel, column < 16 ? left : right)) matches++;
+                    if (previous != null && pixel == previous.GetPixel(x, y)) unchanged++;
+                }
+            }
+            if (previous == null) sample.Samples = count;
+            else sample.UnchangedWithForeground = unchanged;
+            return matches;
+        }
+
+        private static Bitmap ReadDesktop(Rectangle area)
+        {
+            var image = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppRgb);
+            bool copied = false;
+            try
+            {
+                using (Graphics graphics = Graphics.FromImage(image))
+                {
+                    IntPtr screen = GetDC(IntPtr.Zero);
+                    if (screen == IntPtr.Zero) return null;
+                    try
+                    {
+                        IntPtr dc = graphics.GetHdc();
+                        try
+                        {
+                            const uint sourceCopy = 0x00CC0020, captureBlt = 0x40000000;
+                            copied = BitBlt(dc, 0, 0, area.Width, area.Height, screen, area.X, area.Y,
+                                sourceCopy | captureBlt);
+                        }
+                        finally { graphics.ReleaseHdc(dc); }
+                    }
+                    finally { ReleaseDC(IntPtr.Zero, screen); }
+                }
+                return copied ? image : null;
+            }
+            finally { if (!copied) image.Dispose(); }
         }
 
         private static Color SystemColor(int index)
@@ -172,7 +215,7 @@ namespace Freely.InstalledTests
             // A hosted desktop can have no input surface for WindowFromPoint.
             // Verify the entire sampled rectangle and the actual stacking order
             // before and after the read. Never record or return desktop pixels.
-            if (!GetWindowRect(window, out Rect target) ||
+            if (!IsWindowVisible(window) || !GetWindowRect(window, out Rect target) ||
                 !Rectangle.FromLTRB(target.Left, target.Top, target.Right, target.Bottom).Contains(area))
                 return false;
             const uint previous = 3; // GW_HWNDPREV

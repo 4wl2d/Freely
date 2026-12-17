@@ -44,15 +44,35 @@ function Confirm-FreelyHostedPrivacy {
     if (!$Evidence.enabledWarning -and $null -ne $on.Affinity -and $on.Affinity -ne 0x11) {
         throw 'Freely did not report the missing exclusion affinity.'
     }
+    if ($Evidence.printWindowTransition -cne 'detail/noDetail/detail') {
+        throw 'The direct client capture did not hide and restore the original meeting.'
+    }
     if ($Evidence.before.Desktop -ceq 'detail' -and $Evidence.restored.Desktop -ceq 'noDetail') {
         throw 'The original visible meeting did not return to the desktop capture.'
     }
     if ($Evidence.before.Desktop -cne 'detail' -or $Evidence.restored.Desktop -cne 'detail') {
         return 'noVisibleBaseline'
     }
-    if ($on.Desktop -ceq 'underlay') { return 'excluded' }
+    $frames = @($Evidence.before, $on, $Evidence.restored)
+    if ($on.Desktop -ceq 'underlay') {
+        foreach ($frame in $frames) {
+            if (!$frame.Samples -or $frame.ForegroundMatches -ne $frame.Samples) {
+                return 'unverifiedDesktop'
+            }
+        }
+        return 'excluded'
+    }
     if ($on.Desktop -ceq 'noDetail') { return 'noDetailButNoUnderlay' }
     if ($on.Desktop -ceq 'detail') {
+        # Only classify a non-responsive desktop if every sample in all
+        # three frames stayed identical under a verified topmost marker.
+        # Preserve the actual measurements. A single responsive control
+        # frame or missing calibration leaves this a capture failure.
+        $staticFrames = @($frames | Where-Object {
+            $_.Samples -gt 0 -and $_.UnchangedWithForeground -eq $_.Samples -and
+                $null -ne $_.ForegroundMatches -and $_.ForegroundMatches -lt $_.Samples
+        })
+        if ($staticFrames.Count -eq 3) { return 'unresponsiveDesktop' }
         if (!$Evidence.enabledWarning -or $on.Affinity -eq 0x11) {
             throw 'The composed desktop capture still contained detail from the visible meeting with exclusion requested.'
         }
