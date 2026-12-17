@@ -28,7 +28,7 @@ On Mac, press <kbd>⌘</kbd> + <kbd>&#92;</kbd> (Command–backslash) to hide or
 
 ## During a meeting
 
-Use **Privacy off** to request screen capture protection while you keep working in Freely. Select it again to restore normal capture. The setting applies to all Freely windows, including Presentation. **Check the shared view or recording before showing sensitive content.** Capture support varies by system and app. See [screen privacy and its limits](docs/privacy-and-permissions.md#screen-privacy).
+Use **Privacy off** to request screen capture protection while you keep working in Freely. Select it again to restore normal capture. The setting applies to all Freely windows, including Presentation, until you switch it off or quit. **Check the shared view or recording before showing sensitive content.** The built-in macOS recorder can show Freely even when a screenshot hides it. See [screen privacy and its limits](docs/privacy-and-permissions.md#screen-privacy).
 
 The compact panel keeps the timer, audio levels, pause or resume, and **Hint** within reach. Expand to type a question, read the transcript or work with an answer. Each audio source has its own controls. **End** opens a separate confirmation with the available export options.
 

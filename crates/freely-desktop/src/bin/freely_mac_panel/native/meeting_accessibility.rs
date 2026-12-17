@@ -391,6 +391,7 @@ impl MeetingAccessibility {
                 if !view.isHidden() {
                     view.setHidden(true);
                     view.setAccessibilityLabel(None);
+                    view.setAccessibilityHelp(None);
                     // The view never owns any other value type.
                     unsafe { view.setAccessibilityValue(None) };
                     layout_changed = true;
@@ -424,6 +425,7 @@ impl MeetingAccessibility {
             let label = NSString::from_str(&sample.label);
             if view.accessibilityLabel().as_deref() != Some(&*label) {
                 view.setAccessibilityLabel(Some(&label));
+                view.setAccessibilityHelp(sample.help.map(NSString::from_str).as_deref());
             }
             if let Some(value) = sample.value {
                 let value = NSString::from_str(&value);
@@ -528,6 +530,7 @@ struct Sample {
     label: String,
     value: Option<String>,
     action: Option<Press>,
+    help: Option<&'static str>,
 }
 
 struct ChoiceSample {

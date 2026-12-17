@@ -118,9 +118,17 @@ It checks the underlay pixels, the original local window and the meeting
 processes, repeats the check with Actions open and exercises compact pause
 and resume. The streaming fixture toggles privacy while the first answer
 is still arriving. Inspect `privacy-*.png` and the corresponding sample
-counts in `result.json`. These checks describe only the pinned guest and
-its screenshot tool. Repeat the test at the recipient in your conferencing
-app.
+counts in `result.json`. The driver also checks the recording warning
+on the native accessibility button. These checks describe only the pinned
+guest and its screenshot tool.
+
+Check video separately in a disposable guest with synthetic content.
+Start a silent full-display recording with privacy already on, switch it off,
+then switch it back on. Repeat with a region recording starting with privacy
+off. Keep a moving clock behind the panel, open Actions while protected
+and inspect the saved video. Check the receiving participant's video too.
+The [observed results](privacy-and-permissions.md#why-a-screenshot-alone-is-insufficient)
+varied by macOS version and capture method.
 
 By default, **meeting** connects to a loopback HTTP server with a scripted
 model list and streaming response. This fixture and both custom modes keep

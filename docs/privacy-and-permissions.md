@@ -53,6 +53,12 @@ The switch leaves audio, transcription, pending answers and screen-context appro
 
 Even when a window disappears from a recording, its title may remain in a window picker. OS-owned surfaces, first frames of transient windows, remote or virtual desktops, video hardware, cameras and tools that ignore capture restrictions can behave differently. An individual window stream can go blank, stop or retain an earlier frame. **Check a recording or the actual recipient’s view** with harmless content, including after you change apps, displays or capture modes.
 
+### Why a screenshot alone is insufficient
+
+The built-in screen recorder showed Freely and its Actions menu with privacy on in a macOS 15.7.7 virtual machine. Both full-display and region recordings included the panel. Still screenshots and a Chrome WebRTC display share on that same machine excluded it.
+
+In a macOS 26.6.2 virtual machine the built-in recorder excluded the panel in both recording modes. On that system a LiveKit Meet participant saw the desktop behind Freely during a display share. Sharing the Presentation window directly produced black video apart from the pointer. A separate app's shared window stayed visible throughout. These observations apply to the tested configurations. They do not establish a safe OS version or capture method.
+
 ## Before sharing a display
 
 Choose the specific window you intend to share. For full-display sharing,
@@ -60,6 +66,8 @@ use the separate **Hide for display sharing** command in **Actions** on Mac
 or **Hide…** on Windows if you need Freely removed from your own display too.
 Check what the other participant can see, including the transition back to
 the meeting panel. End the broadcast before unlocking and showing the panel.
+
+On Mac, showing Freely after this lock creates a new panel. With **All system audio**, Freely may stop the source if its audio filter cannot exclude the new panel. Choose **Retry meeting audio** to resume. The screen privacy switch keeps the panel in place and leaves the audio filter alone.
 
 Visual context for an answer has a different recipient. A one-frame approval
 belongs to the reviewed pixels and verified answer connection. Turning it off,

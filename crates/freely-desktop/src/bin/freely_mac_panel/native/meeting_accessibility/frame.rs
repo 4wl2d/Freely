@@ -183,6 +183,7 @@ impl Frame {
         &self,
         label: &'static str,
         control: MeetingPanelControl,
+        help: Option<&'static str>,
     ) -> impl IntoElement + use<> {
         let target = match control {
             MeetingPanelControl::Hint => Target::Hint,
@@ -224,11 +225,12 @@ impl Frame {
                 MeetingAudioSource::SystemAudio => Target::MeetingRetrySystemAudio,
             },
         };
-        self.sample(
+        self.sample_with_help(
             target,
             label.to_owned(),
             None,
             Some(Press::MeetingPanel(control)),
+            help,
         )
     }
 
@@ -363,12 +365,24 @@ impl Frame {
         value: Option<String>,
         action: Option<Press>,
     ) -> impl IntoElement + use<> {
+        self.sample_with_help(target, label, value, action, None)
+    }
+
+    fn sample_with_help(
+        &self,
+        target: Target,
+        label: String,
+        value: Option<String>,
+        action: Option<Press>,
+        help: Option<&'static str>,
+    ) -> impl IntoElement + use<> {
         self.observe(move |frame, bounds| {
             frame.samples.borrow_mut()[target as usize] = Some(Sample {
                 bounds,
                 label,
                 value,
                 action,
+                help,
             });
         })
     }

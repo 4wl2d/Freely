@@ -23,7 +23,36 @@ pub(crate) fn text(
     }
 }
 
+// The compact panel has no room for the expanded recording notice.
+// Render its tip inside the existing GPUI window.
+struct PrivacyTip(&'static str);
+
+impl Render for PrivacyTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let palette = colors();
+        div()
+            .max_w(px(360.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded_md()
+            .bg(rgb(palette.panel))
+            .text_color(rgb(palette.foreground))
+            .border_1()
+            .border_color(rgb(palette.focus))
+            .text_sm()
+            .child(self.0)
+    }
+}
+
 impl PanelView {
+    pub(super) fn privacy_warning(&self) -> &'static str {
+        text(
+            self.settings_language(),
+            "macOS may still record Freely. Check the shared view or video.",
+            "Freely может попасть в запись экрана macOS. Проверьте показ или видео.",
+        )
+    }
+
     pub(super) fn privacy_button(
         &self,
         frame: Option<&AccessibilityFrame>,
@@ -49,20 +78,24 @@ impl PanelView {
         .when(self.capture_privacy, |pill| {
             pill.text_color(rgb(colors().focus))
         })
+        .when(self.session_running && self.compact_meeting, |pill| {
+            let warning = text(
+                language,
+                "macOS can still record Freely.",
+                "macOS всё равно может записать Freely.",
+            );
+            pill.tooltip(move |_, cx| cx.new(|_| PrivacyTip(warning)).into())
+        })
     }
 
     pub(super) fn privacy_notice(&self, frame: Option<&AccessibilityFrame>, settings: bool) -> Div {
         let language = self.settings_language();
         let notice = if settings {
             text(language,
-                "Freely asks macOS to exclude all its windows, including Presentation, until you switch privacy off or quit. Some apps can still capture them. Check the recipient’s view or share only the window you need.",
-                "До выключения защиты или выхода Freely просит macOS скрывать на записи все свои окна, включая презентацию. Некоторые приложения всё равно могут их показать. Проверьте изображение у получателя или делитесь только нужным окном.")
+                "Freely asks macOS to exclude all its windows, including Presentation, until you turn privacy off or quit. The built-in screen recorder can still show Freely even when screenshots don’t. Check the video or the recipient’s view.",
+                "Freely просит macOS скрывать на записи все свои окна, включая презентацию, пока вы не отключите защиту или не выйдете из приложения. Даже если Freely нет на снимке экрана, на видео оно может быть видно. Проверьте запись или уточните, что видит собеседник.")
         } else {
-            text(
-                language,
-                "Some apps can still capture Freely. Check the shared view.",
-                "Некоторые приложения могут записать Freely. Проверьте, что видят другие.",
-            )
+            self.privacy_warning()
         };
         div()
             .relative()

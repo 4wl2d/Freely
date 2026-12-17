@@ -75,6 +75,7 @@ func describe(_ element: AXUIElement) -> [String: Any] {
         ? string(element, kAXValueAttribute) : ""
     return ["id": string(element, kAXIdentifierAttribute), "frame": frame(element),
             "role": string(element, kAXRoleAttribute),
+            "help": identifier == "freely-capture-privacy" ? string(element, kAXHelpAttribute) : "",
             "title": description.isEmpty ? title : description, "status": value,
             "enabled": attr(element, kAXEnabledAttribute) as? Bool ?? false]
 }

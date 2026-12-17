@@ -176,6 +176,7 @@ impl PanelView {
                 editor.child(frame.meeting_panel_marker(
                     tr("Focus question", "Поле вопроса"),
                     MeetingPanelControl::FocusQuestion,
+                    None,
                 ))
             });
         let side = div()
@@ -723,7 +724,9 @@ impl PanelView {
             }))
             .relative()
             .when_some(accessibility, |button, accessibility| {
-                button.child(accessibility.meeting_panel_marker(label, control))
+                let help = matches!(control, MeetingPanelControl::SetCapturePrivacy(_))
+                    .then(|| self.privacy_warning());
+                button.child(accessibility.meeting_panel_marker(label, control, help))
             })
     }
 }

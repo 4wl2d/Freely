@@ -217,6 +217,8 @@ class Journey:
         wait("The host missed the privacy change", lambda: self.current()["capture_privacy"] is enabled)
         label = "Privacy on · Limited" if enabled else "Privacy off"
         wait("Missing privacy state", lambda: self.control("capture-privacy")["title"] == label)
+        require("macOS" in self.control("capture-privacy")["help"],
+                "The privacy button lost its accessible recording warning")
         after = self.current()
         require(after["visible"] and after["revision"] == before["revision"] and self.frame() == bounds,
                 "Privacy changed the local window")
