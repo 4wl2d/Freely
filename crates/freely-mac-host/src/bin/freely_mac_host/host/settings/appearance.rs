@@ -21,7 +21,7 @@ pub(super) fn save_panel_opacity(
     let mut settings = store
         .read_existing()
         .map_err(|_| PanelOpacityError::SaveFailed)?;
-    let previous = settings.preferences.overlay.opacity;
+    let previous = settings.panel_opacity();
     if previous != expected {
         return Err(PanelOpacityError::ReloadRequired);
     }
@@ -32,7 +32,7 @@ pub(super) fn save_panel_opacity(
     let saved = writer.save(&settings).is_ok();
     match store
         .read_existing()
-        .map(|settings| settings.preferences.overlay.opacity)
+        .map(|settings| settings.panel_opacity())
     {
         Ok(opacity) if saved && opacity == selected => Ok(opacity),
         Ok(opacity) if !saved && opacity == previous => Err(PanelOpacityError::SaveFailed),

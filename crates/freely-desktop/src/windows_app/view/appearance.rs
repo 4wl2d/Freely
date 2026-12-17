@@ -117,7 +117,7 @@ pub(super) fn render_hint_shortcut_editor(
         ))
         .child(render_backdrop_controls(
             translucent_backdrop,
-            desktop.settings.preferences.overlay.opacity,
+            desktop.settings.panel_opacity(),
             accessibility,
             style,
             cx,

@@ -2,7 +2,7 @@
 //! SettingsWindow. Closing or replacing it invalidates its queued controls.
 
 use super::{publish, publish_if_some, PanelRuntime};
-use crate::appearance::{self, DEFAULT_REM};
+use crate::appearance::DEFAULT_REM;
 use crate::model::ModelPreparation;
 use crate::native::{InstructionsHost, NativePanel};
 use crate::settings_window::{
@@ -499,11 +499,10 @@ impl PanelRuntime {
             view.panel_opacity.error = result.err();
             if let Ok(opacity) = result {
                 view.panel_opacity.saved = Some(opacity);
-                appearance::refresh(&self.panel.window, self.mtm, Some(opacity));
             }
             cx.notify();
         })?;
-        Ok(())
+        self.refresh_appearance(cx)
     }
 
     pub(super) fn text_size_saved(

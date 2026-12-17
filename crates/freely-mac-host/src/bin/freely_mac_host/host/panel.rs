@@ -340,7 +340,7 @@ impl Host {
             focus_question: false,
             hint_shortcut: DESKTOP_RELEASE.then(|| self.hotkeys.hint_shortcut_status()),
             toggle_shortcut: self.hotkeys.toggle_shortcut_status(),
-            panel_opacity: desktop.then_some(preferences.overlay.opacity),
+            panel_opacity: desktop.then_some(settings.panel_opacity()),
             text_size_percent: settings.appearance.text_size_percent,
             compact_placement: placement(false),
             expanded_placement: placement(true),

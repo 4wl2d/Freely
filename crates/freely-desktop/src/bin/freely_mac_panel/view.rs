@@ -60,7 +60,7 @@ use freely_storage::{
     ApiAnswerSettings, ChatGptPlanAnswerSettings, CloudSpeechSettings, CustomAnswerSettings,
     GrokBuildAnswerSettings, LocalAnswerSettings,
 };
-use gpui::{div, point, prelude::*, px, rgb, Context, Render, ScrollHandle, Window};
+use gpui::{div, point, prelude::*, px, Context, Render, ScrollHandle, Window};
 use grok_build_settings::GrokBuildSettingsPanel;
 use hint_shortcut::HintShortcutPanel;
 use local_answers::LocalAnswers;
@@ -265,38 +265,35 @@ impl PanelView {
 
 impl Render for PanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = colors();
-        if let Some(settings) = self
+        let backdrop = colors().backdrop;
+        let settings = self
             .settings
             .as_ref()
-            .filter(|settings| settings.id == window.window_handle().window_id())
-        {
-            return self.render_settings(settings, cx);
-        }
-        let panel = if self.compact_meeting {
+            .filter(|settings| settings.id == window.window_handle().window_id());
+        let panel = if let Some(settings) = settings {
+            self.render_settings(settings, cx)
+        } else if self.compact_meeting {
             self.render_compact_meeting(cx)
         } else {
             let size = window.viewport_size();
             let small_panel = size.width < px(720.0) || size.height < px(600.0);
             self.render_panel(small_panel, size.width, cx)
         };
-        let root = if colors.needs_content_surface() {
+        let root = if let Some(tint) = backdrop.content_tint {
             // Two eight-point insets retain the total sixteen-point inset
             // used by the native inputs above the GPUI content.
             div()
                 .size_full()
                 .p(px(PANEL_INSET / 2.0))
                 .rounded(px(12.0))
-                .bg(colors.panel_fill())
-                .child(
-                    panel
-                        .p(px(PANEL_INSET / 2.0))
-                        .min_h_0()
-                        .bg(rgb(colors.panel)),
-                )
+                .bg(backdrop.fill)
+                .child(panel.p(px(PANEL_INSET / 2.0)).min_h_0().bg(tint))
         } else {
-            panel.bg(colors.panel_fill())
+            panel.bg(backdrop.fill)
         };
+        if settings.is_some() {
+            return root;
+        }
         root.relative()
             .when(!self.compact_meeting && self.can_drag(), |root| {
                 let edge = crate::native::RESIZE_EDGE;

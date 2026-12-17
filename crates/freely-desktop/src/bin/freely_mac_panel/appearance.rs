@@ -1,10 +1,10 @@
 use crate::Message;
 use block2::RcBlock;
-use freely_mac_host::protocol::PANEL_OPACITY_CHOICES;
+use freely_desktop::backdrop::Backdrop;
 use freely_platform_mac::panel::{
     query_accessibility_display_prefs, set_floating_panel_background,
 };
-use gpui::{point, prelude::*, px, rgb, rgba, BoxShadow, Div, Rgba, Stateful};
+use gpui::{point, prelude::*, px, rgb, BoxShadow, Div, Rgba, Stateful};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_app_kit::{
@@ -16,7 +16,7 @@ use std::cell::Cell;
 use std::ptr::NonNull;
 use tokio::sync::mpsc::UnboundedSender;
 
-const PREVIEW_OPACITY: f64 = 217.0 / 255.0;
+const PREVIEW_OPACITY: f64 = freely_storage::DEFAULT_PANEL_OPACITY;
 pub(super) const PANEL_INSET: f32 = 16.0;
 pub(super) const PANEL_GAP: f32 = 12.0;
 pub(super) const HEADER_HEIGHT: f32 = 26.0;
@@ -57,7 +57,7 @@ pub(super) struct Colors {
     hover: u32,
     outline: u32,
     pub force_solid: bool,
-    opacity: f64,
+    pub backdrop: Backdrop,
 }
 
 impl Appearance {
@@ -69,16 +69,16 @@ impl Appearance {
                     0x2a3c57, 0x9aa6b6,
                 ),
                 (true, false) => (
-                    0x1c1d20, 0xf2f4f8, 0xb9c5dc, 0xffbead, 0x26282d, 0x91bdff, 0x2d2e34, 0x344867,
-                    0x3a3e48, 0x000000,
+                    0x111317, 0xf2f4f8, 0xccd7e8, 0xffbead, 0x26282d, 0x91bdff, 0x2d2e34, 0x344867,
+                    0x3a3e48, 0x464b56,
                 ),
                 (false, true) => (
                     0xffffff, 0x070a10, 0x303847, 0x721b0e, 0xf0f2f8, 0x003c8f, 0xf0f2f8, 0xd8e7ff,
                     0xdbe7fa, 0x59647a,
                 ),
                 (false, false) => (
-                    0xf3f5f9, 0x141923, 0x435169, 0x9e261b, 0xe9edf5, 0x1455aa, 0xe4e9f2, 0xd6e6ff,
-                    0xd6e1f5, 0x000000,
+                    0xf3f5f9, 0x141923, 0x374255, 0x821c12, 0xe9edf5, 0x0b438b, 0xe4e9f2, 0xd6e6ff,
+                    0xd6e1f5, 0xc1cad9,
                 ),
             };
         Colors {
@@ -93,7 +93,7 @@ impl Appearance {
             hover,
             outline,
             force_solid: self.force_solid,
-            opacity: self.opacity,
+            backdrop: Backdrop::new(panel, self.opacity),
         }
     }
 }
@@ -113,26 +113,12 @@ pub(super) fn colors() -> Colors {
 }
 
 impl Colors {
-    pub fn panel_fill(self) -> Rgba {
-        let mut fill = rgb(self.panel);
-        fill.a = self.opacity as f32;
-        fill
-    }
-
-    /// Existing low-opacity values keep their exact backdrop. Give that
-    /// backdrop an opaque inset for text rather than rewriting the setting.
-    pub fn needs_content_surface(self) -> bool {
-        self.opacity < PANEL_OPACITY_CHOICES[0]
+    pub fn card(self) -> Rgba {
+        self.backdrop.card(self.editor)
     }
 
     pub fn style_control(self, control: Stateful<Div>, selected: bool) -> Stateful<Div> {
-        let outline = if selected {
-            rgb(self.focus)
-        } else if self.outline != 0 {
-            rgb(self.outline)
-        } else {
-            rgba(0)
-        };
+        let outline = rgb(if selected { self.focus } else { self.outline });
         control
             .bg(rgb(if selected {
                 self.selected
@@ -171,17 +157,17 @@ pub(super) fn refresh(window: &NSWindow, mtm: MainThreadMarker, saved: Option<f6
     };
     let changed = APPEARANCE.with(|current| current.replace(Some(appearance)) != Some(appearance));
     if changed {
-        let color = appearance.colors().panel;
-        let component = |shift: u32| f64::from((color >> shift) & 0xff) / 255.0;
-        let background = NSColor::colorWithSRGBRed_green_blue_alpha(
-            component(16),
-            component(8),
-            component(0),
-            1.0,
-        );
-        set_floating_panel_background(window, appearance.opacity < 1.0, &background, mtm);
+        apply_backdrop(window, mtm);
     }
     changed
+}
+
+pub(super) fn apply_backdrop(window: &NSWindow, mtm: MainThreadMarker) {
+    let palette = colors();
+    let component = |shift: u32| f64::from((palette.panel >> shift) & 0xff) / 255.;
+    let background =
+        NSColor::colorWithSRGBRed_green_blue_alpha(component(16), component(8), component(0), 1.);
+    set_floating_panel_background(window, palette.backdrop.fill.a < 1., &background, mtm);
 }
 
 fn effective_opacity(saved: Option<f64>, force_solid: bool) -> f64 {
@@ -202,11 +188,10 @@ fn system_opacity_override_preserves_the_saved_backdrop() {
         force_solid,
         opacity: effective_opacity(saved, force_solid),
     };
-    let regular = selected(false).colors();
-    assert_eq!(regular.panel_fill().a, 0.35);
-    assert!(regular.needs_content_surface());
-    assert_eq!(selected(true).colors().panel_fill().a, 1.0);
-    assert_eq!(selected(false).colors().panel_fill().a, 0.35);
+    assert_eq!(selected(false).colors().backdrop.fill.a, 0.35);
+    assert_eq!(selected(true).colors().backdrop.fill.a, 1.);
+    assert_eq!(selected(true).colors().card().a, 1.);
+    assert_eq!(selected(false).colors().backdrop.fill.a, 0.35);
 }
 
 pub(super) struct DisplayOptionsWatch {

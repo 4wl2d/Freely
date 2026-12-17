@@ -269,6 +269,9 @@ pub fn set_floating_panel_background(
         NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), bounds);
     effect.setIdentifier(Some(identifier));
     effect.setMaterial(NSVisualEffectMaterial::HUDWindow);
+    // GPUI supplies the panel tint. Keep a light diffusion layer so desktop
+    // colors and window shapes remain visible through that tint.
+    effect.setAlphaValue(0.46);
     effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
     effect.setState(NSVisualEffectState::Active);
     effect.setAutoresizingMask(

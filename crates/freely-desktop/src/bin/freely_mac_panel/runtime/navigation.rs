@@ -139,6 +139,9 @@ impl PanelRuntime {
     pub(super) fn refresh_appearance(&self, cx: &mut AsyncApp) -> anyhow::Result<()> {
         self.window.update(cx, |view, _, cx| {
             if appearance::refresh(&self.panel.window, self.mtm, view.panel_opacity.saved) {
+                if let Some(settings) = &self.settings {
+                    appearance::apply_backdrop(settings.native_window(), self.mtm);
+                }
                 cx.notify();
             }
         })?;

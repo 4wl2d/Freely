@@ -186,6 +186,7 @@ fn open_window(resident: Option<Resident>, cx: &mut App) -> Result<WindowHandle<
             ..Default::default()
         }),
         window_min_size: Some(size(MIN_WIDTH, COMPACT_SIZE.height)),
+        window_background: gpui::WindowBackgroundAppearance::Transparent,
         show: false,
         focus: false,
         ..Default::default()

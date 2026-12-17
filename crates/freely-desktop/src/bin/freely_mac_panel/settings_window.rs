@@ -200,6 +200,7 @@ impl SettingsWindow {
                     focus: false,
                     show: false,
                     kind: WindowKind::Normal,
+                    window_background: gpui::WindowBackgroundAppearance::Transparent,
                     is_minimizable: false,
                     ..Default::default()
                 },
@@ -240,6 +241,7 @@ impl SettingsWindow {
             let native = native_view
                 .window()
                 .context("settings view has no AppKit window")?;
+            crate::appearance::apply_backdrop(&native, mtm);
             let content = native
                 .contentView()
                 .context("settings window has no content view")?;

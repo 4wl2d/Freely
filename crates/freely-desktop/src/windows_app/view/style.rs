@@ -4,6 +4,7 @@ use crate::windows_app::accessibility::{
 use crate::windows_app::contrast::Palette;
 use crate::windows_app::SetupWindow;
 use freely_core::AudioSource;
+use freely_desktop::backdrop::Backdrop;
 use freely_storage::InterfaceLanguage;
 use gpui::{
     div, prelude::*, rgb, Context, Div, ElementId, SharedString, Stateful, Window, WindowAppearance,
@@ -14,6 +15,7 @@ pub(in crate::windows_app) struct Style {
     pub(super) language: InterfaceLanguage,
     pub(super) contrast: Option<Palette>,
     pub(super) canvas: u32,
+    pub(super) backdrop: Backdrop,
     pub(super) surface: u32,
     pub(super) ink: u32,
     pub(super) muted: u32,
@@ -48,6 +50,7 @@ impl Style {
     pub(super) fn new(
         window: &Window,
         language: InterfaceLanguage,
+        opacity: f64,
         cx: &Context<SetupWindow>,
     ) -> Self {
         let contrast = Palette::current(cx);
@@ -61,14 +64,15 @@ impl Style {
                 colors.text,
             ),
             (None, WindowAppearance::Dark | WindowAppearance::VibrantDark) => {
-                (0x181a1e, 0x22252b, 0xf0f3f8, 0xb6bfcc, 0x383e48, 0x91bdff)
+                (0x111317, 0x22252b, 0xf0f3f8, 0xccd7e8, 0x424b59, 0xa6ceff)
             }
-            _ => (0xf4f6fa, 0xffffff, 0x171e2b, 0x4b576b, 0xd5dde9, 0x1a55a9),
+            _ => (0xf4f6fa, 0xffffff, 0x171e2b, 0x374255, 0xc6cdd8, 0x0b438b),
         };
         Self {
             language,
             contrast,
             canvas,
+            backdrop: Backdrop::new(canvas, if contrast.is_none() { opacity } else { 1. }),
             surface,
             ink,
             muted,
@@ -119,7 +123,7 @@ impl Style {
             .rounded_lg()
             .border_1()
             .border_color(rgb(self.outline))
-            .bg(rgb(self.surface))
+            .bg(self.backdrop.card(self.surface))
             .p_4()
     }
 
@@ -260,6 +264,7 @@ impl Style {
             .py_1()
             .border_1()
             .border_color(rgb(if emphasis { self.accent } else { self.outline }))
+            .bg(rgb(self.surface))
             .text_color(ink)
             .hover(move |style| match self.contrast {
                 Some(colors) => style

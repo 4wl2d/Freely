@@ -308,7 +308,7 @@ pub enum PanelEvent {
     PassiveResult(PassiveFocusReport),
 }
 
-pub const PANEL_OPACITY_CHOICES: [f64; 3] = [0.85, 0.94, 1.0];
+pub const PANEL_OPACITY_CHOICES: [f64; 3] = [freely_storage::DEFAULT_PANEL_OPACITY, 0.85, 1.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

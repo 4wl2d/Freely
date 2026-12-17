@@ -4,7 +4,6 @@ use super::{
     answer_models_settings, hint_shortcut, meeting_context, panel_surface, settings_control,
     whisper_language, DiagnosticsOrigin, PanelView, SettingsSurface,
 };
-use crate::appearance::colors;
 use crate::native::meeting_accessibility::{Frame as AccessibilityFrame, Target};
 use crate::preparation::{self, Preparation};
 use crate::settings_window::{SettingsControl, SettingsScope, SettingsSection, SharingPreparation};
@@ -14,7 +13,7 @@ use freely_mac_host::protocol::{
     MeetingLanguage, DISPLAY_SHARE_SHOW_SHORTCUT, DISPLAY_SHARE_UNLOCK_SHORTCUT,
 };
 use freely_storage::DesktopLocalSpeechModel;
-use gpui::{div, prelude::*, rgb, Context, Div, KeyDownEvent, Stateful, WindowId};
+use gpui::{div, prelude::*, Context, Div, KeyDownEvent, Stateful, WindowId};
 
 impl PanelView {
     pub(super) fn render_settings(&self, settings: &SettingsSurface, cx: &Context<Self>) -> Div {
@@ -136,7 +135,7 @@ impl PanelView {
             ),
         ];
         panel_surface()
-            .bg(rgb(colors().panel))
+            .rounded_none()
             .on_key_down(move |event: &KeyDownEvent, _, cx| {
                 let key = &event.keystroke;
                 if !event.is_held

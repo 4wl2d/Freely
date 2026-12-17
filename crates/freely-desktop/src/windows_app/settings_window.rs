@@ -235,6 +235,7 @@ fn open(owner: &Entity<SetupWindow>, cx: &mut App) -> Option<AnyWindowHandle> {
                 ..Default::default()
             }),
             window_min_size: Some(size(px(460.), px(340.))),
+            window_background: gpui::WindowBackgroundAppearance::Transparent,
             show: false,
             focus: false,
             ..Default::default()

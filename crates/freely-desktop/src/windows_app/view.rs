@@ -16,7 +16,6 @@ mod style;
 use crate::windows_app::accessibility::{
     Frame as AccessibilityFrame, Target as AccessibilityTarget,
 };
-use crate::windows_app::backdrop::Backdrop;
 use crate::windows_app::settings_window::Section;
 use crate::windows_app::{
     chatgpt_settings, context_settings, diagnostics, grok_build_settings, Desktop, LiveMeeting,
@@ -45,12 +44,24 @@ impl Render for SetupWindow {
             .map_or(InterfaceLanguage::English, |d| {
                 d.settings.interface_language
             });
-        let style = Style::new(window, language, cx);
-        if self.primary_window(window) {
+        let hidden = self.display_ui_hidden();
+        let primary = self.primary_window(window);
+        let translucent = if primary {
+            self.translucent_backdrop
+        } else {
+            super::backdrop::supports_translucency(window)
+        };
+        let opacity = self
+            .desktop
+            .as_ref()
+            .filter(|_| translucent && !hidden)
+            .map_or(1., |desktop| desktop.settings.panel_opacity());
+        let style = Style::new(window, language, opacity, cx);
+        if primary {
             self.prepare_actions(window, cx);
         }
         let accessibility = self.accessibility_frame(window, cx);
-        if !self.primary_window(window) {
+        if !primary {
             return self
                 .settings_for_window(window)
                 .map_or_else(div, |settings| {
@@ -66,14 +77,7 @@ impl Render for SetupWindow {
         let compact = live.is_some_and(LiveMeeting::is_compact);
         let confirming_end = live.is_some_and(|live| live.confirm_end);
 
-        let hidden = self.display_ui_hidden();
-        let backdrop = Backdrop::new(
-            style.canvas,
-            self.desktop
-                .as_ref()
-                .map_or(1.0, |desktop| desktop.settings.preferences.overlay.opacity),
-            self.translucent_backdrop && style.contrast.is_none() && !hidden,
-        );
+        let backdrop = style.backdrop;
         let confirmation = self.display_share.as_ref().filter(|owner| owner.confirming);
         let screen = match (hidden, confirmation, self.desktop.as_ref(), live) {
             (true, _, _, _) => div(),
@@ -133,7 +137,7 @@ impl Render for SetupWindow {
             .capture_key_down(cx.listener(Self::actions_key_down))
             .capture_key_up(cx.listener(Self::actions_key_up))
             .on_key_down(cx.listener(Self::panel_navigation))
-            .when(backdrop.inset_content, |root| root.p_2())
+            .when(backdrop.content_tint.is_some(), |root| root.p_2())
             .text_color(rgb(style.ink))
             .child(
                 div()
@@ -160,7 +164,7 @@ impl Render for SetupWindow {
                     })
                     .tab_group()
                     .size_full()
-                    .when(backdrop.inset_content, |panel| panel.bg(rgb(style.canvas)))
+                    .when_some(backdrop.content_tint, |panel, tint| panel.bg(tint))
                     .overflow_y_scroll()
                     .when(compact, |panel| panel.px_3().py_2())
                     .when(!compact, |panel| panel.p_6())
