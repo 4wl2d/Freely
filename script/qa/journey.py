@@ -742,6 +742,17 @@ class Journey:
         if self.config["dark"]:
             require(probe("welcome-background")["dark"], "The captured panel is not in Dark Mode")
             self.record("dark-panel")
+        if self.config["scenario"] == "smoke":
+            bounds = self.frame()
+            x, y = int(bounds["X"]), int(bounds["Y"])
+            left, top, _, height = self.control("welcome-local")["frame"]
+            change = probe("welcome-transparency", x, y, x + int(bounds["Width"]) - 1,
+                           y + int(bounds["Height"]) - 1, left + 12, top + height // 2)
+            # Allow native materials to vary, but reject the old near-opaque
+            # panel, an unpainted background or global alpha on the controls.
+            require(.10 <= change["background"] <= .35 and change["button"] < .025,
+                    f"Unexpected onboarding backdrop or button response: {change}")
+            self.record("welcome-transparency", **change)
         if self.config["language"] == "ru":
             if not self.russian:
                 self.press("welcome-russian")

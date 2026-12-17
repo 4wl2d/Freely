@@ -28,8 +28,12 @@ a dedicated Tart cache before the first run. Its default is
 `~/Library/Caches/Freely-QA/tart`. The guest gets five virtual CPUs,
 8 GiB of memory and a 1440 × 900 display.
 
-The default **smoke** run starts with an empty profile. It checks the
-native `⌘\` registration, sends real macOS key events with Freely and
+The default **smoke** run starts with an empty profile. It switches the
+window behind Freely from black to white and compares the welcome panel
+in `01-backdrop-black.png` and `01-backdrop-white.png`. The margin must
+change while the primary button stays solid.
+
+The runner checks the native `⌘\` registration, sends real macOS key events with Freely and
 Finder active, holds the chord, clicks Hide and uses the menu item. It
 checks the process IDs, window number, focus, exact visibility revision and
 window position. A guest observer retains the native menu bar item and

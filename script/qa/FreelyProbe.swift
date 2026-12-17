@@ -142,6 +142,42 @@ case "welcome-background":
         fail("Missing first-run appearance sample")
     }
     output(["dark": max(color.redComponent, color.greenComponent, color.blueComponent) < 0.5])
+case "welcome-transparency":
+    // Change only what is behind the floating panel. A window-only capture
+    // cannot tell whether the compositor actually shows the desktop through it.
+    let origin = point(1), last = point(3), button = point(5)
+    let width = Int(last.x - origin.x) + 1, height = Int(last.y - origin.y) + 1
+    guard width > 24, height > 24 else { fail("Missing onboarding bounds") }
+    _ = NSApplication.shared
+    let backing = NSPanel(contentRect: NSScreen.main!.visibleFrame, styleMask: [.borderless, .nonactivatingPanel],
+                          backing: .buffered, defer: false)
+    backing.level = .normal
+    backing.ignoresMouseEvents = true
+    backing.hidesOnDeactivate = false
+    backing.hasShadow = false
+    func sample(_ color: NSColor, _ name: String) throws -> (background: CGFloat, button: CGFloat) {
+        backing.backgroundColor = color
+        backing.orderFrontRegardless()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.25))
+        let path = "/tmp/freely-results/01-backdrop-\(name).png"
+        let capture = Process()
+        capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        capture.arguments = ["-x", "-R\(Int(origin.x)),\(Int(origin.y)),\(width),\(height)", path]
+        try capture.run()
+        capture.waitUntilExit()
+        guard capture.terminationStatus == 0,
+              let bitmap = NSBitmapImageRep(data: try Data(contentsOf: URL(fileURLWithPath: path))),
+              bitmap.pixelsWide == width, bitmap.pixelsHigh == height else { fail("Missing guest backdrop sample") }
+        func level(_ x: Int, _ y: Int) -> CGFloat {
+            guard let pixel = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { fail("Invalid sample") }
+            return (pixel.redComponent + pixel.greenComponent + pixel.blueComponent) / 3
+        }
+        return (level(12, height / 2), level(Int(button.x - origin.x), Int(button.y - origin.y)))
+    }
+    let black = try sample(.black, "black")
+    let white = try sample(.white, "white")
+    backing.orderOut(nil)
+    output(["background": white.background - black.background, "button": abs(white.button - black.button)])
 case "fixture-access":
     // The ad hoc app's panel and session have distinct code identities.
     // Allow one read of ONLY the synthetic key scoped to the fixture URL
