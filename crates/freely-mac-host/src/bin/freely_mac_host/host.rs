@@ -104,6 +104,8 @@ struct Host {
     share_replies: Vec<(Instant, UnixStream)>,
     revision: u64,
     desired_visible: bool,
+    // Keep the choice across panels and meetings until the host exits.
+    capture_privacy: bool,
     panel_actions: PanelActions,
     passive: Option<PassiveFocusReport>,
     panel: Option<Panel>,
@@ -150,6 +152,7 @@ impl Host {
             share_replies: Vec::new(),
             revision: 0,
             desired_visible: false,
+            capture_privacy: false,
             panel_actions: PanelActions::default(),
             passive: None,
             panel: None,

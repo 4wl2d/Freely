@@ -1,7 +1,9 @@
 use freely_mac_host::protocol::{HintShortcutAvailability, ToggleShortcutState};
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
-use objc2_app_kit::{NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength};
+use objc2_app_kit::{
+    NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+};
 use objc2_foundation::{ns_string, MainThreadMarker, NSObject, NSString};
 
 struct MenuActions {
@@ -27,6 +29,7 @@ pub struct StatusItem {
     item: Retained<NSStatusItem>,
     target: Retained<FreelyStatusMenuTarget>,
     toggle_note: Option<Retained<NSMenuItem>>,
+    title: Retained<NSString>,
 }
 
 fn toggle_label(shortcut: ToggleShortcutState, russian: bool) -> Option<String> {
@@ -44,6 +47,26 @@ fn toggle_label(shortcut: ToggleShortcutState, russian: bool) -> Option<String> 
 }
 
 impl StatusItem {
+    /// On current macOS the system can composite the menu bar outside our
+    /// process. Keep the local menu operable without broadcasting its name.
+    pub fn set_capture_privacy(&self, enabled: bool) {
+        let Some(button) = self.item.button(self.target.mtm()) else {
+            return;
+        };
+        if enabled {
+            if let Some(symbol) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                ns_string!("shield.lefthalf.filled"),
+                Some(&self.title),
+            ) {
+                button.setTitle(ns_string!(""));
+                button.setImage(Some(&symbol));
+                return;
+            }
+        }
+        button.setImage(None);
+        button.setTitle(&self.title);
+    }
+
     pub fn set_toggle(&mut self, toggle: Option<ToggleShortcutState>, russian: bool) {
         let label = toggle.and_then(|state| toggle_label(state, russian));
         if let Some(entry) = &self.toggle_note {
@@ -73,16 +96,21 @@ impl StatusItem {
         let bar = NSStatusBar::systemStatusBar();
         let item = bar.statusItemWithLength(NSVariableStatusItemLength);
         if let Some(button) = item.button(mtm) {
-            button.setTitle(&NSString::from_str(title));
+            if let Some(window) = button.window() {
+                freely_platform_mac::capture_privacy::protect(&window);
+            }
         }
         let (menu, target) = Self::menu(mtm, items, handle);
         item.setMenu(Some(&menu));
-        Self {
+        let status = Self {
             bar,
             item,
             target,
             toggle_note: None,
-        }
+            title: NSString::from_str(title),
+        };
+        status.set_capture_privacy(freely_platform_mac::capture_privacy::enabled(mtm));
+        status
     }
 
     /// Preserve the status item, menu, action targets and accessibility

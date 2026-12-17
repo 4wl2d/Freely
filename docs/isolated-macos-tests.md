@@ -111,6 +111,17 @@ saved placement, skip completed onboarding and leave capture off.
 answer connection. **Deny audio** refuses the selected permission and
 checks recovery guidance and the absence of captured audio.
 
+The meeting journeys also test screen privacy against a solid green window
+behind the real panel. The driver captures the whole guest display and
+requests a separate window screenshot before, during and after protection.
+It checks the underlay pixels, the original local window and the meeting
+processes, repeats the check with Actions open and exercises compact pause
+and resume. The streaming fixture toggles privacy while the first answer
+is still arriving. Inspect `privacy-*.png` and the corresponding sample
+counts in `result.json`. These checks describe only the pinned guest and
+its screenshot tool. Repeat the test at the recipient in your conferencing
+app.
+
 By default, **meeting** connects to a loopback HTTP server with a scripted
 model list and streaming response. This fixture and both custom modes keep
 the answer in flight until Hide completes. The original request must finish

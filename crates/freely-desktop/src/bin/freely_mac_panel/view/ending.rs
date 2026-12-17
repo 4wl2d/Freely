@@ -202,6 +202,9 @@ impl PanelView {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         button(id, label, false)
+            .when(matches!(choice, EndChoice::EndWithoutSaving), |button| {
+                button.text_color(rgb(colors().danger))
+            })
             .on_click(cx.listener(move |view, _, _, _| {
                 let _ = view.send.send(Message::EndChoice(revision, choice));
             }))
@@ -227,7 +230,14 @@ impl PanelView {
                 })
                 .child(label)
         };
-        let panel = div().flex_none().flex().flex_col().gap_2();
+        let panel = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .rounded_lg()
+            .bg(colors().card());
         let status = |label: &str| static_text(Target::EndStatus, label.into());
         let (revision, error) = match state {
             EndConfirmation::Confirm { revision, error } => (*revision, error),
@@ -303,7 +313,14 @@ impl PanelView {
             tr("End this meeting?", "Завершить встречу?")
         };
         panel
-            .child(static_text(Target::EndPrompt, prompt.into()))
+            .child(
+                static_text(Target::EndPrompt, prompt.into())
+                    .font_weight(gpui::FontWeight::SEMIBOLD),
+            )
+            .child(div().text_sm().child(tr(
+                "Ending clears this meeting’s transcript, answers and draft.",
+                "После завершения встречи транскрипт, ответы и черновик будут удалены.",
+            )))
             .when_some(self.session.summary_export.as_ref(), |panel, summary| {
                 panel.child(
                     static_text(
@@ -320,17 +337,22 @@ impl PanelView {
             .when_some(message, |panel, message| {
                 panel.child(status(message).text_color(rgb(colors().danger)))
             })
+            .when(exportable, |panel| panel.child(actions))
             .child(
-                actions
-                    .child(action(
-                        "end-skip-save",
-                        tr("End without saving", "Завершить без сохранения"),
-                        EndChoice::EndWithoutSaving,
-                    ))
+                div()
+                    .mt_2()
+                    .flex()
+                    .flex_wrap()
+                    .gap_3()
                     .child(action(
                         "end-cancel",
                         tr("Cancel", "Отмена"),
                         EndChoice::Cancel,
+                    ))
+                    .child(action(
+                        "end-skip-save",
+                        tr("End without saving", "Завершить без сохранения"),
+                        EndChoice::EndWithoutSaving,
                     )),
             )
     }

@@ -3,10 +3,10 @@
 //! Smoke tests use the same window wiring without any desktop state or capture.
 use super::{
     accessibility, backdrop, close_trace, compact_position, contrast,
-    display_share_control::{ControlRequest, HiddenIdleStatus},
+    display_share_control::ControlRequest,
     display_share_owner::{self, DisplayShareOwner, PanelPrivacy},
     panel_host::HostedSmokeControl,
-    resident_panel::PanelStartup,
+    resident_panel::{PanelStartup, Retirement},
     smoke, text_scale, tray, Desktop, SetupWindow, COMPACT_SIZE, MIN_WIDTH, ONBOARDING_SIZE,
     PANEL_SIZE,
 };
@@ -27,13 +27,14 @@ use tokio::sync::mpsc;
 struct Resident {
     desktop: Desktop,
     privacy: PanelPrivacy,
+    capture_privacy: bool,
     requests: mpsc::Receiver<ControlRequest>,
 }
 
 pub(super) fn run_resident_panel(
     directory: PathBuf,
     startup: PanelStartup,
-) -> Result<Option<HiddenIdleStatus>> {
+) -> Result<Option<Retirement>> {
     set_screen_captures_blocked(true);
     let runtime = Builder::new_multi_thread()
         .worker_threads(2)
@@ -50,6 +51,7 @@ pub(super) fn run_resident_panel(
     let PanelStartup {
         state,
         shortcuts_available,
+        capture_privacy,
         requests,
         ready,
         permit,
@@ -68,6 +70,7 @@ pub(super) fn run_resident_panel(
             Some(Resident {
                 desktop,
                 privacy,
+                capture_privacy,
                 requests,
             }),
             cx,
@@ -193,6 +196,7 @@ fn open_window(resident: Option<Resident>, cx: &mut App) -> Result<WindowHandle<
     };
     let handle = cx
         .open_window(options, |window, cx| {
+            let capture_privacy = resident.as_ref().is_some_and(|owner| owner.capture_privacy);
             let (desktop, privacy, requests) = match resident {
                 Some(resident) => (
                     Some(resident.desktop),
@@ -207,6 +211,8 @@ fn open_window(resident: Option<Resident>, cx: &mut App) -> Result<WindowHandle<
                 privacy.map(|privacy| DisplayShareOwner::attach(window, privacy, position_events));
             let view = cx.new(|cx| SetupWindow::new(desktop, handle, privacy, cx));
             view.update(cx, |view, cx| {
+                view.capture_privacy
+                    .attach(compact_position::panel_handle(window), capture_privacy);
                 if close_trace::is_active() {
                     cx.on_release(|_, _| close_trace::mark("gpui-root-releasing"))
                         .detach();

@@ -9,7 +9,7 @@ pub(super) mod provider_fields;
 use self::api_key_field::ApiKeyField;
 use crate::appearance::{
     EDITOR_HEIGHT, ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, HEADER_HEIGHT, PANEL_GAP,
-    PANEL_INSET, PROFILE_ROW_HEIGHT,
+    PANEL_INSET, PROFILE_ROW_HEIGHT, QUESTION_ACTIONS,
 };
 use crate::placement::{DragHeader, PanelDrag};
 use crate::view::text;
@@ -112,6 +112,7 @@ impl NativePanel {
             .contentView()
             .context("GPUI panel has no content view")?;
         configure_floating_panel(&window, true, mtm);
+        freely_platform_mac::capture_privacy::protect(&window);
         if desktop {
             // AppKit's server-side drag and Option tiling compete with our
             // magnetic guides. Freely tracks only its own title and grip.
@@ -272,7 +273,9 @@ impl NativePanel {
         let editor_top = MARGIN + HEADER * scale + GAP;
         let editor_font = NSFont::systemFontOfSize(14.0 * scale);
         if let Some(scroll) = self.question.editor.enclosingScrollView() {
-            place_control(&scroll, bounds, MARGIN, editor_top, EDITOR_HEIGHT);
+            let mut editor = bounds;
+            editor.size.width -= f64::from(QUESTION_ACTIONS) * scale;
+            place_control(&scroll, editor, MARGIN, editor_top, EDITOR_HEIGHT);
         }
         set_editor_font(&self.question.editor, &editor_font);
 
@@ -319,7 +322,24 @@ impl NativePanel {
         &self,
         session: Option<uuid::Uuid>,
         transcription_only: bool,
+        language: MeetingLanguage,
     ) {
+        if self.question_session.get() != session {
+            self.question
+                .editor
+                .setAccessibilityPlaceholderValue(Some(&NSString::from_str(text(
+                    language,
+                    "Ask a question…",
+                    "Задайте вопрос…",
+                ))));
+            self.question
+                .editor
+                .setAccessibilityLabel(Some(&NSString::from_str(text(
+                    language,
+                    "Question draft",
+                    "Черновик вопроса",
+                ))));
+        }
         self.question_session.set(session);
         if self
             .input_state

@@ -30,11 +30,14 @@ macro_rules! targets {
 
 targets! {
     Status,
+    PrivacyStatus,
+    OpenActions,
     ActionsStatus,
     CompactElapsedTime,
     CompactMicrophone,
     CompactComputerAudio,
     Hint,
+    FocusQuestion,
     Say,
     Clarify,
     Summary,
@@ -50,6 +53,9 @@ targets! {
     SelectTranscript,
     SaveTranscript,
     JumpToLatest,
+    OpenMeetingPreferences,
+    CloseMeetingPreferences,
+    OpenMeetingContext,
     NextAnswerLanguageStatus,
     NextAnswerLanguageEnglish,
     NextAnswerLanguageRussian,
@@ -189,6 +195,7 @@ impl Target {
     pub(super) fn role(self) -> Role {
         match self {
             Target::Status
+            | Target::PrivacyStatus
             | Target::ActionsStatus
             | Target::ShortcutStatus
             | Target::OpacityStatus

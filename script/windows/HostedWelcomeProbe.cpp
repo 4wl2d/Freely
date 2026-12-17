@@ -201,6 +201,7 @@ struct ActionTarget {
     bool invoke;
     int wheel_notches = 0;
     unsigned max_scrolls = 1;
+    const wchar_t* warning_name = nullptr;
 };
 
 ActionTarget action_target(std::wstring_view action) {
@@ -234,6 +235,16 @@ ActionTarget action_target(std::wstring_view action) {
     if (action == L"observe-recovering") {
         return {L"Cloud transcription · Reconnecting audio…", UIA_StatusBarControlTypeId, false};
     }
+    if (action == L"enable-privacy") {
+        return {L"Privacy off", UIA_ButtonControlTypeId, true};
+    }
+    if (action == L"observe-privacy-on" || action == L"disable-privacy") {
+        return {L"Privacy on", UIA_ButtonControlTypeId, action == L"disable-privacy", 0, 1,
+            L"Privacy on · Check capture"};
+    }
+    if (action == L"observe-privacy-off") {
+        return {L"Privacy off", UIA_ButtonControlTypeId, false, 0, 1, L"Privacy off · Check capture"};
+    }
     if (action == L"stop-cloud-audio") {
         return {L"Stop cloud audio", UIA_ButtonControlTypeId, true};
     }
@@ -245,6 +256,9 @@ ActionTarget action_target(std::wstring_view action) {
     }
     if (action == L"observe-expanded-meeting") {
         return {L"Collapse", UIA_ButtonControlTypeId, false};
+    }
+    if (action == L"meeting-preferences") {
+        return {L"Meeting preferences", UIA_ButtonControlTypeId, true, -1, 16};
     }
     if (action == L"choose-russian-next-meeting") {
         return {L"Answer in Russian next meeting", UIA_ButtonControlTypeId, true, -1, 16};
@@ -313,7 +327,10 @@ int probe_action(HWND window, DWORD pid, HANDLE process, ActionTarget target) {
     auto condition = automation
         ? exact_target_condition(automation.Get(), target)
         : ComPtr<IUIAutomationCondition>{};
-    if (!condition) {
+    auto warning = condition && target.warning_name
+        ? exact_target_condition(automation.Get(), {target.warning_name, target.type, target.invoke})
+        : ComPtr<IUIAutomationCondition>{};
+    if (!condition || (target.warning_name && !warning)) {
         return 4;
     }
 
@@ -342,6 +359,11 @@ int probe_action(HWND window, DWORD pid, HANDLE process, ActionTarget target) {
             }
             if (SUCCEEDED(root->FindAll(TreeScope_Descendants, condition.Get(), matches.GetAddressOf()))
                 && matches && SUCCEEDED(matches->get_Length(&count))) {
+                const bool limited = count == 0 && warning;
+                if (limited && (FAILED(root->FindAll(TreeScope_Descendants, warning.Get(),
+                        matches.ReleaseAndGetAddressOf())) || !matches || FAILED(matches->get_Length(&count)))) {
+                    continue;
+                }
                 if (count > 1) {
                     return 6;
                 }
@@ -367,7 +389,11 @@ int probe_action(HWND window, DWORD pid, HANDLE process, ActionTarget target) {
                         return 10;
                     }
                     if (!target.invoke) {
-                        return target.type != UIA_ButtonControlTypeId || enabled_invoke(element.Get()) ? 0 : 11;
+                        if (target.type == UIA_ButtonControlTypeId && !enabled_invoke(element.Get())) {
+                            return 11;
+                        }
+                        // Only a matching, actionable privacy warning may report limited support.
+                        return limited ? 12 : 0;
                     }
                     if (auto invoke = enabled_invoke(element.Get())) {
                         if (!active_panel()) {

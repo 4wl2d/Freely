@@ -53,6 +53,7 @@ impl PanelView {
                 body.child(presentation::render(
                     &self.presentation_picker,
                     status,
+                    self.capture_privacy,
                     language,
                     accessibility,
                     cx,
@@ -63,6 +64,7 @@ impl PanelView {
             body.child(
                 div()
                     .flex_none()
+                    .text_sm()
                     .text_color(rgb(colors().muted))
                     .relative()
                     .when_some(accessibility, |row, frame| {
@@ -140,6 +142,7 @@ impl PanelView {
                     .flex_none()
                     .child(
                         div()
+                            .text_sm()
                             .text_color(rgb(colors().muted))
                             .child(self.selectable_text(heading, heading_start, None, cx)),
                     )

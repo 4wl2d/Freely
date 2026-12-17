@@ -198,6 +198,8 @@ impl Frame {
             MeetingPanelControl::End => Target::MeetingEnd,
             MeetingPanelControl::UnlockPosition => Target::UnlockPosition,
             MeetingPanelControl::Hide => Target::MeetingHide,
+            MeetingPanelControl::SetCapturePrivacy(_) => Target::CapturePrivacy,
+            MeetingPanelControl::Actions => Target::OpenActions,
             MeetingPanelControl::SharingPrivacy => Target::MeetingSharingPrivacy,
             MeetingPanelControl::NextAnswerLanguage => Target::MeetingNextAnswerLanguage,
             MeetingPanelControl::Audio(control) => match control.action {

@@ -57,6 +57,7 @@ impl PanelRuntime {
                 self.panel.set_question_session(
                     view.question_session(),
                     running && view.session.transcription_only,
+                    view.settings_language(),
                 );
                 if self.panel.actions_open() && !view.actions_current() {
                     view.dismiss_actions(&self.panel, false);
@@ -332,6 +333,7 @@ impl PanelRuntime {
             view.presentation_picker.close();
             let revoke = view.screen_picker.close(window);
             view.confirm_end();
+            self.panel.set_editor_visible(false);
             cx.notify();
             revoke
         })?;

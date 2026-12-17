@@ -10,6 +10,24 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_RESTORE};
 
 impl SetupWindow {
+    pub(super) fn set_meeting_preferences(&mut self, open: bool, cx: &mut Context<Self>) {
+        if !self.can_open_meeting_actions() || self.actions.is_some() {
+            return;
+        }
+        if let Some(live) = self
+            .desktop
+            .as_mut()
+            .and_then(|desktop| desktop.meeting.as_mut())
+        {
+            live.preferences_open = open;
+            if open {
+                live.panel_scroll
+                    .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+            }
+            cx.notify();
+        }
+    }
+
     pub(super) fn remember_expanded_size(&mut self, window: &Window) {
         let normal_size = window.window_bounds().get_bounds().size;
         self.expanded_size = size(
@@ -86,6 +104,7 @@ impl SetupWindow {
             .filter(|active| active.expanded && !active.confirm_end && !active.saving)
         {
             active.expanded = false;
+            active.preferences_open = false;
             active.transcript_selection = None;
             if let Some(question) = &active.question {
                 question.input.update(cx, TextField::deactivate_tsf);

@@ -7,8 +7,8 @@ mod target;
 mod tree;
 
 use super::{
-    AnswerLanguageOwner, LiveMeeting, Meeting, MeetingFile, SetupWindow, SourceAction,
-    WhisperLanguageSelection,
+    capture_privacy::Status as PrivacyStatus, AnswerLanguageOwner, LiveMeeting, Meeting,
+    MeetingFile, SetupWindow, SourceAction, WhisperLanguageSelection,
 };
 use freely_app::{AnswerControls, AnswerRetry, QuickAction};
 use freely_core::{AnswerState, AudioSource, GenerationId, SessionPhase};
@@ -69,6 +69,7 @@ struct MeetingScope {
     pause_phase: Option<SessionPhase>,
     cloud_revoke_phase: Option<SessionPhase>,
     prepare_display_privacy: bool,
+    preferences_open: bool,
     microphone: Option<SourceAction>,
     computer_audio: Option<SourceAction>,
     answer_controls: AnswerControls,
@@ -86,17 +87,19 @@ impl MeetingScope {
                 Target::RevokeCloudSpeech => self.cloud_revoke_phase.is_some(),
                 _ if self.identity.session().is_none() => false,
                 Target::ExpandMeeting => self.compact,
+                Target::OpenActions => true,
+                Target::FocusQuestion => !self.compact && self.can_invoke,
+                Target::OpenMeetingPreferences => !self.compact && !self.preferences_open,
+                Target::CloseMeetingPreferences | Target::OpenMeetingContext => {
+                    !self.compact && self.preferences_open
+                }
                 Target::CollapseMeeting
                 | Target::JumpToLatest
                 | Target::SelectTranscript
                 | Target::SaveTranscript => !self.compact,
                 Target::OpenShortcuts => true,
-                Target::PauseMeeting => {
-                    !self.compact && self.pause_phase == Some(SessionPhase::Running)
-                }
-                Target::ResumeMeeting => {
-                    !self.compact && self.pause_phase == Some(SessionPhase::Paused)
-                }
+                Target::PauseMeeting => self.pause_phase == Some(SessionPhase::Running),
+                Target::ResumeMeeting => self.pause_phase == Some(SessionPhase::Paused),
                 _ => false,
             }
     }
@@ -297,11 +300,28 @@ pub(super) enum Choice {
     Audio(super::audio_choices::Action),
     Screen(super::screen_context::Action),
     Presentation(super::presentation::Action),
+    Privacy(PrivacyStatus),
+    RetryPrivacy(PrivacyStatus),
+    Menu(Uuid, usize),
 }
 
 impl Choice {
     fn allowed(&self, previous: &Scope, current: &Scope) -> bool {
         match (self, previous, current) {
+            (Self::Menu(..), Scope::Actions, Scope::Actions) => true,
+            (Self::Privacy(_) | Self::RetryPrivacy(_), Scope::Setup(old), Scope::Setup(new)) => {
+                old == new
+            }
+            (
+                Self::Privacy(_) | Self::RetryPrivacy(_),
+                Scope::Meeting(old),
+                Scope::Meeting(new),
+            ) => {
+                old.identity == new.identity
+                    && old.compact == new.compact
+                    && old.can_control_panel
+                    && new.can_control_panel
+            }
             (Self::Audio(action), Scope::Setup(old), Scope::Setup(new)) => {
                 old == new && new.allows_audio_choice(action)
             }
@@ -324,6 +344,23 @@ impl Choice {
         cx: &mut Context<SetupWindow>,
     ) {
         match self {
+            Self::Menu(menu, index) => view.handle_actions(
+                freely_desktop::action_menu::Input::Click(menu, index),
+                window,
+                cx,
+            ),
+            // A tray command may change the request after a frame was drawn.
+            // Never turn protection off in response to a stale enable action.
+            Self::Privacy(shown) => {
+                if shown == view.privacy_status() {
+                    view.toggle_privacy(cx);
+                }
+            }
+            Self::RetryPrivacy(shown) => {
+                if shown.failed && shown == view.privacy_status() {
+                    view.retry_privacy(cx);
+                }
+            }
             Self::Audio(action) => action.invoke(view, window, cx),
             Self::Screen(action) => action.invoke(view, window, cx),
             Self::Presentation(action) => action.invoke(view, cx),
@@ -376,7 +413,10 @@ impl Invocation {
     fn apply(self, view: &mut SetupWindow, window: &mut Window, cx: &mut Context<SetupWindow>) {
         match self {
             Self::Choice(choice) => choice.invoke(view, window, cx),
-            Self::Meeting { compact: true, .. } => {
+            Self::Meeting {
+                action: QuickAction::Hint,
+                ..
+            } => {
                 view.show_hint(window, cx);
             }
             Self::Meeting { action, .. } => {
@@ -476,6 +516,11 @@ impl SetupWindow {
             return;
         }
         match target {
+            Target::OpenActions => self.toggle_actions(window, cx),
+            Target::FocusQuestion => self.focus_question(window, cx),
+            Target::OpenMeetingPreferences => self.set_meeting_preferences(true, cx),
+            Target::CloseMeetingPreferences => self.set_meeting_preferences(false, cx),
+            Target::OpenMeetingContext => self.open_context_settings(cx),
             Target::ExpandMeeting => self.expand_meeting(window, cx),
             Target::JumpToLatest => self.jump_to_latest(cx),
             Target::SelectTranscript => self.select_transcript(cx),
@@ -538,6 +583,7 @@ impl SetupWindow {
             cloud_revoke_phase: live.can_revoke_cloud_speech().then_some(live.status.phase),
             can_invoke: established && live.can_request_answer(),
             prepare_display_privacy: established && self.primary_privacy_control_visible(),
+            preferences_open: live.preferences_open,
             microphone: live.source_action(AudioSource::LocalUser),
             computer_audio: live.source_action(AudioSource::SystemAudio),
             answer_controls: live.answer_controls(),
@@ -547,13 +593,15 @@ impl SetupWindow {
                 .collect(),
             next_answer_language: self
                 .next_answer_language()
+                .filter(|_| live.preferences_open)
                 .map(|(_, language)| language.to_owned()),
-            next_whisper_language: self.next_whisper_language().map(|(_, model, language)| {
-                WhisperLanguageSelection {
+            next_whisper_language: self
+                .next_whisper_language()
+                .filter(|_| live.preferences_open)
+                .map(|(_, model, language)| WhisperLanguageSelection {
                     model: model.clone(),
                     language: language.to_owned(),
-                }
-            }),
+                }),
         }))
     }
 }

@@ -355,6 +355,7 @@ impl Host {
         let placement = |expanded| last_panel_placement(&preferences.panel, expanded).cloned();
         PanelLaunch {
             revision: self.revision,
+            capture_privacy: self.capture_privacy,
             settings_loaded,
             snapshot,
             session: self.session_snapshot.clone(),

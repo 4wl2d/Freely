@@ -185,6 +185,7 @@ impl ExportDialog {
             };
             respond(result);
         });
+        freely_platform_mac::capture_privacy::protect(&panel);
         panel.beginSheetModalForWindow_completionHandler(window, &completion);
         true
     }

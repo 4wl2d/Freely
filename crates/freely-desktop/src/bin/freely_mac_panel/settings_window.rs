@@ -242,6 +242,7 @@ impl SettingsWindow {
                 .window()
                 .context("settings view has no AppKit window")?;
             crate::appearance::apply_backdrop(&native, mtm);
+            freely_platform_mac::capture_privacy::protect(&native);
             let content = native
                 .contentView()
                 .context("settings window has no content view")?;

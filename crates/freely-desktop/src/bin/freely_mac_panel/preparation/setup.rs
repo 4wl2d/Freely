@@ -52,7 +52,7 @@ pub(crate) fn render(
             Choice::Refresh,
         ))
         .when(view.can_show_actions(), |header| {
-            header.child(view.actions_button(cx))
+            header.child(view.actions_button(accessibility, cx))
         });
     let body = div().id("preparation-options").flex().flex_col().flex_none().p_1().gap_3()
         .child(title)

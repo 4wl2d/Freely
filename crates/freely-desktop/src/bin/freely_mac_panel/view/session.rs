@@ -65,8 +65,12 @@ impl PanelView {
     ) -> Option<MeetingAudioControl> {
         if !self.session_running
             || self.settings.is_some()
-            || (action != MeetingAudioAction::RevokeCloudSpeech
-                && (self.compact_meeting || !self.can_collapse_meeting()))
+            || (action != MeetingAudioAction::RevokeCloudSpeech && !self.can_collapse_meeting())
+            || (self.compact_meeting
+                && matches!(
+                    action,
+                    MeetingAudioAction::PauseSource(_) | MeetingAudioAction::ResumeSource(_)
+                ))
         {
             return None;
         }

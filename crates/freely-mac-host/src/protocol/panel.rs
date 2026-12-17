@@ -79,6 +79,9 @@ pub enum MeetingShortcut {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PanelLaunch {
     pub revision: u64,
+    /// Runtime preference for a newly created panel, independent of Hide.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capture_privacy: bool,
     /// An unreadable profile must never replace a retained choice with defaults.
     #[serde(default)]
     pub settings_loaded: bool,
@@ -212,6 +215,7 @@ pub enum PanelEvent {
     },
     MovedCompactPanel(PanelGeometry),
     MovedExpandedPanel(PanelGeometry),
+    SetCapturePrivacy(bool),
     SetPositionLock {
         revision: u64,
         locked: bool,

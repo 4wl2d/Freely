@@ -2,7 +2,7 @@
 mod row;
 mod view;
 
-pub use row::Row;
+pub use row::{Group, Row};
 pub use view::Colors;
 
 use gpui::ScrollHandle;
@@ -42,15 +42,17 @@ pub enum Effect<T> {
 
 impl<T: Copy> Menu<T> {
     pub fn new(rows: Vec<Row<T>>, russian: bool) -> Self {
-        Self {
+        let mut menu = Self {
             id: Uuid::new_v4(),
             selected: 0,
             query: String::new(),
-            matches: (0..rows.len()).collect(),
+            matches: Vec::with_capacity(rows.len()),
             rows,
             russian,
             scroll: ScrollHandle::new(),
-        }
+        };
+        menu.filter();
+        menu
     }
 
     fn label(&self, (en, ru): (&'static str, &'static str)) -> &'static str {
@@ -63,14 +65,26 @@ impl<T: Copy> Menu<T> {
 
     fn filter(&mut self) {
         let query = self.query.to_lowercase();
+        // Leave room for the next group when no answer is available. A
+        // search still finds disabled commands and explains what they need.
+        let show_unavailable =
+            !query.trim().is_empty() || self.rows.iter().all(|row| row.action.is_none());
         self.matches.clear();
-        self.matches.extend(
-            self.rows
-                .iter()
-                .enumerate()
-                .filter_map(|(i, row)| row.matches(&query).then_some(i)),
-        );
+        self.matches
+            .extend(self.rows.iter().enumerate().filter_map(|(i, row)| {
+                ((show_unavailable || row.action.is_some()) && row.matches(&query)).then_some(i)
+            }));
         self.selected = 0;
+    }
+
+    // Headers live inside the first matching item's layout. They never take a
+    // scroll index, accept clicks or become a keyboard selection of their own.
+    fn heading(&self, position: usize) -> Option<&'static str> {
+        let group = self.rows[*self.matches.get(position)?].group?;
+        if position > 0 && self.rows[self.matches[position - 1]].group == Some(group) {
+            return None;
+        }
+        Some(self.label(group.title()))
     }
 
     pub fn input(&mut self, input: Input) -> Effect<T> {
@@ -114,6 +128,12 @@ impl<T: Copy> Menu<T> {
 
     fn run(&self, index: usize) -> Effect<T> {
         self.rows[index].action.map_or(Effect::Stay, Effect::Invoke)
+    }
+
+    /// The native accessibility bridge uses each original command's stable
+    /// identifier. A press still goes through the menu identity and filter.
+    pub fn row_action(&self, index: usize) -> Option<T> {
+        self.rows.get(index)?.action
     }
 
     pub fn filter_text(&self) -> String {
@@ -211,5 +231,35 @@ mod tests {
         assert!(menu.selection_text().contains("No answer available"));
         assert_eq!(menu.input(Input::Enter), Effect::Stay);
         assert_eq!(menu.input(Input::Click(menu.id, 0)), Effect::Stay);
+    }
+
+    #[test]
+    fn idle_menu_prioritizes_working_actions_and_search_explains_unavailable_ones() {
+        let mut rows = Row::answer_commands(|_| None);
+        rows.push(Row::capture_privacy(false, 1));
+        let mut menu = Menu::new(rows, false);
+        assert_eq!(menu.input(Input::Enter), Effect::Invoke(1));
+        menu.input(Input::Type("copy answer".into()));
+        assert!(menu.selection_text().contains("No answer available"));
+        assert_eq!(menu.input(Input::Enter), Effect::Stay);
+    }
+
+    #[test]
+    fn filtered_headings_follow_the_first_visible_action_in_each_group() {
+        let mut menu = Menu::new(
+            vec![
+                Row::new("Pause", "Пауза", "", 1).group(Group::Audio),
+                Row::new("Presentation", "Презентация", "screen", 2).group(Group::Sharing),
+                Row::capture_privacy(false, 3),
+            ],
+            false,
+        );
+        assert_eq!(menu.heading(0), Some("Audio"));
+        assert_eq!(menu.heading(1), Some("Screen and sharing"));
+        assert_eq!(menu.heading(2), None);
+        menu.input(Input::Type("запись".into()));
+        assert_eq!(menu.heading(0), Some("Screen and sharing"));
+        assert_eq!(menu.input(Input::Enter), Effect::Invoke(3));
+        assert_eq!(menu.input(Input::Click(menu.id, 1)), Effect::Stay);
     }
 }

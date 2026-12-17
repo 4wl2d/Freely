@@ -1,4 +1,6 @@
 //! Synthetic state for capturing the actual GPUI panel in the native hosted test binary.
+mod controls;
+
 use super::{
     accessibility, presentation, screen_context, smoke, text_field::SubmitQuestion, Desktop,
     LiveMeeting, LocalModelPreparation, Meeting, ModelState, QuestionComposer, SetupWindow, Step,
@@ -228,6 +230,7 @@ async fn verify_answer_names(
     wait_for_answer_name(hwnd, PARTIAL_ANSWER, cx)
         .await
         .context("Streaming answer UIA observation failed")?;
+    let meeting = controls::enable_privacy(panel, hwnd, cx).await?;
     panel.update(cx, |view, _, cx| -> Result<()> {
         let live = view
             .desktop
@@ -259,6 +262,7 @@ async fn verify_answer_names(
     wait_for_answer_name(hwnd, &stopped_name, cx)
         .await
         .context("Cancelled answer UIA observation failed")?;
+    controls::restore_and_exercise_panel(panel, window, &meeting, cx).await?;
     panel.update(cx, |view, _, cx| -> Result<()> {
         let live = view
             .desktop
@@ -422,6 +426,26 @@ fn fixture_guide(desktop: &mut Desktop, step: Step) {
 }
 
 fn fixture_meeting(expanded: bool, cx: &mut Context<SetupWindow>) -> LiveMeeting {
+    let mut live = meeting_state(expanded);
+    live.answer_text = live
+        .answer
+        .presentation
+        .displayed()
+        .map(|visible| cx.new(|cx| TextField::answer(&visible.text, cx)));
+    live.question = expanded.then(|| {
+        let input = cx.new(TextField::question);
+        let submit = cx.subscribe(&input, |_, _, _: &SubmitQuestion, _| {});
+        QuestionComposer {
+            input,
+            anchor: gpui::ScrollAnchor::for_handle(live.panel_scroll.clone()),
+            _submit: submit,
+        }
+    });
+    live
+}
+
+// No native window, device, or model is needed to check the control routes.
+pub(super) fn meeting_state(expanded: bool) -> LiveMeeting {
     let mut transcript = TranscriptSlice::default();
     let answer = if expanded {
         let (answer, question) = fixture_answer(false);
@@ -442,18 +466,6 @@ fn fixture_meeting(expanded: bool, cx: &mut Context<SetupWindow>) -> LiveMeeting
     } else {
         AnswerSlice::default()
     };
-    let answer_text = answer
-        .presentation
-        .displayed()
-        .map(|visible| cx.new(|cx| TextField::answer(&visible.text, cx)));
-    let question = expanded.then(|| {
-        let input = cx.new(TextField::question);
-        let submit = cx.subscribe(&input, |_, _, _: &SubmitQuestion, _| {});
-        QuestionComposer {
-            input,
-            _submit: submit,
-        }
-    });
     LiveMeeting {
         compact_text_scale_before_show: None,
         local_speech_model: None,
@@ -479,7 +491,7 @@ fn fixture_meeting(expanded: bool, cx: &mut Context<SetupWindow>) -> LiveMeeting
         transcript,
         transcript_selection: None,
         answer,
-        answer_text,
+        answer_text: None,
         presentation: presentation::Presentation::default(),
         screen_control: screen_context::ScreenControls::default(),
         cloud_audio: super::CloudAudio::Local,
@@ -488,8 +500,9 @@ fn fixture_meeting(expanded: bool, cx: &mut Context<SetupWindow>) -> LiveMeeting
         hotkey: None,
         hotkey_chord: None,
         hotkey_issue: None,
-        question,
+        question: None,
         expanded,
+        preferences_open: false,
         panel_scroll: ScrollHandle::new(),
         confirm_end: false,
         end_dialog_generation: 0,

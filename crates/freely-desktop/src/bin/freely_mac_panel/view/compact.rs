@@ -8,10 +8,11 @@ use crate::native::meeting_accessibility::{
 use crate::native::COMPACT_DRAG_HEIGHT;
 use crate::view::text;
 use freely_mac_host::protocol::MeetingAudioAction;
-use gpui::{div, prelude::*, rgb, Context, Div};
+use gpui::{div, prelude::*, px, rgb, Context, Div, Pixels};
 
 impl PanelView {
-    pub(super) fn render_compact_meeting(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn render_compact_meeting(&self, width: Pixels, cx: &Context<Self>) -> Div {
+        let roomy = width >= px(620.0 * f32::from(self.text_size.saved) / 100.0);
         let language = self.settings_language();
         let tr = |english, russian| text(language, english, russian);
         let accessibility = self.accessibility.clone().map(AccessibilityFrame::new);
@@ -38,121 +39,139 @@ impl PanelView {
             audio_activity(self.session.system_audio_activity, language)
         );
         let sources = format!("{microphone}. {system}");
-        let strip = div()
-            .id("compact-meeting-content")
+        let frame = accessibility.as_ref();
+        let header = div()
             .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .flex_none()
+            .gap(px(6.0))
+            .when(roomy, |row| {
+                row.child(
+                    div()
+                        .text_lg()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("Freely"),
+                )
+            })
             .child(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(div().text_lg().child("Freely"))
-                    .child(
-                        div()
-                            .relative()
-                            .when_some(accessibility.as_ref(), |row, frame| {
-                                row.child(frame.marker(
-                                    Target::Status,
-                                    tr("Meeting status", "Статус встречи").into(),
-                                    Some(status.clone()),
-                                ))
-                            })
-                            .child(status),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .when_some(accessibility.as_ref(), |row, frame| {
-                                row.child(frame.marker(
-                                    Target::MeetingTimer,
-                                    tr("Elapsed time", "Время встречи").into(),
-                                    Some(timer.clone()),
-                                ))
-                            })
-                            .child(timer),
-                    )
-                    .when(self.can_quick_actions(), |row| {
-                        row.child(self.meeting_panel_control(
-                            "compact-hint",
-                            {
-                                let (en, ru) = freely_desktop::quick_actions::HINT.label;
-                                tr(en, ru)
-                            },
-                            MeetingPanelControl::Hint,
-                            accessibility.as_ref(),
-                            cx,
+                    .relative()
+                    .text_sm()
+                    .when_some(frame, |row, frame| {
+                        row.child(frame.marker(
+                            Target::MeetingTimer,
+                            tr("Elapsed time", "Время встречи").into(),
+                            Some(timer.clone()),
                         ))
                     })
-                    .child(self.meeting_panel_control(
-                        "compact-expand",
-                        tr("Expand", "Развернуть"),
-                        MeetingPanelControl::Expand,
-                        accessibility.as_ref(),
-                        cx,
-                    ))
-                    .child(self.meeting_panel_control(
-                        "compact-end",
-                        tr("End meeting", "Завершить"),
-                        MeetingPanelControl::End,
-                        accessibility.as_ref(),
-                        cx,
-                    ))
-                    .child(self.meeting_panel_control(
-                        "compact-hide",
-                        tr("Hide", "Скрыть"),
-                        MeetingPanelControl::Hide,
-                        accessibility.as_ref(),
-                        cx,
-                    )),
+                    .child(timer),
             )
             .child(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .relative()
+                    .text_sm()
+                    .when_some(frame, |row, frame| {
+                        row.child(frame.marker(
+                            Target::Status,
+                            tr("Meeting status", "Статус встречи").into(),
+                            Some(status.clone()),
+                        ))
+                    })
+                    .child(status),
+            )
+            .child(self.privacy_button(frame, cx))
+            .when(roomy && self.can_collapse_meeting(), |row| {
+                row.child(self.actions_button(frame, cx))
+            })
+            .child(self.meeting_panel_control(
+                "compact-expand",
+                tr("Expand", "Развернуть"),
+                MeetingPanelControl::Expand,
+                frame,
+                cx,
+            ))
+            .child(self.meeting_panel_control(
+                "compact-hide",
+                tr("Hide", "Скрыть"),
+                MeetingPanelControl::Hide,
+                frame,
+                cx,
+            ));
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .flex_none()
+            .gap(px(6.0))
+            .children(self.pause_control(language, frame, cx))
+            .when(self.can_quick_actions(), |row| {
+                let (en, ru) = freely_desktop::quick_actions::HINT.label;
+                row.child(self.meeting_panel_control(
+                    "compact-hint",
+                    tr(en, ru),
+                    MeetingPanelControl::Hint,
+                    frame,
+                    cx,
+                ))
+            })
+            .when_some(
+                self.meeting_audio_control(MeetingAudioAction::RevokeCloudSpeech),
+                |row, control| {
+                    row.child(self.meeting_panel_control(
+                        "compact-stop-cloud-audio",
+                        tr("Stop sending audio", "Остановить передачу аудио"),
+                        MeetingPanelControl::Audio(control),
+                        frame,
+                        cx,
+                    ))
+                },
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .pl_2()
+                    .relative()
+                    .text_sm()
+                    .text_color(rgb(colors().muted))
+                    .when_some(frame, |row, frame| {
+                        row.child(frame.marker(
+                            Target::MeetingSources,
+                            tr("Audio sources", "Источники звука").into(),
+                            Some(sources),
+                        ))
+                    })
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
-                            .gap_3()
-                            .text_sm()
-                            .text_color(rgb(colors().muted))
-                            .relative()
-                            .when_some(accessibility.as_ref(), |row, frame| {
-                                row.child(frame.marker(
-                                    Target::MeetingSources,
-                                    tr("Audio sources", "Источники звука").into(),
-                                    Some(sources),
-                                ))
-                            })
+                            .gap_x_2()
                             .child(microphone)
-                            .child(system)
-                            .when(self.screen_picker.has_automatic(), |row| {
-                                row.child(tr("Screen context active", "Контекст экрана включён"))
-                            }),
+                            .child(system),
                     )
-                    .when_some(
-                        self.meeting_audio_control(MeetingAudioAction::RevokeCloudSpeech),
-                        |row, control| {
-                            row.child(self.meeting_panel_control(
-                                "compact-stop-cloud-audio",
-                                tr("Stop sending audio", "Остановить передачу аудио"),
-                                MeetingPanelControl::Audio(control),
-                                accessibility.as_ref(),
-                                cx,
-                            ))
-                        },
-                    ),
-            );
+                    .when(self.screen_picker.has_automatic(), |row| {
+                        row.child(tr("Screen context active", "Контекст экрана включён"))
+                    }),
+            )
+            .child(self.end_button(language, frame, cx).ml_2());
         panel_surface()
+            .gap(px(6.0))
             .child(self.drag_grip(COMPACT_DRAG_HEIGHT))
-            .child(strip)
+            .child(
+                div()
+                    .id("compact-meeting-content")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap(px(5.0))
+                    .child(header)
+                    .child(actions),
+            )
     }
 }

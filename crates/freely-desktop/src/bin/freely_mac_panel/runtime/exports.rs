@@ -46,7 +46,8 @@ impl PanelRuntime {
                 }
             }
             Some(EndChoiceEffect::End) => self.publish_end(cx)?,
-            Some(EndChoiceEffect::Cancelled) | None => {}
+            Some(EndChoiceEffect::Cancelled) => self.panel.set_editor_visible(true),
+            None => {}
         }
         Ok(())
     }

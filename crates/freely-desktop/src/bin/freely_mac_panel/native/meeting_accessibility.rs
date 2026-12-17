@@ -98,6 +98,8 @@ pub(crate) enum MeetingPanelControl {
     End,
     UnlockPosition,
     Hide,
+    SetCapturePrivacy(bool),
+    Actions,
     SharingPrivacy,
     NextAnswerLanguage,
     Audio(MeetingAudioControl),
@@ -121,6 +123,8 @@ impl MeetingPanelControl {
             Self::End => Message::ConfirmEnd,
             Self::UnlockPosition => Message::SetPositionLock(false),
             Self::Hide => Message::Action(ShellAction::Hide),
+            Self::SetCapturePrivacy(enabled) => Message::SetCapturePrivacy(enabled),
+            Self::Actions => Message::Actions(freely_desktop::action_menu::Input::Toggle),
             Self::SharingPrivacy => Message::OpenMeetingPrivacy,
             Self::NextAnswerLanguage => Message::OpenNextMeetingAnswerLanguage,
             Self::Audio(control) => Message::MeetingAudio(control),
@@ -176,6 +180,7 @@ impl Press {
 // VoiceOver button must not approve a new preview or a different Presentation.
 #[derive(Clone, PartialEq)]
 pub(crate) enum Choice {
+    MenuRow(Uuid, usize),
     LocalAnswer(crate::view::local_answers::Action),
     ApiAnswer(crate::view::api_answers::Action),
     CustomAnswer(crate::view::custom_answers::Action),
@@ -206,6 +211,9 @@ impl From<presentation::Action> for Choice {
 impl Choice {
     pub(crate) fn message(self) -> Message {
         match self {
+            Self::MenuRow(id, index) => {
+                Message::Actions(freely_desktop::action_menu::Input::Click(id, index))
+            }
             Self::LocalAnswer(action) => Message::LocalAnswer(action),
             Self::ApiAnswer(action) => Message::ApiAnswer(action),
             Self::CustomAnswer(action) => Message::CustomAnswer(action),

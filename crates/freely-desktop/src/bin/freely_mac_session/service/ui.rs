@@ -11,7 +11,7 @@ use super::Input;
 use freely_desktop::macos_status_item::StatusItem;
 use freely_llm::{macos_keychain::KeychainInteraction, CredentialStoreError};
 use freely_mac_host::local::DESKTOP_RELEASE;
-use freely_mac_host::protocol::{ShellAction, ToggleShortcutState};
+use freely_mac_host::protocol::{SessionInitialization, ShellAction, ToggleShortcutState};
 use freely_platform_mac::screen_capture::{
     request_screen_capture_access, screen_capture_authorized,
 };
@@ -20,6 +20,7 @@ use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplication, NSEventMask};
 use objc2_foundation::{MainThreadMarker, NSDate, NSDefaultRunLoopMode};
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -66,6 +67,7 @@ pub(super) struct SessionUi {
     pub(super) keychain_interaction: Arc<KeychainInteraction>,
     requested: watch::Sender<Option<DisplayShare>>,
     applied: watch::Sender<Option<DisplayShare>>,
+    capture_privacy: AtomicBool,
     menu: Mutex<MeetingMenu>,
     screen_permission: Mutex<Option<oneshot::Sender<bool>>>,
     pub(super) presentation: PresentationBridge,
@@ -78,6 +80,7 @@ impl SessionUi {
             keychain_interaction: Arc::default(),
             requested: watch::Sender::new(None),
             applied: watch::Sender::new(None),
+            capture_privacy: AtomicBool::new(false),
             menu: Mutex::default(),
             screen_permission: Mutex::default(),
             presentation: PresentationBridge::new(),
@@ -86,6 +89,14 @@ impl SessionUi {
 
     pub(super) fn set_toggle(&self, status: ToggleShortcutState) {
         self.menu.lock().toggle = Some(status);
+    }
+
+    pub(super) fn set_capture_privacy(&self, enabled: bool) {
+        self.capture_privacy.store(enabled, Ordering::Release);
+    }
+
+    pub(super) fn capture_privacy(&self) -> bool {
+        self.capture_privacy.load(Ordering::Acquire)
     }
 
     pub(super) fn set_menu_language(&self, language: InterfaceLanguage) {
@@ -168,16 +179,17 @@ impl SessionUi {
         self.applied.subscribe()
     }
 
-    pub(super) fn initialize(&self, revision: u64, active: bool) -> anyhow::Result<()> {
+    pub(super) fn initialize(&self, start: &SessionInitialization) -> anyhow::Result<()> {
         // A headless meeting can start after the host has already reported
         // readiness. Block Keychain dialogs before the first credential lookup.
-        if active {
+        if start.display_share_active {
             anyhow::ensure!(
                 self.keychain_interaction.set_suppressed(true)?,
                 "Freely could not apply the initial display-sharing Keychain mode"
             );
         }
-        self.request(revision, active);
+        self.set_capture_privacy(start.capture_privacy);
+        self.request(start.revision, start.display_share_active);
         Ok(())
     }
 
@@ -189,8 +201,9 @@ impl SessionUi {
         did_finish_launching: oneshot::Sender<()>,
         is_finished: impl Fn() -> bool,
     ) {
-        let mut tray = None;
+        let mut tray: Option<StatusItem> = None;
         let mut displayed_menu = None;
+        let mut capture_privacy = false;
         let mut output = PresentationDriver::new(mtm);
         let mut fixture_output = FixturePresentation::new();
         let mut failed = None;
@@ -212,6 +225,16 @@ impl SessionUi {
             // Status items need AppKit events even when the GPUI helper is gone.
             autoreleasepool(|_| {
                 let finished = is_finished();
+                // Only create the menu after reading the initial privacy choice.
+                let initialized = self.requested.borrow().is_some();
+                let enabled = self.capture_privacy();
+                if enabled != capture_privacy {
+                    freely_platform_mac::capture_privacy::set_enabled(mtm, enabled);
+                    if let Some(item) = &tray {
+                        item.set_capture_privacy(enabled);
+                    }
+                    capture_privacy = enabled;
+                }
                 output.tick(
                     mtm,
                     &self.presentation,
@@ -223,7 +246,7 @@ impl SessionUi {
                 }
                 if finished {
                     drop(tray.take());
-                } else {
+                } else if initialized {
                     let requested = *self.requested.borrow();
                     if let Some(mode) = requested.filter(|mode| {
                         Some(*mode) != *self.applied.borrow() && Some(*mode) != failed

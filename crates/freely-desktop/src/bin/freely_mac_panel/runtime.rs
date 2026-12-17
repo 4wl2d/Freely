@@ -167,6 +167,7 @@ impl PanelRuntime {
     ) -> anyhow::Result<Self> {
         let mtm = MainThreadMarker::new().context("GPUI must run on the main thread")?;
         set_accessory_activation_policy(mtm);
+        freely_platform_mac::capture_privacy::set_enabled(mtm, initial.capture_privacy);
         let desktop = initial.preparation.is_some();
         let initial_language = initial
             .preparation
@@ -246,10 +247,14 @@ impl PanelRuntime {
                 view.accessibility = panel.accessibility.as_ref().map(Weak::from_retained);
                 view.provider_fields = panel.provider_fields.clone();
                 view.drag_header = panel.drag_header();
-                panel
-                    .set_question_session(view.question_session(), view.session.transcription_only);
+                panel.set_question_session(
+                    view.question_session(),
+                    view.session.transcription_only,
+                    view.settings_language(),
+                );
                 view.panel_opacity.saved = initial.panel_opacity;
                 view.position_locked = initial.position_locked;
+                view.capture_privacy = initial.capture_privacy;
                 panel.set_position_locked(initial.position_locked);
                 view.text_size.saved = initial.text_size_percent;
                 settings::apply_text_size(window, &panel, initial.text_size_percent);

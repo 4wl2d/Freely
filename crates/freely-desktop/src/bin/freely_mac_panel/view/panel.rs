@@ -14,7 +14,7 @@ use crate::preparation::{self, Preparation};
 use crate::view::text;
 use freely_desktop::onboarding::Step;
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
-use freely_mac_host::protocol::{MeetingAudioAction, MeetingLanguage};
+use freely_mac_host::protocol::MeetingLanguage;
 use gpui::{div, prelude::*, px, rgb, Context, CursorStyle, Div, Pixels};
 
 impl UpdateNotice {
@@ -86,7 +86,10 @@ impl PanelView {
         let tr = |english, russian| text(language, english, russian);
         // When controls wrap they can consume the entire meeting height.
         // Keep the answer and transcript reachable in the same scroll area.
-        let scroll_controls = self.uses_large_text() || (small_panel && self.preparation.is_some());
+        let scroll_controls = self.uses_large_text()
+            || (small_panel && self.preparation.is_some())
+            || self.session.error.is_some()
+            || self.has_diagnostics_feedback();
         let accessibility = self
             .accessibility
             .clone()
@@ -116,8 +119,16 @@ impl PanelView {
         if let Some(prep) = self.preparation.as_ref().filter(|_| !self.session_running) {
             self.render_setup(panel, prep, accessibility.as_ref(), cx)
         } else {
-            self.render_meeting(panel, scroll_controls, accessibility.as_ref(), cx)
+            self.render_meeting(panel, scroll_controls, width, accessibility.as_ref(), cx)
         }
+    }
+
+    pub(super) fn narrow_header(&self, width: Pixels) -> bool {
+        width < px(440.0 * f32::from(self.text_size.saved) / 100.0)
+    }
+
+    pub(super) fn header_has_actions(&self, width: Pixels) -> bool {
+        self.session_running && width >= px(620.0 * f32::from(self.text_size.saved) / 100.0)
     }
 
     fn header_status(
@@ -243,7 +254,14 @@ impl PanelView {
         let scale = f32::from(self.text_size.saved) / 100.0;
         let tight = unlock && width < px(480.0 * scale);
         let short_step = unlock && width < px(350.0 * scale);
-        let gap = px(if tight { 12.0 } else { 12.0 * scale });
+        let narrow = self.narrow_header(width);
+        let gap = px(if self.session_running {
+            6.0
+        } else if tight {
+            12.0
+        } else {
+            12.0 * scale
+        });
         let title = div()
             .flex()
             .flex_1()
@@ -252,9 +270,18 @@ impl PanelView {
             .gap(gap)
             .pr(gap)
             .h_full()
-            .when(!tight || width >= px(330.0 * scale), |title| {
-                title.child(div().text_lg().child("Freely"))
-            })
+            .when(
+                (!tight || width >= px(330.0 * scale))
+                    && (!self.session_running || width >= px(560.0 * scale)),
+                |title| {
+                    title.child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Freely"),
+                    )
+                },
+            )
             .child(
                 div()
                     .flex_1()
@@ -280,7 +307,7 @@ impl PanelView {
             .when_some(header_update, |row, notice| {
                 self.update_actions(row, notice, language, cx)
             })
-            .when(self.session_running, |header| {
+            .when(self.session_running && !narrow, |header| {
                 let timer = meeting_timer(self.session.elapsed_seconds);
                 header.child(
                     div()
@@ -295,7 +322,20 @@ impl PanelView {
                         .child(timer),
                 )
             })
-            .when(self.can_collapse_meeting(), |header| {
+            .when(
+                self.preparation.is_some()
+                    && (self.session_running
+                        || (update.is_none()
+                            && !unlock
+                            && width >= px(515.0 * scale)
+                            && (preparing || onboarding))),
+                |header| header.child(self.privacy_button(accessibility, cx)),
+            )
+            .when(
+                self.header_has_actions(width) && self.can_show_actions(),
+                |header| header.child(self.actions_button(accessibility, cx)),
+            )
+            .when(!narrow && self.can_collapse_meeting(), |header| {
                 header.child(self.meeting_panel_control(
                     "collapse-meeting",
                     tr("Collapse", "Свернуть"),
@@ -313,18 +353,6 @@ impl PanelView {
                     cx,
                 ))
             })
-            .when_some(
-                self.meeting_audio_control(MeetingAudioAction::RevokeCloudSpeech),
-                |header, control| {
-                    header.child(self.meeting_panel_control(
-                        "speech-revoke",
-                        tr("Stop sending audio", "Остановить передачу аудио"),
-                        MeetingPanelControl::Audio(control),
-                        accessibility,
-                        cx,
-                    ))
-                },
-            )
             .when(unlock, |header| {
                 header.child(
                     self.meeting_panel_control(

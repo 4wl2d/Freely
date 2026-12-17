@@ -38,6 +38,7 @@ impl PanelRuntime {
 
             Message::Actions(input) => self.actions(cx, input, running)?,
             Message::SetPositionLock(locked) => self.set_position_lock(cx, locked)?,
+            Message::SetCapturePrivacy(enabled) => self.set_capture_privacy(cx, enabled)?,
             Message::FocusReading => self.focus_reading(running),
             Message::SelectAllReading => self.select_all_reading(cx, running)?,
             Message::CopySelection(expected) => self.copy_selection(cx, running, expected)?,

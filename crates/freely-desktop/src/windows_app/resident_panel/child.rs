@@ -28,6 +28,7 @@ use tokio::time::{sleep, timeout};
 pub(in crate::windows_app) struct PanelStartup {
     pub state: DisplayShareState,
     pub shortcuts_available: bool,
+    pub capture_privacy: bool,
     pub requests: mpsc::Receiver<ControlRequest>,
     pub ready: oneshot::Sender<()>,
     pub permit: oneshot::Receiver<()>,
@@ -44,7 +45,7 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
         .worker_threads(1)
         .enable_all()
         .build()?;
-    let (pipe, shortcuts_available) = runtime.block_on(async {
+    let (pipe, shortcuts_available, capture_privacy) = runtime.block_on(async {
         timeout(BOOTSTRAP_TIMEOUT, async {
             let mut pipe = connect_host(&name, parent_pid).await?;
             close_trace::mark("panel-owner-authenticated");
@@ -52,8 +53,10 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
             expect_frame(&mut pipe, BOOT).await?;
             let shortcuts = pipe.read_u8().await?;
             ensure!(shortcuts <= 1, "invalid recovery shortcut state");
+            let privacy = pipe.read_u8().await?;
+            ensure!(privacy <= 1, "invalid capture privacy state");
             close_trace::mark("panel-boot-received");
-            Ok::<_, anyhow::Error>((pipe, shortcuts == 1))
+            Ok::<_, anyhow::Error>((pipe, shortcuts == 1, privacy == 1))
         })
         .await
         .context("waiting for the resident Windows owner")?
@@ -74,6 +77,7 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
         PanelStartup {
             state,
             shortcuts_available,
+            capture_privacy,
             requests,
             ready,
             permit,

@@ -13,6 +13,7 @@ mod answer_setup;
 mod audio_choices;
 mod backdrop;
 mod capture;
+mod capture_privacy;
 mod chatgpt_settings;
 mod close_trace;
 mod compact_position;
@@ -139,6 +140,7 @@ struct LiveMeeting {
     hotkey_issue: Option<hotkey::HintShortcutIssue>,
     question: Option<QuestionComposer>,
     expanded: bool,
+    preferences_open: bool,
     compact_text_scale_before_show: Option<f32>,
     panel_scroll: ScrollHandle,
     confirm_end: bool,
@@ -162,6 +164,7 @@ enum MeetingFile {
 
 struct QuestionComposer {
     input: Entity<TextField>,
+    anchor: gpui::ScrollAnchor,
     _submit: Subscription,
 }
 
@@ -311,6 +314,7 @@ impl Desktop {
 }
 
 struct SetupWindow {
+    capture_privacy: capture_privacy::Controller,
     actions: Option<actions::Actions>,
     action_focus: gpui::FocusHandle,
     accessibility: Option<Rc<accessibility::Bridge>>,
@@ -347,6 +351,7 @@ impl SetupWindow {
             owner.set_position_locked(desktop.settings.preferences.panel.position_locked);
         }
         let mut setup = Self {
+            capture_privacy: capture_privacy::Controller::new(cx),
             actions: None,
             action_focus: cx.focus_handle().tab_stop(false),
             accessibility: None,

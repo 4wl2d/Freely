@@ -7,6 +7,7 @@
 pub mod audio_capture;
 mod audio_properties;
 pub mod audio_tap;
+pub mod capture_privacy;
 mod clock;
 pub mod coreml_process;
 pub mod coreml_tdt;

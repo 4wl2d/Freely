@@ -17,10 +17,20 @@ impl<T: Copy> Menu<T> {
         colors: Colors,
         send: impl Fn(Input, &mut Window, &mut App) + Clone + 'static,
     ) -> Div {
+        self.render_with_rows(window, colors, send, |_, _, _, _| None)
+    }
+
+    pub fn render_with_rows(
+        &self,
+        window: &Window,
+        colors: Colors,
+        send: impl Fn(Input, &mut Window, &mut App) + Clone + 'static,
+        mark: impl Fn(uuid::Uuid, usize, &'static str, bool) -> Option<gpui::AnyElement>,
+    ) -> Div {
         let id = self.id;
         let viewport = window.viewport_size();
         let width = (window.rem_size() * 21.25).min(viewport.width - px(24.));
-        let height = px(360.).min(viewport.height - px(24.));
+        let height = (window.rem_size() * 29.).min(viewport.height - px(24.));
         let close = send.clone();
         let dismiss = send.clone();
 
@@ -53,14 +63,17 @@ impl<T: Copy> Menu<T> {
             let row = &self.rows[index];
             let send = send.clone();
             let selected = position == self.selected;
-            div()
+            let item = div()
                 .id(("action-row", index))
+                .relative()
+                .rounded_md()
                 .px_3()
                 .py_1()
                 .when(selected, |item| {
                     item.bg(rgb(colors.accent)).text_color(rgb(colors.panel))
                 })
                 .child(div().child(self.label(row.name)))
+                .children(mark(id, index, self.label(row.name), row.action.is_some()))
                 .when(row.action.is_none(), |item| {
                     item.child(
                         div()
@@ -71,9 +84,26 @@ impl<T: Copy> Menu<T> {
                 })
                 .when(row.action.is_some(), |item| {
                     item.cursor_pointer()
-                        .hover(move |style| style.underline())
+                        .when(!selected, |item| {
+                            item.hover(move |style| style.bg(rgba((colors.accent << 8) | 0x1c)))
+                        })
                         .on_click(move |_, window, cx| send(Input::Click(id, index), window, cx))
+                });
+            div()
+                .px_1()
+                .when_some(self.heading(position), |block, title| {
+                    block.child(
+                        div()
+                            .pt_2()
+                            .pb_1()
+                            .px_3()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(colors.muted))
+                            .child(title),
+                    )
                 })
+                .child(item)
         });
         let list = div()
             .id("actions-list")

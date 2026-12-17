@@ -105,6 +105,7 @@ impl Strip {
         window.setBackgroundColor(Some(&dot_pattern()));
         window.setAlphaValue(alpha(snapped));
         window.setLevel(panel.level());
+        freely_platform_mac::capture_privacy::protect(&window);
         window.orderWindow_relativeTo(NSWindowOrderingMode::Below, panel.windowNumber());
         Self {
             window,

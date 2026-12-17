@@ -49,6 +49,138 @@ namespace Freely.InstalledTests
             }
         }
 
+        public sealed class PrivacySample
+        {
+            public uint? Affinity { get; internal set; }
+            public string Desktop { get; internal set; } = "unavailable";
+            public string PrintWindowClient { get; internal set; } = "unavailable";
+            public int BackgroundMatches { get; internal set; }
+            public int Samples { get; internal set; }
+        }
+
+        // Only used on the hosted unavailable-source meeting. Never return pixels from the desktop.
+        public static PrivacySample MeasurePrivacy(Process panel, IntPtr window)
+        {
+            SafeProcessHandle process = panel.SafeHandle;
+            int pid = panel.Id;
+            return Task.Run(() =>
+            {
+                IntPtr oldDpi = SetThreadDpiAwarenessContext(PerMonitorAwareV2);
+                if (oldDpi == IntPtr.Zero) throw new InvalidOperationException("Missing screenshot DPI context.");
+                try
+                {
+                    VerifyWindow(process, pid, window);
+                    Rectangle bounds = ClientBounds(window);
+                    var sample = new PrivacySample();
+                    // The readback API isn't available for every window style.
+                    if (GetWindowDisplayAffinity(window, out uint affinity)) sample.Affinity = affinity;
+                    MeasureDesktop(window, bounds, sample);
+                    // PrintWindow asks Freely to render. Report this distinct path even when
+                    // the compositor omits the window from desktop screenshots.
+                    using (var image = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb))
+                    {
+                        if (PrintClient(window, image)) sample.PrintWindowClient = HasContent(image) ? "detail" : "noDetail";
+                    }
+                    VerifyWindow(process, pid, window);
+                    return sample;
+                }
+                finally { SetThreadDpiAwarenessContext(oldDpi); }
+            }).WaitAsync(TimeSpan.FromSeconds(7)).GetAwaiter().GetResult();
+        }
+
+        private static void MeasureDesktop(IntPtr window, Rectangle bounds, PrivacySample sample)
+        {
+            // A split black/white underlay proves actual omission, as opposed to a blank
+            // rectangle, a failed read or a hidden window. Neither half can activate.
+            const uint blackRect = 4, whiteRect = 6;
+            int half = Math.Min(256, bounds.Width / 2 - 12);
+            int height = Math.Min(160, bounds.Height - 24);
+            var origin = new Point(bounds.Width / 2 - half, (bounds.Height - height) / 2);
+            if (!ClientToScreen(window, ref origin)) throw new InvalidOperationException("No client origin.");
+            var area = new Rectangle(origin.X, origin.Y, half * 2, height);
+            IntPtr left = IntPtr.Zero, right = IntPtr.Zero;
+            try
+            {
+                left = PlaceUnderlay(window, area.X, area.Y, half, height, blackRect);
+                right = PlaceUnderlay(window, area.X + half, area.Y, half, height, whiteRect);
+                Thread.Sleep(100);
+                if (DwmFlush() < 0) { sample.Desktop = "noComposition"; return; }
+                if (!Unobscured(window, area)) { sample.Desktop = "obscured"; return; }
+                using (var image = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppRgb))
+                {
+                    using (Graphics graphics = Graphics.FromImage(image))
+                    {
+                        IntPtr screen = GetDC(IntPtr.Zero);
+                        if (screen == IntPtr.Zero) return;
+                        try
+                        {
+                            IntPtr dc = graphics.GetHdc();
+                            try
+                            {
+                                const uint sourceCopy = 0x00CC0020, captureBlt = 0x40000000;
+                                if (!BitBlt(dc, 0, 0, area.Width, area.Height, screen, area.X, area.Y,
+                                        sourceCopy | captureBlt)) return;
+                            }
+                            finally { graphics.ReleaseHdc(dc); }
+                        }
+                        finally { ReleaseDC(IntPtr.Zero, screen); }
+                    }
+                    if (!Unobscured(window, area)) { sample.Desktop = "obscured"; return; }
+                    for (int row = 1; row < 16; row += 2)
+                    {
+                        for (int column = 1; column < 32; column += 2)
+                        {
+                            Color pixel = image.GetPixel(area.Width * column / 32, area.Height * row / 16);
+                            int expected = column < 16 ? 0 : 255;
+                            sample.Samples++;
+                            if (Math.Abs(pixel.R - expected) <= 8 && Math.Abs(pixel.G - expected) <= 8 &&
+                                Math.Abs(pixel.B - expected) <= 8) sample.BackgroundMatches++;
+                        }
+                    }
+                    sample.Desktop = HasContent(image) ? "detail" :
+                        (sample.BackgroundMatches == sample.Samples ? "underlay" : "noDetail");
+                }
+            }
+            finally
+            {
+                if (right != IntPtr.Zero) DestroyWindow(right);
+                if (left != IntPtr.Zero) DestroyWindow(left);
+            }
+        }
+
+        private static bool Unobscured(IntPtr window, Rectangle area)
+        {
+            const uint root = 2;
+            foreach (int x in new[] { area.Left, area.Left + area.Width / 2, area.Right - 1 })
+                foreach (int y in new[] { area.Top, area.Top + area.Height / 2, area.Bottom - 1 })
+                    if (GetAncestor(WindowFromPoint(new Point(x, y)), root) != window) return false;
+            return true;
+        }
+
+        private static IntPtr PlaceUnderlay(IntPtr window, int x, int y, int width, int height, uint style)
+        {
+            const uint noActivateTool = 0x08000080, disabledPopup = 0x88000000, showWithoutActivation = 0x50;
+            IntPtr handle = CreateWindowExW(noActivateTool, "STATIC", null, disabledPopup | style,
+                x, y, width, height, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            if (handle == IntPtr.Zero || !SetWindowPos(handle, window, x, y, width, height, showWithoutActivation)
+                || !UpdateWindow(handle))
+            {
+                if (handle != IntPtr.Zero) DestroyWindow(handle);
+                throw new InvalidOperationException("Could not set up the capture test background.");
+            }
+            return handle;
+        }
+
+        private static bool PrintClient(IntPtr window, Bitmap image)
+        {
+            using (Graphics graphics = Graphics.FromImage(image))
+            {
+                IntPtr dc = graphics.GetHdc();
+                try { return PrintWindow(window, dc, ClientOnly | RenderFullContent); }
+                finally { graphics.ReleaseHdc(dc); }
+            }
+        }
+
         private static HostedSetupScreenshot CaptureClient(SafeProcessHandle process, int pid, IntPtr window)
         {
             IntPtr oldDpi = SetThreadDpiAwarenessContext(PerMonitorAwareV2);
@@ -69,19 +201,7 @@ namespace Freely.InstalledTests
                     bounds = ClientBounds(window);
                     using (var image = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb))
                     {
-                        bool printed;
-                        using (Graphics graphics = Graphics.FromImage(image))
-                        {
-                            IntPtr dc = graphics.GetHdc();
-                            try
-                            {
-                                printed = PrintWindow(window, dc, ClientOnly | RenderFullContent);
-                            }
-                            finally
-                            {
-                                graphics.ReleaseHdc(dc);
-                            }
-                        }
+                        bool printed = PrintClient(window, image);
                         attempts++;
                         if (printed) successfulPrints++;
                         VerifyWindow(process, pid, window);
@@ -185,6 +305,32 @@ namespace Freely.InstalledTests
 
         [DllImport("user32.dll")]
         private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowDisplayAffinity(IntPtr window, out uint affinity);
+        [DllImport("user32.dll")]
+        private static extern bool ClientToScreen(IntPtr window, ref Point location);
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(Point location);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern IntPtr CreateWindowExW(uint extended, string type, string title, uint style,
+            int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+        [DllImport("user32.dll")]
+        private static extern bool UpdateWindow(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern bool DestroyWindow(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr window, IntPtr dc);
+        [DllImport("gdi32.dll")]
+        private static extern bool BitBlt(IntPtr dest, int x, int y, int width, int height,
+            IntPtr source, int sourceX, int sourceY, uint operation);
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmFlush();
         [DllImport("user32.dll")]
         private static extern bool PrintWindow(IntPtr window, IntPtr target, uint flags);
         [DllImport("user32.dll")]

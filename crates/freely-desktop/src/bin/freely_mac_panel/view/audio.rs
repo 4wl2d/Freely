@@ -89,7 +89,7 @@ pub(super) fn audio_sources(
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_2()
+            .gap_1()
             .child(format!("{name} · {}", audio_activity(activity, language)))
             .when_some(toggle, |row, control| {
                 let (id, action) = match control.action {
@@ -158,11 +158,12 @@ pub(super) fn audio_sources(
             div()
                 .flex()
                 .flex_wrap()
-                .gap_3()
+                .gap_x_3()
+                .gap_y_1()
                 .child(source_row(
                     "retry-microphone",
                     MeetingAudioSource::Microphone,
-                    tr("Microphone", "Микрофон"),
+                    tr("Mic", "Микрофон"),
                     session.microphone_activity,
                 ))
                 .child(source_row(

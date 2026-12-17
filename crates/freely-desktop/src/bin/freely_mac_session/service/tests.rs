@@ -171,7 +171,7 @@ fn only_a_confirmed_clean_end_can_acknowledge_hidden_idle() {
 }
 
 // Exercise the real coordinator with fixture audio and an in-process recognizer.
-async fn start_streaming_fixture(ui: &SessionUi) -> preparation::StartedSession {
+pub(super) async fn start_streaming_fixture(ui: &SessionUi) -> preparation::StartedSession {
     use freely_app::{AppStateSlices, CloudSpeechRecipient, CloudSpeechRoute, SessionCoordinator};
     use freely_audio::{
         SpeechStreamFuture, StreamingSpeechIo, StreamingSpeechSource, StreamingSpeechTranscribing,

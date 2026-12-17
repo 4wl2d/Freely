@@ -142,6 +142,48 @@ case "welcome-background":
         fail("Missing first-run appearance sample")
     }
     output(["dark": max(color.redComponent, color.greenComponent, color.blueComponent) < 0.5])
+case "privacy-sample":
+    // Keep Freely in front of an opaque marker on the disposable desktop.
+    // Check the composite, not NSWindow's requested sharing attribute.
+    guard args.count == 7, ["before", "during", "after", "actions"].contains(args[5]),
+          let number = UInt32(args[6]) else { fail("Expected a privacy step and window") }
+    let first = point(1), last = point(3)
+    _ = NSApplication.shared
+    let backing = NSPanel(contentRect: NSScreen.main!.frame, styleMask: [.borderless, .nonactivatingPanel],
+                          backing: .buffered, defer: false)
+    backing.level = NSWindow.Level(rawValue: 2)
+    backing.ignoresMouseEvents = true
+    backing.hidesOnDeactivate = false
+    backing.hasShadow = false
+    backing.backgroundColor = NSColor(srgbRed: 0, green: 1, blue: 0, alpha: 1)
+    backing.orderFrontRegardless()
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.35))
+    func sample(_ kind: String, _ options: [String]) throws -> NSBitmapImageRep? {
+        let path = "/tmp/freely-results/privacy-\(args[5])-\(kind).png"
+        let capture = Process()
+        capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        capture.arguments = ["-x"] + options + [path]
+        capture.standardError = FileHandle.nullDevice
+        try capture.run()
+        capture.waitUntilExit()
+        guard capture.terminationStatus == 0, let data = try? Data(contentsOf: URL(fileURLWithPath: path))
+        else { return nil }
+        return NSBitmapImageRep(data: data)
+    }
+    guard let desktop = try sample("display", ["-D", "1"]),
+          desktop.pixelsWide == Int(NSScreen.main!.frame.width),
+          desktop.pixelsHigh == Int(NSScreen.main!.frame.height) else { fail("Missing 1x guest display capture") }
+    let direct = try sample("window", ["-o", "-l\(number)"])
+    var tested = 0, through = 0
+    for y in stride(from: Int(first.y) + 12, through: Int(last.y) - 12, by: 9) {
+        for x in stride(from: Int(first.x) + 12, through: Int(last.x) - 12, by: 9) {
+            guard let c = desktop.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { fail("Missing pixel") }
+            tested += 1
+            if c.greenComponent > 0.95 && c.redComponent < 0.05 && c.blueComponent < 0.05 { through += 1 }
+        }
+    }
+    backing.orderOut(nil)
+    output(["samples": tested, "underlay": through, "directImage": direct != nil])
 case "welcome-transparency":
     // Change only what is behind the floating panel. A window-only capture
     // cannot tell whether the compositor actually shows the desktop through it.

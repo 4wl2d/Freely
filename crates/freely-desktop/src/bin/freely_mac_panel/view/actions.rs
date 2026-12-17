@@ -1,14 +1,14 @@
-use super::{button, presentation, screen_context, PanelView};
+use super::{presentation, screen_context, DiagnosticsOrigin, PanelView};
 use crate::appearance::colors;
 use crate::native::meeting_accessibility::{
-    AnswerControl, Frame as AccessibilityFrame, MeetingPanelControl, Target,
+    AnswerControl, Choice, Frame as AccessibilityFrame, MeetingPanelControl, Target,
 };
 use crate::native::NativePanel;
 use crate::preparation::Preparation;
 use crate::settings_window::SettingsSection;
 use crate::view::text;
 use crate::Message;
-use freely_desktop::action_menu::{Colors, Effect, Input, Menu, Row};
+use freely_desktop::action_menu::{Colors, Effect, Group, Input, Menu, Row};
 use freely_desktop::audio_actions::SourceAction;
 use freely_mac_host::protocol::{
     MeetingAudioAction, MeetingAudioSource, MeetingLanguage, MeetingQuickAction, Route, ShellAction,
@@ -26,9 +26,33 @@ enum Command {
     Position(bool),
     Presentation,
     Screen,
+    Diagnostics,
 }
 
 impl Command {
+    fn identifier(self, index: usize) -> String {
+        match self {
+            Self::Quick(action) => Target::from(action).identifier(),
+            Self::Panel(MeetingPanelControl::SharingPrivacy) => {
+                Target::MeetingSharingPrivacy.identifier()
+            }
+            Self::Panel(MeetingPanelControl::NextAnswerLanguage) => {
+                Target::MeetingNextAnswerLanguage.identifier()
+            }
+            Self::Panel(MeetingPanelControl::SetCapturePrivacy(_)) => {
+                Target::CapturePrivacy.identifier()
+            }
+            Self::Diagnostics => Target::DiagnosticsSave.identifier(),
+            Self::Presentation => "freely-presentation",
+            Self::Screen => "freely-screen-context",
+            Self::Answer(AnswerControl::Displayed(action, _)) => {
+                return format!("freely-{}", action.id())
+            }
+            _ => return format!("freely-action-row-{index}"),
+        }
+        .to_owned()
+    }
+
     fn message(self) -> Message {
         match self {
             Self::Panel(control) => control.message(),
@@ -38,6 +62,7 @@ impl Command {
             Self::Position(locked) => Message::SetPositionLock(locked),
             Self::Presentation => Message::Presentation(presentation::Action::Open),
             Self::Screen => Message::ScreenContext(screen_context::Action::Open),
+            Self::Diagnostics => Message::ChooseDiagnostics(DiagnosticsOrigin::Primary),
         }
     }
 }
@@ -74,8 +99,13 @@ impl PanelView {
         use Command::Panel;
         use MeetingPanelControl as P;
         let mut rows = Vec::new();
+        let privacy = Row::capture_privacy(
+            self.capture_privacy,
+            Panel(P::SetCapturePrivacy(!self.capture_privacy)),
+        );
         if !self.session_running {
             use SettingsSection::*;
+            rows.push(privacy);
             rows.extend(Row::settings(
                 [
                     SoundAndSpeech,
@@ -88,13 +118,30 @@ impl PanelView {
                 .map(Command::Settings),
             ));
         } else {
+            if self.can_quick_actions() {
+                rows.extend(Row::quick(Command::Quick));
+            }
+            if !self.session.transcription_only {
+                rows.push(
+                    Row::new(
+                        "Focus question",
+                        "Перейти к вопросу",
+                        "ask ввод",
+                        Panel(P::FocusQuestion),
+                    )
+                    .group(Group::AI),
+                );
+            }
             if matches!(self.route, Route::Transcript) {
-                rows.push(Row::new(
-                    "Jump to latest",
-                    "К последней реплике",
-                    "scroll прокрутка",
-                    Panel(P::JumpToLatest),
-                ));
+                rows.push(
+                    Row::new(
+                        "Jump to latest",
+                        "К последней реплике",
+                        "scroll прокрутка",
+                        Panel(P::JumpToLatest),
+                    )
+                    .group(Group::Session),
+                );
             } else {
                 if let Some(generation) = self
                     .session
@@ -120,8 +167,23 @@ impl PanelView {
                     self.answer_control(action).map(Command::Answer)
                 }));
             }
-            if self.can_quick_actions() && self.has_answer_connection() {
-                rows.extend(Row::quick(Command::Quick));
+            if !self.session.transcription_only {
+                rows.extend([
+                    Row::new(
+                        "Answer",
+                        "Ответ",
+                        "show открыть",
+                        Panel(P::SelectRoute(Route::Answer)),
+                    )
+                    .group(Group::Session),
+                    Row::new(
+                        "Transcript",
+                        "Транскрипт",
+                        "speech речь",
+                        Panel(P::SelectRoute(Route::Transcript)),
+                    )
+                    .group(Group::Session),
+                ]);
             }
             for (action, en, ru) in [
                 (
@@ -141,7 +203,15 @@ impl PanelView {
                 ),
             ] {
                 if let Some(control) = self.meeting_audio_control(action) {
-                    rows.push(Row::new(en, ru, "audio звук", Panel(P::Audio(control))));
+                    rows.push(
+                        Row::new(en, ru, "audio звук", Panel(P::Audio(control))).group(
+                            if action == MeetingAudioAction::RevokeCloudSpeech {
+                                Group::Audio
+                            } else {
+                                Group::Session
+                            },
+                        ),
+                    );
                 }
             }
             for source in [
@@ -167,72 +237,71 @@ impl PanelView {
                     ));
                 }
             }
-            if !self.session.transcription_only {
-                rows.extend([
-                    Row::new(
-                        "Answer",
-                        "Ответ",
-                        "show открыть",
-                        Panel(P::SelectRoute(Route::Answer)),
-                    ),
-                    Row::new(
-                        "Transcript",
-                        "Транскрипт",
-                        "speech речь",
-                        Panel(P::SelectRoute(Route::Transcript)),
-                    ),
-                    Row::new(
-                        "Focus question",
-                        "Перейти к вопросу",
-                        "ask ввод",
-                        Panel(P::FocusQuestion),
-                    ),
-                ]);
-            }
+            rows.push(privacy);
             if self.presentation_status().is_some() {
-                rows.push(Row::new(
-                    "Presentation",
-                    "Презентация",
-                    "share показ",
-                    Command::Presentation,
-                ));
+                rows.push(
+                    Row::new(
+                        "Presentation",
+                        "Презентация",
+                        "share показ",
+                        Command::Presentation,
+                    )
+                    .group(Group::Sharing),
+                );
             }
             if self.screen_context_route().is_some() && !self.screen_picker.has_automatic() {
-                rows.push(Row::new(
-                    "Screen context",
-                    "Контекст экрана",
-                    "image снимок",
-                    Command::Screen,
-                ));
+                rows.push(
+                    Row::new(
+                        "Screen context",
+                        "Контекст экрана",
+                        "image снимок",
+                        Command::Screen,
+                    )
+                    .group(Group::Sharing),
+                );
             }
             if self.can_open_meeting_privacy() {
-                rows.push(Row::new(
-                    "Sharing privacy",
-                    "Конфиденциальность показа",
-                    "settings настройки",
-                    Panel(P::SharingPrivacy),
-                ));
+                rows.push(
+                    Row::new(
+                        "Hide for display sharing…",
+                        "Скрыть для показа экрана…",
+                        "sharing privacy settings lock конфиденциальность настройки",
+                        Panel(P::SharingPrivacy),
+                    )
+                    .group(Group::Sharing),
+                );
             }
             if self.can_open_meeting_answer_language() {
-                rows.push(Row::new(
-                    "Next meeting language",
-                    "Язык следующей встречи",
-                    "settings настройки",
-                    Panel(P::NextAnswerLanguage),
-                ));
+                rows.push(
+                    Row::new(
+                        "Next meeting language",
+                        "Язык следующей встречи",
+                        "settings настройки",
+                        Panel(P::NextAnswerLanguage),
+                    )
+                    .group(Group::Interface),
+                );
             }
-            rows.push(Row::new(
-                "Collapse",
-                "Свернуть",
-                "compact компактный",
-                Panel(P::Collapse),
-            ));
-            rows.push(Row::new(
-                "End meeting…",
-                "Завершить встречу…",
-                "save export сохранить",
-                Panel(P::End),
-            ));
+            if self.diagnostics_owner(DiagnosticsOrigin::Primary).is_some() {
+                rows.push(
+                    Row::new(
+                        "Save diagnostics…",
+                        "Сохранить диагностику…",
+                        "report export отчёт",
+                        Command::Diagnostics,
+                    )
+                    .group(Group::Interface),
+                );
+            }
+            rows.push(
+                Row::new(
+                    "Collapse",
+                    "Свернуть",
+                    "compact компактный",
+                    Panel(P::Collapse),
+                )
+                .group(Group::Interface),
+            );
         }
         if !self.position_saving {
             rows.push(Row::position(
@@ -240,12 +309,26 @@ impl PanelView {
                 Command::Position(!self.position_locked),
             ));
         }
-        rows.push(Row::new(
-            "Hide Freely",
-            "Скрыть Freely",
-            "window окно",
-            Panel(P::Hide),
-        ));
+        rows.push(
+            Row::new(
+                "Hide Freely",
+                "Скрыть Freely",
+                "window окно",
+                Panel(P::Hide),
+            )
+            .group(Group::Interface),
+        );
+        if self.session_running {
+            rows.push(
+                Row::new(
+                    "End meeting…",
+                    "Завершить встречу…",
+                    "save export сохранить",
+                    Panel(P::End),
+                )
+                .group(Group::End),
+            );
+        }
         rows
     }
 
@@ -295,15 +378,20 @@ impl PanelView {
         self.action_scope().is_some()
     }
 
-    pub(crate) fn actions_button(&self, cx: &Context<Self>) -> Stateful<Div> {
-        button(
+    pub(crate) fn actions_button(
+        &self,
+        frame: Option<&AccessibilityFrame>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        self.meeting_panel_control(
             "open-actions",
             text(self.settings_language(), "Actions ⌘K", "Действия ⌘K"),
-            false,
+            MeetingPanelControl::Actions,
+            frame,
+            cx,
         )
-        .on_click(cx.listener(|view, _, _, _| {
-            let _ = view.send.send(Message::Actions(Input::Toggle));
-        }))
+        .text_sm()
+        .px_2()
     }
 
     pub(super) fn render_actions(&self, window: &Window) -> Option<Div> {
@@ -311,7 +399,8 @@ impl PanelView {
         let colors = colors();
         let send = self.send.clone();
         let language = self.settings_language();
-        let overlay = menu.render(
+        let accessibility = self.accessibility.clone().map(AccessibilityFrame::new);
+        let overlay = menu.render_with_rows(
             window,
             Colors {
                 panel: colors.panel,
@@ -322,23 +411,32 @@ impl PanelView {
             move |input, _, _| {
                 let _ = send.send(Message::Actions(input));
             },
+            |id, index, label, enabled| {
+                let frame = accessibility.as_ref().filter(|_| enabled)?;
+                Some(
+                    frame
+                        .choice_marker(
+                            menu.row_action(index)?.identifier(index),
+                            label.to_string(),
+                            Choice::MenuRow(id, index),
+                        )
+                        .into_any_element(),
+                )
+            },
         );
-        Some(
-            overlay.when_some(self.accessibility.clone(), |overlay, bridge| {
-                let frame = AccessibilityFrame::new(bridge);
-                overlay
-                    .child(frame.marker(
-                        Target::ActionFilter,
-                        text(language, "Search actions", "Поиск действий").into(),
-                        Some(menu.filter_text()),
-                    ))
-                    .child(frame.marker(
-                        Target::ActionSelection,
-                        text(language, "Selected action", "Выбранное действие").into(),
-                        Some(menu.selection_text()),
-                    ))
-            }),
-        )
+        Some(overlay.when_some(accessibility, |overlay, frame| {
+            overlay
+                .child(frame.marker(
+                    Target::ActionFilter,
+                    text(language, "Search actions", "Поиск действий").into(),
+                    Some(menu.filter_text()),
+                ))
+                .child(frame.marker(
+                    Target::ActionSelection,
+                    text(language, "Selected action", "Выбранное действие").into(),
+                    Some(menu.selection_text()),
+                ))
+        }))
     }
 }
 

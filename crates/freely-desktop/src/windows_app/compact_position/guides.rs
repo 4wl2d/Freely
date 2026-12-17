@@ -182,6 +182,7 @@ impl Strip {
             if !painted {
                 return None;
             }
+            crate::windows_app::capture_privacy::before_show(self.hwnd);
             SetWindowPos(
                 self.hwnd,
                 Some(panel),

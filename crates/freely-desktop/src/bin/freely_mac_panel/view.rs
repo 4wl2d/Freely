@@ -96,6 +96,7 @@ pub struct PanelView {
     pub(super) provider_fields: crate::native::provider_fields::ProviderFields,
     pub(super) drag_header: crate::placement::DragHeader,
     pub(super) position_locked: bool,
+    pub(super) capture_privacy: bool,
     pub(super) position_saving: bool,
     pub(super) position_error: bool,
     pub(super) accessibility: Option<Weak<MeetingAccessibility>>,
@@ -170,6 +171,7 @@ impl PanelView {
             provider_fields: Default::default(),
             drag_header: Default::default(),
             position_locked: false,
+            capture_privacy: false,
             position_saving: false,
             position_error: false,
             accessibility: None,
@@ -273,10 +275,10 @@ impl Render for PanelView {
         let panel = if let Some(settings) = settings {
             self.render_settings(settings, cx)
         } else if self.compact_meeting {
-            self.render_compact_meeting(cx)
+            self.render_compact_meeting(window.viewport_size().width, cx)
         } else {
             let size = window.viewport_size();
-            let small_panel = size.width < px(720.0) || size.height < px(600.0);
+            let small_panel = size.width < px(620.0) || size.height < px(480.0);
             self.render_panel(small_panel, size.width, cx)
         };
         let root = if let Some(tint) = backdrop.content_tint {

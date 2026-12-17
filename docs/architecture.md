@@ -157,9 +157,9 @@ different places.
 1. [The quick action list](../crates/freely-desktop/src/ui/quick_actions.rs)
    owns the stable control ID, order, English and Russian labels and search
    aliases. [Menu rows](../crates/freely-desktop/src/ui/action_menu/row.rs)
-   and the [Mac](../crates/freely-desktop/src/bin/freely_mac_panel/view/meeting.rs)
-   and [Windows](../crates/freely-desktop/src/windows_app/view/meeting_answer.rs)
-   buttons use that list. A copy change belongs here.
+   supply the [Mac](../crates/freely-desktop/src/bin/freely_mac_panel/view/actions.rs)
+   and [Windows](../crates/freely-desktop/src/windows_app/actions.rs)
+   Actions menus. A copy change belongs here.
 2. The Mac host forwards a [meeting command](../crates/freely-mac-host/src/protocol/meeting.rs)
    to the [session helper](../crates/freely-desktop/src/bin/freely_mac_session/service/meeting/commands.rs).
    On Windows, [the control handler](../crates/freely-desktop/src/windows_app/meeting_controls.rs)

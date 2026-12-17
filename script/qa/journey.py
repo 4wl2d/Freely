@@ -209,6 +209,33 @@ class Journey:
         time.sleep(.15)
         capture(name, self.frame())
 
+    def privacy(self, enabled):
+        before = self.current()
+        require(before["capture_privacy"] is not enabled, "Unexpected initial privacy state")
+        bounds = self.frame()
+        self.click("capture-privacy")
+        wait("The host missed the privacy change", lambda: self.current()["capture_privacy"] is enabled)
+        label = "Privacy on · Limited" if enabled else "Privacy off"
+        wait("Missing privacy state", lambda: self.control("capture-privacy")["title"] == label)
+        after = self.current()
+        require(after["visible"] and after["revision"] == before["revision"] and self.frame() == bounds,
+                "Privacy changed the local window")
+        require(after["session_status"] == before["session_status"] and after["route"] == before["route"]
+                and after["draft_utf16_len"] == before["draft_utf16_len"], "Privacy changed the meeting")
+        self.record("privacy-toggle", after, enabled=enabled)
+
+    def privacy_sample(self, step):
+        bounds = self.frame()
+        x, y = int(bounds["X"]), int(bounds["Y"])
+        outcome = probe("privacy-sample", x, y, x + int(bounds["Width"]) - 1,
+                        y + int(bounds["Height"]) - 1, step, self.window)
+        self.record("privacy-" + step, self.current(), **outcome)
+        require(outcome["samples"] > 100, "Empty privacy sample")
+        if step in ("during", "actions"):
+            require(outcome["samples"] == outcome["underlay"], "Panel visible in the guest display capture")
+        else:
+            require(not outcome["underlay"] and outcome["directImage"], "Missing visible control capture")
+
     def menu(self, label):
         pid = self.session or self.panel
         entries = probe("menu", pid)
@@ -334,7 +361,9 @@ class Journey:
             # grip after snapping right. Grab the left end of the same strip.
             dx = 56
         elif source != "grip":
-            left, top, _, height = self.control("meeting-hide")["frame"]
+            # Drag the blank gap immediately before the first header action.
+            controls = self.controls()
+            left, top, _, height = controls.get("freely-capture-privacy", controls["freely-meeting-hide"])["frame"]
             dx = {"title": 34, "header": dx, "gap": int(left - bounds["X"] - 6)}[source]
             dy = int(top + height / 2 - bounds["Y"])
         probe("drag", int(bounds["X"]) + dx, int(bounds["Y"]) + dy,
@@ -1134,10 +1163,28 @@ class Journey:
             self.llama.send_signal(signal.SIGCONT)
 
     def transcribe(self):
+        self.privacy_sample("before")
+        self.privacy(True)
+        self.privacy_sample("during")
+        self.privacy(False)
+        self.privacy_sample("after")
+        self.press("meeting-pause")
+        wait("Compact Pause did not apply", lambda: self.current()["session_status"] == "Paused")
+        self.press("meeting-resume")
+        wait("Compact Resume did not apply", lambda: self.current()["session_status"] == "Running")
         self.movement()
+        self.privacy(True)
         before = self.transition(False, lambda: self.press("meeting-hide"), "meeting-hide")
         self.hidden_audio(before)
         self.transition(True, lambda: self.menu(self.show), "meeting-menu-show")
+        require(self.current()["capture_privacy"], "Hide reset capture privacy")
+        self.press("meeting-expand")
+        self.click("open-actions")
+        self.control("action-selection")
+        self.privacy_sample("actions")
+        probe("escape")
+        self.privacy(False)
+        self.press("meeting-collapse")
         self.cycles()
         self.press("meeting-expand")
         self.press("meeting-transcript-tab")
@@ -1161,6 +1208,10 @@ class Journey:
                 require(self.fixture.first_delta.wait(timeout=12), "No reply from the local fixture")
                 wait("Freely did not receive the first answer delta",
                      lambda: self.current()["generation_status"] == "Streaming")
+                self.privacy(True)
+                self.privacy(False)
+                require(self.current()["generation_status"] == "Streaming",
+                        "Privacy interrupted the original streaming request")
                 hidden_request = self.transition(False, lambda: probe("toggle"), "streaming-hide")
                 require(hidden_request["generation_status"] == "Streaming", "Stream stopped during Hide")
                 self.fixture.finish_answer.set()
@@ -1176,6 +1227,13 @@ class Journey:
             wait("No completed answer", lambda: self.current()["generation_status"] == "Completed", timeout=90)
             self.record("meeting-answer", self.current())
             self.screenshot("08-answer")
+            self.click("open-actions")
+            self.control("action-selection")
+            self.screenshot("08-actions")
+            probe("escape")
+            self.press("answer-freeze")
+            self.press("answer-unfreeze")
+            self.press("answer-copy")
             self.press("focus-question")
             probe("draft", self.panel)
             hidden = self.transition(False, lambda: probe("toggle"), "draft-hide")
@@ -1196,6 +1254,10 @@ class Journey:
             if self.config["scenario"] != "deny-audio":
                 self.transcribe()
             if self.session:
+                self.press("meeting-end")
+                self.screenshot("09-end-confirmation")
+                self.press("end-cancel")
+                self.current()
                 self.press("meeting-end")
                 self.press("end-without-saving")
                 wait("Meeting did not end", lambda: status()["session_pid"] is None)

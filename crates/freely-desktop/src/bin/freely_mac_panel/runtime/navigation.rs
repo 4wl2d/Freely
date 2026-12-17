@@ -12,6 +12,34 @@ use objc2_app_kit::NSTextInputClient;
 use uuid::Uuid;
 
 impl PanelRuntime {
+    pub(super) fn set_capture_privacy(
+        &self,
+        cx: &mut AsyncApp,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
+        let visible = self.settings.as_ref().map_or_else(
+            || self.panel.window.isVisible(),
+            |settings| settings.is_visible(),
+        );
+        if !self.desktop || self.hidden || !visible {
+            return Ok(());
+        }
+        // Controls send a specific choice. A second activation of an old
+        // accessibility node must never undo the user's latest click.
+        if self.window.read_with(cx, |view, _| view.capture_privacy)? != enabled {
+            freely_platform_mac::capture_privacy::set_enabled(self.mtm, enabled);
+            if let Some(item) = &self.status_item {
+                item.set_capture_privacy(enabled);
+            }
+            publish(&PanelEvent::SetCapturePrivacy(enabled))?;
+            self.window.update(cx, |view, _, cx| {
+                view.capture_privacy = enabled;
+                cx.notify();
+            })?;
+        }
+        Ok(())
+    }
+
     pub(super) fn actions(
         &mut self,
         cx: &mut AsyncApp,

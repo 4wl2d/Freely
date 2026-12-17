@@ -21,6 +21,7 @@ pub(in crate::windows_app) struct Style {
     pub(super) muted: u32,
     pub(super) outline: u32,
     pub(super) accent: u32,
+    warning: u32,
 }
 
 impl Style {
@@ -33,14 +34,37 @@ impl Style {
         }
     }
 
-    pub(super) fn actions_button(self, cx: &Context<SetupWindow>) -> Stateful<Div> {
+    pub(super) fn actions_button(
+        self,
+        cx: &Context<SetupWindow>,
+        frame: Option<&AccessibilityFrame>,
+        compact: bool,
+    ) -> Stateful<Div> {
+        let full_label = self.t("Actions · Ctrl+K", "Действия · Ctrl+K");
         self.window_control(
             cx,
             "open-actions",
-            self.t("Actions · Ctrl+K", "Действия · Ctrl+K"),
+            if compact {
+                self.t("Actions", "Действия")
+            } else {
+                full_label
+            },
             false,
             SetupWindow::toggle_actions,
         )
+        .when_some(frame, |button, frame| {
+            button.relative().child(frame.marker(
+                AccessibilityTarget::OpenActions,
+                full_label.into(),
+                None,
+            ))
+        })
+    }
+
+    pub(super) fn destructive(self, button: Stateful<Div>) -> Stateful<Div> {
+        button
+            .text_color(rgb(self.warning))
+            .border_color(rgb(self.warning))
     }
 
     pub(in crate::windows_app) fn russian(self) -> bool {
@@ -54,20 +78,24 @@ impl Style {
         cx: &Context<SetupWindow>,
     ) -> Self {
         let contrast = Palette::current(cx);
-        let (canvas, surface, ink, muted, outline, accent) = match (contrast, window.appearance()) {
-            (Some(colors), _) => (
-                colors.background,
-                colors.background,
-                colors.text,
-                colors.text,
-                colors.text,
-                colors.text,
-            ),
-            (None, WindowAppearance::Dark | WindowAppearance::VibrantDark) => {
-                (0x111317, 0x22252b, 0xf0f3f8, 0xccd7e8, 0x424b59, 0xa6ceff)
-            }
-            _ => (0xf4f6fa, 0xffffff, 0x171e2b, 0x374255, 0xc6cdd8, 0x0b438b),
-        };
+        let (canvas, surface, ink, muted, outline, accent, warning) =
+            match (contrast, window.appearance()) {
+                (Some(colors), _) => (
+                    colors.background,
+                    colors.background,
+                    colors.text,
+                    colors.text,
+                    colors.text,
+                    colors.text,
+                    colors.text,
+                ),
+                (None, WindowAppearance::Dark | WindowAppearance::VibrantDark) => (
+                    0x111317, 0x22252b, 0xf0f3f8, 0xccd7e8, 0x424b59, 0xa6ceff, 0xffb4aa,
+                ),
+                _ => (
+                    0xf4f6fa, 0xffffff, 0x171e2b, 0x374255, 0xc6cdd8, 0x0b438b, 0xa02922,
+                ),
+            };
         Self {
             language,
             contrast,
@@ -78,6 +106,7 @@ impl Style {
             muted,
             outline,
             accent,
+            warning,
         }
     }
 

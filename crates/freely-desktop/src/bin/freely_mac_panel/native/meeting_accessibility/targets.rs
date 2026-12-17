@@ -34,6 +34,9 @@ macro_rules! targets {
 
 targets! {
     Status: Text => "freely-meeting-status",
+    CapturePrivacy: Button => "freely-capture-privacy",
+    CaptureNotice: Text => "freely-capture-notice",
+    OpenActions: Button => "freely-open-actions",
     Hint: Button => "freely-quick-hint",
     Say: Button => "freely-quick-say",
     Clarify: Button => "freely-quick-clarify",

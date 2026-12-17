@@ -26,7 +26,13 @@ The panel starts at 76% backdrop opacity, including during setup. In **Settings 
 
 On Mac, press <kbd>⌘</kbd> + <kbd>&#92;</kbd> (Command–backslash) to hide or show Freely from any app. The shortcut works without Accessibility permission. **Hide** keeps your meeting, transcription, answers and drafts alive. Press the shortcut again or choose **Show Freely** in the menu bar. Use the [display-sharing control](docs/privacy-and-permissions.md#before-sharing-a-display) before broadcasting a full display.
 
-After setup, press <kbd>Cmd</kbd> + <kbd>K</kbd> to search actions, including **Clarify**, **Summary · 5 min** and **Lock position**. With an answer model connected, use **Hint** or enable extra shortcuts for <kbd>Cmd</kbd> + <kbd>Enter</kbd>.
+## During a meeting
+
+Use **Privacy off** to request screen capture protection while you keep working in Freely. Select it again to restore normal capture. The setting applies to all Freely windows, including Presentation. **Check the shared view or recording before showing sensitive content.** Capture support varies by system and app. See [screen privacy and its limits](docs/privacy-and-permissions.md#screen-privacy).
+
+The compact panel keeps the timer, audio levels, pause or resume, and **Hint** within reach. Expand to type a question, read the transcript or work with an answer. Each audio source has its own controls. **End** opens a separate confirmation with the available export options.
+
+Open **Actions** with <kbd>Cmd</kbd> + <kbd>K</kbd> on Mac or <kbd>Ctrl</kbd> + <kbd>K</kbd> on Windows. Search for **What to say**, **Clarify**, **Summary · 5 min**, **Presentation**, **Screen context** or **Lock position**. Type in English or Russian, use the arrow keys to choose, and press Enter to run or Escape to close. With an answer model connected, you can also enable the extra Hint shortcut.
 
 ## What leaves your Mac?
 

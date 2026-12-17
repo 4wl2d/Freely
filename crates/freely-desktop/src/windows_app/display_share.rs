@@ -54,14 +54,14 @@ pub(super) enum DisplayShareError {
     RecoveryWorkerStopped,
 }
 
-fn owned_window_thread(hwnd: HWND, own_pid: u32) -> Option<u32> {
+pub(super) fn owned_window_thread(hwnd: HWND, own_pid: u32) -> Option<u32> {
     let mut pid = 0;
     // Win32 writes the owner PID to this valid stack location.
     let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     (thread_id != 0 && pid == own_pid).then_some(thread_id)
 }
 
-fn visible_owned_windows() -> Result<Vec<HWND>, DisplayShareError> {
+pub(super) fn visible_owned_windows() -> Result<Vec<HWND>, DisplayShareError> {
     struct Inventory {
         pid: u32,
         windows: Vec<HWND>,

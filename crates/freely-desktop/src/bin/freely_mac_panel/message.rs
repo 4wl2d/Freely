@@ -33,6 +33,7 @@ pub(crate) enum Message {
     SelectAllReading,
     CopySelection(Option<Uuid>),
     SetPositionLock(bool),
+    SetCapturePrivacy(bool),
     OpenSettingsSection(SettingsSection),
     Command(PanelCommand),
     RefreshAppearance,

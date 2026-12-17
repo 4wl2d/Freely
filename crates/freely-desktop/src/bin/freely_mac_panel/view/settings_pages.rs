@@ -294,67 +294,91 @@ impl PanelView {
         };
         layout.child(
             div()
-                .flex()
-                .flex_col()
-                .gap_3()
+                .id("sharing-privacy-settings")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .child(
                     div()
-                        .relative()
-                        .when_some(frame, |row, frame| {
-                            row.child(frame.marker(
-                                Target::SettingsPrivacyStatus,
-                                status.into(),
-                                Some(format!("{status} {recovery_text}")),
+                        .flex()
+                        .items_center()
+                        .child(self.privacy_button(frame, cx)),
+                )
+                .child(self.privacy_notice(frame, true).mt_2())
+                .child(
+                    div()
+                        .mt_4()
+                        .mb_2()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(tr(
+                            "Hide Freely for display sharing",
+                            "Скрыть Freely для показа экрана",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .relative()
+                                .when_some(frame, |row, frame| {
+                                    row.child(frame.marker(
+                                        Target::SettingsPrivacyStatus,
+                                        status.into(),
+                                        Some(format!("{status} {recovery_text}")),
+                                    ))
+                                })
+                                .child(status),
+                        )
+                        .child(recovery_text)
+                        .when(recovery.checking && !recovery.shortcuts_available, |pane| {
+                            pane.child(settings_control(
+                                "settings-enable-sharing-recovery",
+                                tr(
+                                    "Enable recovery shortcuts",
+                                    "Включить сочетания для возврата",
+                                ),
+                                false,
+                                Some(SettingsControl::EnablePrivacyRecovery(id)),
+                                Target::SettingsEnablePrivacyRecovery,
+                                frame,
+                                cx,
                             ))
                         })
-                        .child(status),
-                )
-                .child(recovery_text)
-                .when(recovery.checking && !recovery.shortcuts_available, |pane| {
-                    pane.child(settings_control(
-                        "settings-enable-sharing-recovery",
-                        tr(
-                            "Enable recovery shortcuts",
-                            "Включить сочетания для возврата",
+                        .when(!recovery.checking, |pane| {
+                            pane.child(settings_control(
+                                "settings-test-sharing-recovery",
+                                tr(
+                                    "Test recovery shortcuts",
+                                    "Проверить сочетания для возврата",
+                                ),
+                                false,
+                                Some(SettingsControl::TestPrivacyRecovery(id)),
+                                Target::SettingsTestPrivacyRecovery,
+                                frame,
+                                cx,
+                            ))
+                        })
+                        .when(
+                            self.can_prepare_display_share()
+                                && settings.sharing != SharingPreparation::Pending,
+                            |pane| {
+                                pane.child(div().flex().child(settings_control(
+                                    "settings-hide-for-sharing",
+                                    tr(
+                                        "Hide Freely for display sharing",
+                                        "Скрыть Freely для показа экрана",
+                                    ),
+                                    false,
+                                    Some(SettingsControl::HideForSharing(id)),
+                                    Target::SettingsHideForSharing,
+                                    frame,
+                                    cx,
+                                )))
+                            },
                         ),
-                        false,
-                        Some(SettingsControl::EnablePrivacyRecovery(id)),
-                        Target::SettingsEnablePrivacyRecovery,
-                        frame,
-                        cx,
-                    ))
-                })
-                .when(!recovery.checking, |pane| {
-                    pane.child(settings_control(
-                        "settings-test-sharing-recovery",
-                        tr(
-                            "Test recovery shortcuts",
-                            "Проверить сочетания для возврата",
-                        ),
-                        false,
-                        Some(SettingsControl::TestPrivacyRecovery(id)),
-                        Target::SettingsTestPrivacyRecovery,
-                        frame,
-                        cx,
-                    ))
-                })
-                .when(
-                    self.can_prepare_display_share()
-                        && settings.sharing != SharingPreparation::Pending,
-                    |pane| {
-                        pane.child(div().flex().child(settings_control(
-                            "settings-hide-for-sharing",
-                            tr(
-                                "Hide Freely for display sharing",
-                                "Скрыть Freely для показа экрана",
-                            ),
-                            false,
-                            Some(SettingsControl::HideForSharing(id)),
-                            Target::SettingsHideForSharing,
-                            frame,
-                            cx,
-                        )))
-                    },
                 ),
         )
     }

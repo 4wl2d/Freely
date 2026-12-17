@@ -242,6 +242,7 @@ impl PresentationPicker {
 pub(super) fn render(
     presentation: &PresentationPicker,
     status: &PresentationStatus,
+    capture_privacy: bool,
     language: MeetingLanguage,
     accessibility: Option<&AccessibilityFrame>,
     cx: &Context<PanelView>,
@@ -278,10 +279,13 @@ pub(super) fn render(
     content
         .child(sharing_text(accessibility, Target::PresentationState, "Freely Presentation", source))
         .child(sharing_text(accessibility, Target::PresentationInstructions,
-            tr("Sharing instructions", "Как поделиться окном"), tr(
-            "Share the Freely Presentation window in your meeting app. Your draft and settings stay in your private Freely panel.",
-            "В приложении для встречи выберите для показа окно Freely Presentation. Черновик и настройки остаются в личной панели Freely.",
-        ).to_owned()))
+            tr("Sharing instructions", "Как поделиться окном"), if capture_privacy {
+                tr("Privacy also applies to Freely Presentation. Participants may see a blank window. Check their view before presenting.",
+                   "Защита действует и на окно Freely Presentation. Участники могут видеть пустое окно. Проверьте показ перед началом.")
+            } else {
+                tr("Share only Freely Presentation in your meeting app. Your draft and settings stay in the main panel.",
+                   "В приложении для встречи делитесь только окном Freely Presentation. Черновик и настройки остаются в основной панели.")
+            }.to_owned()))
         .child(
             div().flex().flex_wrap().gap_2()
                 .when(picker.can_stop(status), |actions| actions.child(control(

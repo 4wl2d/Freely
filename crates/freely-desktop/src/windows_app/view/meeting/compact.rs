@@ -1,14 +1,12 @@
-//! Compact meeting bar. Retain the phase, source activity and ability to End
-//! while keeping the transcript and composer in the expanded layout.
-use super::{elapsed_label, Style};
+//! The compact panel presents source levels under the shared meeting bar.
+use super::Style;
 use crate::windows_app::accessibility::{
     Frame as AccessibilityFrame, Target as AccessibilityTarget,
 };
 use crate::windows_app::hotkey::HintShortcutIssue;
-use crate::windows_app::view::appearance::hint_label;
-use crate::windows_app::{CloudAudio, LiveMeeting, SetupWindow};
+use crate::windows_app::{LiveMeeting, SetupWindow};
 use freely_core::AudioSource;
-use gpui::{div, prelude::*, Context, Div, FontWeight};
+use gpui::{div, prelude::*, Context, Div};
 
 pub(in crate::windows_app::view) fn render_compact_meeting(
     live: &LiveMeeting,
@@ -20,64 +18,32 @@ pub(in crate::windows_app::view) fn render_compact_meeting(
         .flex()
         .flex_col()
         .gap_1()
-        .child(header(live, accessibility, style))
         .when(live.screen_control.automatic(), |bar| {
-            bar.child(style.muted(style.t("Screen context · Automatic", "Контекст экрана · Авто")))
+            bar.child(style.choice_label(
+                accessibility,
+                style.t("Screen context · Automatic", "Контекст экрана · Авто"),
+            ))
+        })
+        .when(live.presentation.status(cx).is_some(), |bar| {
+            bar.child(
+                style.choice_label(accessibility, style.t("Presentation active", "Идёт показ")),
+            )
         })
         .child(source_levels(live, accessibility, style))
-        .child(controls(live, accessibility, style, cx))
-}
-
-fn header(live: &LiveMeeting, accessibility: Option<&AccessibilityFrame>, style: Style) -> Div {
-    let status = &live.status;
-    let phase = match live.cloud_audio {
-        CloudAudio::Local => style.meeting_phase(status).to_owned(),
-        CloudAudio::Revoking => style
-            .t("Stopping cloud audio…", "Останавливаем отправку звука…")
-            .to_owned(),
-        CloudAudio::Revoked => format!(
-            "{} · {}",
-            style.t("Cloud audio stopped", "Отправка звука остановлена"),
-            style.meeting_phase(status)
-        ),
-        CloudAudio::Sharing => format!(
-            "{} · {}",
-            style.t("Cloud transcription", "Облачная расшифровка"),
-            style.meeting_phase(status)
-        ),
-    };
-    let elapsed = elapsed_label(status);
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .font_weight(FontWeight::SEMIBOLD)
-                .relative()
-                .when_some(accessibility, |status, frame| {
-                    status.child(frame.marker(
-                        AccessibilityTarget::Status,
-                        style.t("Meeting status", "Статус встречи").into(),
-                        Some(phase.clone()),
-                    ))
-                })
-                .child(phase),
-        )
-        .child(
-            div()
-                .flex_none()
-                .child(elapsed.clone())
-                .when_some(accessibility, |timer, frame| {
-                    timer.relative().child(frame.marker(
-                        AccessibilityTarget::CompactElapsedTime,
-                        style.t("Elapsed time", "Время встречи").into(),
-                        Some(elapsed),
-                    ))
-                }),
-        )
+        .when_some(live.hotkey_issue, |actions, issue| {
+            actions.child(style.setup_control(
+                cx,
+                accessibility,
+                AccessibilityTarget::OpenShortcuts,
+                "compact-hint-conflict",
+                if issue == HintShortcutIssue::InUse {
+                    style.t("Shortcut in use", "Клавиши заняты")
+                } else {
+                    style.t("Shortcut unavailable", "Клавиши недоступны")
+                },
+                false,
+            ))
+        })
 }
 
 fn source_levels(
@@ -125,74 +91,4 @@ fn source_levels(
                     ))
                 }),
         )
-}
-
-fn controls(
-    live: &LiveMeeting,
-    accessibility: Option<&AccessibilityFrame>,
-    style: Style,
-    cx: &Context<SetupWindow>,
-) -> Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .gap_2()
-        .text_sm()
-        .when(live.can_request_answer(), |actions| {
-            let label = hint_label(live, style);
-            actions.child(
-                style
-                    .window_control(
-                        cx,
-                        "compact-hint",
-                        label.clone(),
-                        true,
-                        SetupWindow::show_hint,
-                    )
-                    .relative()
-                    .when_some(accessibility, |button, frame| {
-                        button.child(frame.marker(AccessibilityTarget::Hint, label, None))
-                    }),
-            )
-        })
-        .when_some(live.hotkey_issue, |actions, issue| {
-            actions.child(style.setup_control(
-                cx,
-                accessibility,
-                AccessibilityTarget::OpenShortcuts,
-                "compact-hint-conflict",
-                if issue == HintShortcutIssue::InUse {
-                    style.t("Shortcut in use", "Клавиши заняты")
-                } else {
-                    style.t("Shortcut unavailable", "Клавиши недоступны")
-                },
-                false,
-            ))
-        })
-        .child(style.meeting_panel_button(
-            cx,
-            accessibility,
-            AccessibilityTarget::ExpandMeeting,
-            "expand-meeting",
-            style.t("Expand", "Развернуть"),
-            false,
-        ))
-        .when(live.can_revoke_cloud_speech(), |actions| {
-            actions.child(style.meeting_panel_button(
-                cx,
-                accessibility,
-                AccessibilityTarget::RevokeCloudSpeech,
-                "compact-revoke-cloud-speech",
-                style.t("Stop cloud audio", "Отключить облако"),
-                false,
-            ))
-        })
-        .child(style.meeting_panel_button(
-            cx,
-            accessibility,
-            AccessibilityTarget::OfferEndMeeting,
-            "compact-end",
-            style.t("End", "Завершить"),
-            false,
-        ))
 }
