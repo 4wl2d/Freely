@@ -41,11 +41,27 @@ wait before retrying a rate-limited request. An interrupted request
 alone says nothing about the key's validity. See the
 [failure mapping](../crates/freely-llm/src/desktop_api_answer/issue.rs).
 
-For **ChatGPT Plan**, use the installed Developer ID build on macOS.
-Complete the browser flow for the selected account, review usage and
-verify the model. Reconnect after a revoked grant. The
-[account owner](../crates/freely-desktop/src/connections/chatgpt_plan.rs)
-handles renewal and keeps plan credentials out of the meeting process.
+For **ChatGPT plan** on macOS, copy the entire `Freely.app` from the GitHub
+disk image. Freely checks that the [helpers belong together](architecture.md#macos).
+If that check fails, quit Freely and reinstall the complete app. An ad hoc
+build can still trigger a macOS warning when opened.
+
+1. Choose **ChatGPT plan** and **Continue with ChatGPT**. Sign in with an
+   eligible account in the system browser and review the requested permissions.
+2. In Freely, choose **Approve use of this ChatGPT plan** and **Load account
+   models**. Choose a model and **Send a test request and select model**.
+   This sends a short synthetic question and uses some of the plan allowance.
+3. Return to **Meeting setup** and review the selected model. Meeting answers
+   send relevant context to OpenAI. **Manage usage** opens ChatGPT settings.
+   The [account owner](../crates/freely-desktop/src/connections/chatgpt_plan.rs)
+   handles renewal and keeps credentials out of the meeting process.
+
+If a grant was revoked, sign in again. If Keychain access fails, unlock it and
+finish any active meeting. An ad hoc build can have a different Keychain
+identity after an update. If the previous record remains inaccessible, use
+**Continue with ChatGPT** to create a new connection and verify its model.
+Remove unneeded grants in ChatGPT settings.
+
 For **Grok Build**, install the official client, use the dedicated Freely
 login and repeat verification after switching accounts. Disconnecting
 the Freely login should leave the default client login alone. The older

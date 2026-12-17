@@ -103,6 +103,17 @@ impl Host {
             }
         };
         if preparation.plan.is_some()
+            && self
+                .panel
+                .as_ref()
+                .is_none_or(|panel| !panel.verified_for_plan)
+        {
+            self.session_snapshot.error = Some("Freely could not verify the ChatGPT panel. Reinstall Freely or choose transcription only.".into());
+            self.session_snapshot.answer_access_denied = true;
+            self.session_changed = true;
+            return;
+        }
+        if preparation.plan.is_some()
             && (self.plan_owner.is_some() || self.plan_launching.is_some())
         {
             self.session_snapshot.error =

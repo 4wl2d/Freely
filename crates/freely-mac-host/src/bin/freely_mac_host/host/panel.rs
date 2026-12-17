@@ -50,6 +50,8 @@ pub(super) struct DisplayShareRecoveryCheck {
 
 pub(super) struct Panel {
     pub(super) process: Helper<PanelCommand>,
+    // Bound to this exact, still-owned child. A relaunched panel needs a new proof.
+    pub(super) verified_for_plan: bool,
     // Pending writes still belong to this helper after a visibility change.
     pub(super) launch_revision: u64,
     pub(super) revision: u64,
@@ -90,6 +92,7 @@ impl Panel {
     ) -> Self {
         Self {
             process,
+            verified_for_plan: false,
             launch_revision: revision,
             last_shown: None,
             revision,
@@ -280,6 +283,17 @@ impl Host {
         if !self.grok_build_settings_exited()? {
             return Ok(());
         }
+        let plan_active = self.pending_plan().is_some()
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.uses_plan);
+        #[cfg(feature = "desktop-release")]
+        let plan_panel = match freely_llm::macos_plan_admission::PlanChild::panel() {
+            Ok(proof) => Some(proof),
+            Err(error) if plan_active => return Err(error),
+            Err(_) => None, // Other providers and transcription remain available.
+        };
         let Some(process) = Helper::spawn(
             &self
                 .helpers
@@ -298,6 +312,14 @@ impl Host {
         let panel = self
             .panel
             .insert(Panel::new(process, initial.revision, initial.hint_shortcut));
+        #[cfg(feature = "desktop-release")]
+        {
+            panel.verified_for_plan =
+                plan_panel.is_some_and(|proof| proof.verify(panel.process.pid()).is_ok());
+        }
+        if plan_active && !panel.verified_for_plan {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
         panel.toggle_shortcut_sent = initial.toggle_shortcut;
         match panel
             .process

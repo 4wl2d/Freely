@@ -378,6 +378,7 @@ impl PanelView {
             return panel.child(chatgpt_settings::render(
                 &self.chatgpt_settings,
                 language,
+                accessibility,
                 cx,
             ));
         }

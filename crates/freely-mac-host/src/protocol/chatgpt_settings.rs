@@ -59,7 +59,10 @@ pub enum ChatGptSettingsFailure {
     HostUnavailable,
     #[serde(rename = "ChatGPT settings require Freely Desktop.")]
     DesktopRequired,
-    #[serde(rename = "ChatGPT meetings require an installed Developer ID signed copy of Freely.")]
+    #[serde(
+        rename = "Freely could not verify the installed ChatGPT helpers.",
+        alias = "ChatGPT meetings require an installed Developer ID signed copy of Freely."
+    )]
     SignedBuildRequired,
     #[serde(rename = "Unable to configure protected ChatGPT credential storage.")]
     VaultInteraction,

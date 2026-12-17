@@ -103,6 +103,18 @@ for binary in freely_mac_launcher freely_mac_host freely_mac_panel freely_mac_se
     END { exit !(platform && minos) }' || die "Expected a macOS 15.0 deployment target: $path"
 done
 
+# Old and Preview hosts ignore unknown options and would start the normal UI.
+LC_ALL=C grep -aFq 'Verified ChatGPT plan helpers' "$bin_dir/freely_mac_host" ||
+  die "Expected Freely Desktop with ChatGPT helper verification."
+
+check_plan_helpers() {
+  python3 - "$1" <<'PY'
+import subprocess
+import sys
+sys.exit(subprocess.run([sys.argv[1], "--verify-plan-helpers"], timeout=30).returncode)
+PY
+}
+
 mkdir -p "$output_dir"
 staging="$(mktemp -d "$output_dir/.freely-macos.XXXXXX")"
 mount="$staging/mounted"
@@ -154,6 +166,27 @@ mounted=true
 [[ "$(readlink "$mount/Applications")" == /Applications ]]
 mounted_app="$mount/Freely.app"
 codesign --verify --deep --strict "$mounted_app"
+# Check both directions inside the final image without starting the UI,
+# opening a vault, contacting a provider or using the packager's profile.
+plan_host=Contents/Helpers/FreelyHost.app/Contents/MacOS/FreelyHost
+proof="$(check_plan_helpers "$mounted_app/$plan_host")"
+[[ "$proof" == 'Verified ChatGPT plan helpers' ]] || die 'Missing ChatGPT helper verification.'
+printf '%s\n' "$proof"
+if [[ "$mode" == --ci-unsigned ]]; then
+  # The disk image is already sealed and mounted read-only. In the disposable
+  # staging copy, give the session a new, valid ad hoc signature with the same
+  # identifier and public key. Even resealing the outer app must not admit it.
+  session="$app/Contents/Helpers/FreelySession.app"
+  plutil -insert FreelyMismatchedHelper -bool YES "$session/Contents/Info.plist"
+  for item in "$session" "$app"; do
+    codesign --force --options runtime "${signing[@]}" --entitlements "$PROJECT_ROOT/Resources/Freely.entitlements" "$item"
+  done
+  codesign --verify --deep --strict "$app"
+  if rejection="$(check_plan_helpers "$app/$plan_host" 2>&1)" || [[ "$rejection" != *PermissionDenied* ]]; then
+    die 'Expected explicit rejection of a replaced ChatGPT helper.'
+  fi
+  printf '%s\n' 'Rejected a mismatched ChatGPT helper in a valid ad hoc bundle.'
+fi
 cmp "$freely_macos_model_manifest" "$mounted_app/Contents/Resources/model-manifest.json"
 if [[ "$mode" == --notarize ]]; then
   spctl --assess --type execute --verbose=2 "$mounted_app"

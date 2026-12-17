@@ -14,6 +14,8 @@
 4. **Review and start.** Click **Start meeting**, then allow the selected audio sources when macOS asks. Check the source levels as people speak.
 5. **Save what you need.** Export the transcript or a completed summary as Markdown or plain text. **End meeting** clears the meeting from memory.
 
+To use a **ChatGPT plan**, install the complete Mac app from [Releases](https://github.com/4wl2d/Freely/releases). Choose **ChatGPT plan** and **Continue with ChatGPT**, sign in through your browser, then approve plan use and [verify a model](docs/connection-checks.md#answers). The test and meeting answers count toward your plan limits.
+
 ## Keep the panel out of the way
 
 On Mac, drag the grip, title or empty header space at any setup step. If the panel is locked, choose **Unlock position** beside **Hide** first. Freely remembers the new position when you hide it or quit.
@@ -40,7 +42,7 @@ Freely 1.2.0 targets **macOS 15 or later on Apple Silicon**. Build from the proj
 ./script/build_and_run.sh --release --build-only
 ```
 
-The script prints the path to `Freely.app`. Open it to set up your first meeting. If you used the Swift preview, select your sources and reconnect your services in the new app. Your preview settings stay intact. An ad hoc build can use local servers and API keys. ChatGPT Plan requires an installed Developer ID signed build.
+The script prints the path to `Freely.app`. Open it to set up your first meeting. If you used the Swift preview, select your sources and reconnect your services in the new app. Your preview settings stay intact.
 
 The desktop clients use Rust and GPUI. [Windows x64 and ARM64 builds](script/windows/README.md) are available for testing.
 

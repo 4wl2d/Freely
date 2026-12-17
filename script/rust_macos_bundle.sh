@@ -163,10 +163,15 @@ verify_rust_macos_audio_input() {
 sign_rust_macos_bundle() {
   local app="$1" helpers="$1/Contents/Helpers"
   shift
-  codesign --force --options runtime "$@" "$helpers/FreelyHost.app"
-  codesign --force --options runtime "$@" "$helpers/FreelyPanel.app"
-  codesign --force --options runtime "$@" --entitlements "$PROJECT_ROOT/Resources/Freely.entitlements" \
-    "$helpers/FreelySession.app"
+  if [[ "$1" == --sign && "$2" == - &&
+        "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" == "$freely_macos_product_identifier" ]]; then
+    xcrun swift "$PROJECT_ROOT/script/SignPlanHelpers.swift" "$app" "$PROJECT_ROOT/Resources/Freely.entitlements"
+  else
+    codesign --force --options runtime "$@" "$helpers/FreelyHost.app"
+    codesign --force --options runtime "$@" "$helpers/FreelyPanel.app"
+    codesign --force --options runtime "$@" --entitlements "$PROJECT_ROOT/Resources/Freely.entitlements" \
+      "$helpers/FreelySession.app"
+  fi
   # The session requests access, but macOS attributes the microphone prompt
   # to the containing app. Both code signatures need the audio-input grant.
   codesign --force --options runtime "$@" --entitlements "$PROJECT_ROOT/Resources/Freely.entitlements" "$app"

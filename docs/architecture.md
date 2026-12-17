@@ -40,6 +40,28 @@ operations. Keep its stdout available for the [host protocol](../crates/freely-m
 The launcher, host, panel and session binaries are assembled together by
 [the macOS bundle script](../script/rust_macos_bundle.sh).
 
+For ChatGPT, the host checks the panel, account settings helper, credential
+owner and meeting helper before exchanging commands. The session helper
+checks its direct parent and the private meeting channels in return.
+[Admission](../crates/freely-llm/src/macos_plan_admission.rs) checks the
+installed sibling path, user, process relationship, start time and running
+code against the pinned code directory hash (CDHash).
+
+Developer ID builds require Apple’s certificate chain and the same team.
+For ad hoc Desktop builds, [the packager](../script/SignPlanHelpers.swift)
+generates a one-time Ed25519 key in memory. It seals the public key in each
+helper’s Info.plist, signs the three final CDHashes in role order and discards
+the private key. Each verifier checks the record against its own running
+identity as well as its peer. Copying a helper into another set or replacing
+the record breaks that check. This binds helpers within one build. It cannot
+authenticate a publisher, detect wholesale replacement of all executables
+or provide Gatekeeper trust. Verify downloads against the release checksum.
+
+The DMG build runs `FreelyHost --verify-plan-helpers` on the mounted image.
+It checks the panel on disk and launches the session for mutual verification
+without credentials, audio or network access. The ad hoc build also checks
+that replacing the session and re-signing a staging copy fails admission.
+
 ### Windows
 
 1. [main.rs](../crates/freely-desktop/src/main.rs) enters

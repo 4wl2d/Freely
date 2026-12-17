@@ -160,13 +160,9 @@ async fn serve(
             Input::Command(command) => command,
             Input::Invalid => return report_invalid(output),
         };
-        // Keep cleanup available, even when this copy cannot admit the
-        // protected meeting owner. Never spend a sample on an unusable route.
-        if !matches!(
-            command,
-            Command::Inspect | Command::CancelPending | Command::Disconnect { .. }
-        ) && !settings_can_use_plan()
-        {
+        // Inspection only returns registration metadata and availability.
+        // A standalone invocation cannot even cancel or revoke a user's grant.
+        if !matches!(command, Command::Inspect) && !settings_can_use_plan() {
             report_failure(output, Failure(WireFailure::SignedBuildRequired))?;
             continue;
         }

@@ -15,12 +15,13 @@ use reqwest::Url;
 
 const PAGE_SIZE: usize = 8;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Action {
     Open,
     Close,
     Refresh,
     NewAccount,
+    ManageUsage,
     ResumePending(u64),
     CancelSignIn(u64),
     RemovePendingRegistration(u64),
@@ -28,7 +29,7 @@ pub enum Action {
     ForAccount(String, AccountAction),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum AccountAction {
     Reauthorize,
     Approve,
@@ -245,7 +246,9 @@ impl ChatGptSettingsPanel {
             {
                 self.sign_in(None, Command::ResumePending)
             }
-            Action::RemovePendingRegistration(id) if self.registration_prompt == Some(id) => {
+            Action::RemovePendingRegistration(id)
+                if self.registration_prompt == Some(id) && !self.signed_build_required =>
+            {
                 self.start(Operation::CancelRegistration, Command::CancelPending)
             }
             Action::Profile(account_id) if self.accounts.contains(&account_id) => {
@@ -270,7 +273,7 @@ impl ChatGptSettingsPanel {
         if self.focused_account.as_ref() != Some(&account_id) {
             return None;
         }
-        if self.signed_build_required && !matches!(action, AccountAction::Disconnect) {
+        if self.signed_build_required {
             return None;
         }
         match action {

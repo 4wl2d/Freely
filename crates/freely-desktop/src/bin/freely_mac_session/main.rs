@@ -26,6 +26,11 @@ fn main() -> anyhow::Result<()> {
     }
     match args.next() {
         None => service::run(std::env::var_os(freely_mac_host::plan_owner::SESSION_FD).as_deref()),
+        Some(flag)
+            if flag == freely_llm::macos_plan_admission::probe::FLAG && args.next().is_none() =>
+        {
+            Ok(freely_llm::macos_plan_admission::probe::session()?)
+        }
         Some(flag) if flag == "--chatgpt-settings" => {
             anyhow::ensure!(
                 args.next().is_none(),

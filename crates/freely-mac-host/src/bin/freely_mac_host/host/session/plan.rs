@@ -71,7 +71,7 @@ impl Host {
                 }
             }
             Err(error) if admit && error.kind() == io::ErrorKind::PermissionDenied => {
-                self.fail_plan("Could not verify the ChatGPT meeting helper. Install a Developer ID signed copy of Freely or choose transcription only.");
+                self.fail_plan("Could not verify the ChatGPT meeting helper. Reinstall Freely from GitHub or choose transcription only.");
                 self.session_snapshot.answer_access_denied = true;
             }
             Err(_) if admit => {
@@ -115,7 +115,7 @@ impl Host {
         if let Some(reason) = rejection {
             self.fail_plan(match reason {
                 BindingFailure::Reconnect => "Reconnect the ChatGPT account and verify the model, or choose transcription only.",
-                BindingFailure::Vault => "Unlock Keychain and try again, or choose transcription only.",
+                BindingFailure::Vault => "Unlock Keychain and try again. After an update, you may need to connect ChatGPT as a new account.",
                 BindingFailure::RateLimited => "This ChatGPT plan reached a limit. Try later or choose transcription only.",
                 BindingFailure::Unavailable => "Could not verify ChatGPT. Check your connection and try again, or choose transcription only.",
             });
@@ -169,7 +169,7 @@ mod tests {
             .error
             .as_deref()
             .unwrap()
-            .contains("Developer ID"));
+            .contains("Reinstall Freely"));
         assert!(host.session_snapshot.answer_access_denied);
         assert!(!host.start_pending());
     }

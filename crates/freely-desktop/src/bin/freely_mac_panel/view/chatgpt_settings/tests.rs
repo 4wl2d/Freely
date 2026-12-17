@@ -287,7 +287,7 @@ fn rejected_plan_stops_offering_stale_verification_but_keeps_reconnect() {
 }
 
 #[test]
-fn a_build_without_plan_admission_preserves_disconnect_and_blocks_login() {
+fn an_unverified_helper_cannot_start_login_or_revoke_an_account() {
     let mut panel = ChatGptSettingsPanel::default();
     panel.action(Action::Open);
     panel.received(
@@ -308,8 +308,7 @@ fn a_build_without_plan_admission_preserves_disconnect_and_blocks_login() {
     assert!(panel.action(Action::Profile("account".into())).is_none());
     let scoped = |action| Action::ForAccount("account".into(), action);
     assert!(panel.action(scoped(AccountAction::Reauthorize)).is_none());
-    assert!(matches!(panel.action(scoped(AccountAction::Disconnect)),
-        Some(PanelEvent::ChatGptSettings { command:Command::Disconnect {account_id},.. }) if account_id == "account"));
+    assert!(panel.action(scoped(AccountAction::Disconnect)).is_none());
 }
 
 #[test]

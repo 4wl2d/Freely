@@ -39,6 +39,10 @@ async fn untrusted_build_does_not_offer_sign_in_or_consume_a_plan_sample() {
     let store = DesktopSettingsStore::new(root.path());
     for command in [
         Command::BeginNewAccount,
+        Command::CancelPending,
+        Command::Disconnect {
+            account_id: Uuid::new_v4().to_string(),
+        },
         Command::VerifyAndSelect {
             account_id: Uuid::new_v4().to_string(),
             model_slug: "fixture".into(),

@@ -216,9 +216,9 @@ impl<C: Serialize + Send + 'static> Helper<C> {
                 freely_mac_host::plan_owner::SESSION_FD,
                 data.as_raw_fd().to_string(),
             );
-            let mut child = spawn_with_inherited_fds(command, [lock.into(), data])?;
-            verify_plan_child(&mut child)?;
-            child
+            spawn_plan_child(command, [lock.into(), data])?
+        } else if matches!(role, Role::ChatGptSettings) {
+            spawn_plan_child(command, [lock.into()])?
         } else {
             spawn_with_inherited_fds(command, [lock.into()])?
         };
@@ -313,20 +313,31 @@ impl<C: Serialize + Send + 'static> Helper<C> {
     }
 }
 
-fn verify_plan_child(child: &mut Child) -> io::Result<()> {
-    #[cfg(feature = "desktop-release")]
-    let proof = freely_llm::macos_plan_admission::verify_plan_owner_child(child.id());
-    #[cfg(not(feature = "desktop-release"))]
-    let proof = Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "Plan requires Freely Desktop",
-    ));
-    if proof.is_err() {
+#[cfg(feature = "desktop-release")]
+fn spawn_plan_child<const N: usize>(
+    command: Command,
+    descriptors: [OwnedFd; N],
+) -> io::Result<Child> {
+    let expected = freely_llm::macos_plan_admission::PlanChild::session()?;
+    if Path::new(command.get_program()) != expected.executable() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut child = spawn_with_inherited_fds(command, descriptors)?;
+    if let Err(error) = expected.verify(child.id()) {
         // The exact child has not received any control or been admitted.
         let _ = child.kill();
         let _ = child.wait();
+        return Err(error);
     }
-    proof
+    Ok(child)
+}
+
+#[cfg(not(feature = "desktop-release"))]
+fn spawn_plan_child<const N: usize>(_: Command, _: [OwnedFd; N]) -> io::Result<Child> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Plan requires Freely Desktop",
+    ))
 }
 
 #[cfg(test)]
