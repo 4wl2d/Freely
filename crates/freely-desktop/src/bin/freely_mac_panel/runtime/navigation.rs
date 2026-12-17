@@ -205,6 +205,7 @@ impl PanelRuntime {
             })?
         {
             self.placement.drag_started(origin);
+            self.panel.watch_drag(cx, self.mtm, self.send.clone());
         }
         Ok(())
     }

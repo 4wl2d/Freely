@@ -41,9 +41,11 @@ impl DragHeader {
 pub(crate) struct PanelDrag {
     origin: NSPoint,
     grab: NSPoint,
-    moving: bool,
+    last_origin: Option<NSPoint>,
+    precise: bool,
     snap: PanelSnap,
     guides: Guides,
+    pub(crate) modifier_watch: Option<gpui::Task<()>>,
 }
 
 impl PanelDrag {
@@ -51,9 +53,11 @@ impl PanelDrag {
         Self {
             origin,
             grab,
-            moving: false,
+            last_origin: None,
+            precise: false,
             snap: PanelSnap::default(),
             guides: Guides::default(),
+            modifier_watch: None,
         }
     }
 
@@ -70,22 +74,48 @@ impl PanelDrag {
         let Some(origin) = self.desired(mouse) else {
             return;
         };
+        let precise = event.modifierFlags().contains(NSEventModifierFlags::Option);
+        self.place(
+            window,
+            origin,
+            precise,
+            event.r#type() == NSEventType::LeftMouseDragged,
+            mtm,
+        );
+    }
+
+    pub(crate) fn update_modifier(&mut self, window: &NSWindow, mtm: MainThreadMarker) {
+        let precise = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option);
+        if let Some(origin) = self.last_origin.filter(|_| self.precise != precise) {
+            self.place(window, origin, precise, true, mtm);
+        }
+    }
+
+    fn place(
+        &mut self,
+        window: &NSWindow,
+        origin: NSPoint,
+        precise: bool,
+        dragging: bool,
+        mtm: MainThreadMarker,
+    ) {
+        self.precise = precise;
         let current = window.frame();
         let desired = NSRect::new(origin, current.size);
-        let precise = event.modifierFlags().contains(NSEventModifierFlags::Option);
         let screen = (!precise)
             .then(|| select_screen(mtm, desired, None))
             .flatten();
         let target = if let Some(screen) = screen {
             let work = screen.visibleFrame();
             let target = self.align(desired, work);
-            if event.r#type() == NSEventType::LeftMouseDragged {
+            if dragging {
                 let lines = self.snap.guides([current.size.width, current.size.height]);
                 self.guides.update(window, work, lines, mtm);
             }
             target
         } else {
-            self.release_guides();
+            self.snap = PanelSnap::default();
+            self.guides = Guides::default();
             origin
         };
         if current.origin != target {
@@ -93,16 +123,14 @@ impl PanelDrag {
         }
     }
 
-    pub(crate) fn release_guides(&mut self) {
-        self.snap = PanelSnap::default();
-        self.guides = Guides::default();
-    }
-
     fn desired(&mut self, mouse: NSPoint) -> Option<NSPoint> {
         let raw = NSPoint::new(mouse.x - self.grab.x, mouse.y - self.grab.y);
         // A click with a little pointer jitter must not reposition the panel.
-        self.moving |= (raw.x - self.origin.x).hypot(raw.y - self.origin.y) >= 3.;
-        self.moving.then_some(raw)
+        if self.last_origin.is_some() || (raw.x - self.origin.x).hypot(raw.y - self.origin.y) >= 3.
+        {
+            self.last_origin = Some(raw);
+        }
+        self.last_origin
     }
 
     fn align(&mut self, desired: NSRect, work: NSRect) -> NSPoint {

@@ -53,6 +53,10 @@ impl PanelRuntime {
         }
         match SettingsWindow::open(self.window, scope, cx, self.mtm, &self.send) {
             Ok(Some(opened)) => {
+                // A shortcut or the status item can open Settings before
+                // mouse-up. Retire the guides and save the still-visible frame.
+                self.panel.cancel_drag();
+                self.end_drag()?;
                 // A floating panel would cover a normal Settings window.
                 self.panel.window.orderOut(None);
                 let id = opened.id();

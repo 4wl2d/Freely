@@ -389,6 +389,14 @@ case "drag-start":
     beginDrag(point(1), precise: false)
 case "drag-move", "drag-end":
     pointer(args[0] == "drag-end" ? .leftMouseUp : .leftMouseDragged, point(1), args.contains("option"))
+case "option-down", "option-up":
+    let down = args[0] == "option-down"
+    guard let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Option), keyDown: down) else {
+        fail("Cannot create Option event")
+    }
+    event.type = .flagsChanged
+    event.flags = down ? .maskAlternate : []
+    event.post(tap: .cghidEventTap)
 case "actions":
     key(CGKeyCode(kVK_Command), true, .maskCommand)
     key(CGKeyCode(kVK_ANSI_K), true, .maskCommand)

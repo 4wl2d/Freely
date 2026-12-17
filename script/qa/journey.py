@@ -524,6 +524,16 @@ class Journey:
             require(not bypass and free["X"] == x + 5 and free["Y"] == y + 4, "Option retained a guide")
             restored = move(4, x)
             require(restored == (panel, lines), f"Guides changed after Option: {restored} vs {(panel, lines)}")
+            # The other app still owns the keyboard. Modifier changes with
+            # no mouse motion must preview exactly where mouse-up will land.
+            try:
+                probe("option-down")
+                wait("Stationary Option did not release the snap",
+                     lambda: observe() == ({**panel, "X": x + 4, "Y": y + 4}, []), timeout=1)
+            finally:
+                probe("option-up")
+            wait("Stationary Option release did not restore the preview",
+                 lambda: observe() == (panel, lines), timeout=1)
         finally:
             probe("drag-end", x + grip[0] + 4, y + grip[1] + 4)
         require(observe() == (panel, []), "Mouse-up changed the snap or left guides behind")
@@ -804,7 +814,23 @@ class Journey:
     def settings(self):
         # Use the actual AppKit status item and a second GPUI window. An
         # unsaved edit should survive a toggle from the native text editor.
-        self.menu("Settings…")
+        bounds = self.frame()
+        x = int(bounds["X"] + bounds["Width"] / 2)
+        y = int(bounds["Y"]) + 11
+
+        def floating_windows():
+            return [w for w in probe("windows")["windows"] if w["pid"] == self.panel and w["layer"] == 3]
+
+        probe("drag-start", x, y)
+        try:
+            probe("drag-move", x + 40, y)
+            wait("Missing guides before Settings", lambda: len(floating_windows()) == 3)
+            self.menu("Settings…")
+            self.control("panel-opacity-current")
+            require(not floating_windows(), "Settings left alignment guides behind")
+            self.record("settings-interrupted-drag")
+        finally:
+            probe("drag-end", x + 40, y)
         for index, percent in ((2, 100), (1, 85), (0, 76)):
             self.press(f"panel-opacity-{index}")
             wait("Opacity did not update", lambda: self.control("panel-opacity-current")["status"].endswith(f"{percent}%"))

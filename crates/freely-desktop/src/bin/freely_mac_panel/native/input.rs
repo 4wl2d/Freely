@@ -93,7 +93,6 @@ impl LocalMonitor {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(
                 NSEventMask::KeyDown
                     | NSEventMask::KeyUp
-                    | NSEventMask::FlagsChanged
                     | NSEventMask::LeftMouseDown
                     | NSEventMask::LeftMouseDragged
                     | NSEventMask::LeftMouseUp,
@@ -106,18 +105,6 @@ impl LocalMonitor {
 
 impl EventRouter {
     fn consume(&self, native: &NSEvent, mtm: MainThreadMarker) -> bool {
-        if native.r#type() == NSEventType::FlagsChanged {
-            if native
-                .modifierFlags()
-                .contains(NSEventModifierFlags::Option)
-            {
-                if let Some(mut drag) = self.state.drag.take() {
-                    drag.release_guides();
-                    self.state.drag.set(Some(drag));
-                }
-            }
-            return false;
-        }
         let Some(window) = self.window.load().filter(|window| {
             native
                 .window(mtm)

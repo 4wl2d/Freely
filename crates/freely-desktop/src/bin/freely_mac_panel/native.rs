@@ -373,6 +373,49 @@ impl NativePanel {
         self.input_state.drag.take();
     }
 
+    pub(super) fn watch_drag(
+        &self,
+        cx: &gpui::AsyncApp,
+        mtm: MainThreadMarker,
+        send: UnboundedSender<Message>,
+    ) {
+        let Some(mut active) = self.input_state.drag.take() else {
+            return;
+        };
+        // A passive panel can receive the drag while the frontmost app gets
+        // modifier changes. Check only button/Option state during this gesture.
+        // Mouse events remain authoritative for position and immediate cleanup.
+        let state = Rc::downgrade(&self.input_state);
+        let window = Weak::new(&*self.window);
+        active.modifier_watch = Some(cx.spawn(async move |cx| {
+            let mut released = false;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(24))
+                    .await;
+                let (Some(state), Some(window)) = (state.upgrade(), window.load()) else {
+                    break;
+                };
+                let Some(mut drag) = state.drag.take() else {
+                    break;
+                };
+                let up = objc2_app_kit::NSEvent::pressedMouseButtons() & 1 == 0;
+                if up && released {
+                    // Allow one turn for a queued mouse-up before recovering
+                    // from a release consumed by another application.
+                    let _ = send.send(Message::PanelDragEnded);
+                    break;
+                }
+                if !up {
+                    drag.update_modifier(&window, mtm);
+                }
+                released = up;
+                state.drag.set(Some(drag));
+            }
+        }));
+        self.input_state.drag.set(Some(active));
+    }
+
     pub(super) fn set_position_locked(&self, locked: bool) {
         if self.input_state.position_locked.replace(locked) != locked {
             self.cancel_drag();
