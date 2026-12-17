@@ -24,6 +24,34 @@ impl Group {
             Self::End => ("Finish", "Завершение"),
         }
     }
+
+    // Match whole category names only. In particular, "AI" is a category
+    // even though the same two letters occur inside "Detailed answer".
+    pub(super) fn search(query: &str) -> Option<Self> {
+        if query.is_empty() {
+            return None;
+        }
+        // "Finish" is an alias for End meeting and its confirmation.
+        // A section lookup must never select Clear answer instead.
+        [
+            (Self::Session, ""),
+            (Self::Audio, ""),
+            (Self::AI, "ai answers ии ответы"),
+            (Self::Sharing, "screen sharing capture экран показ захват"),
+            (
+                Self::Interface,
+                "view settings preferences interface вид настройки параметры интерфейс",
+            ),
+        ]
+        .into_iter()
+        .find_map(|(group, aliases)| {
+            let (en, ru) = group.title();
+            (en.eq_ignore_ascii_case(query)
+                || ru.to_lowercase() == query
+                || aliases.split_whitespace().any(|term| term == query))
+            .then_some(group)
+        })
+    }
 }
 
 pub struct Row<T> {
@@ -71,6 +99,16 @@ impl<T> Row<T> {
             ("Lock position", "Заблокировать положение")
         };
         Self::new(en, ru, "panel window drag resize панель окно", action).group(Group::Interface)
+    }
+
+    pub fn end_meeting(action: T) -> Self {
+        Self::new(
+            "End meeting…",
+            "Завершить встречу…",
+            "save export finish сохранить завершение",
+            action,
+        )
+        .group(Group::End)
     }
 
     pub fn answer_commands(get: impl Fn(AnswerAction) -> Option<T>) -> Vec<Self> {

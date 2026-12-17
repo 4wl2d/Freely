@@ -68,6 +68,7 @@ impl<T: Copy> Menu<T> {
 
     fn filter(&mut self) {
         let query = self.query.to_lowercase();
+        let category = Group::search(query.trim());
         // Leave room for the next group when no answer is available. A
         // search still finds disabled commands and explains what they need.
         let show_unavailable =
@@ -75,8 +76,28 @@ impl<T: Copy> Menu<T> {
         self.matches.clear();
         self.matches
             .extend(self.rows.iter().enumerate().filter_map(|(i, row)| {
-                ((show_unavailable || row.action.is_some()) && row.matches(&query)).then_some(i)
+                let in_category = category.is_some() && row.group == category;
+                ((show_unavailable || row.action.is_some()) && (in_category || row.matches(&query)))
+                    .then_some(i)
             }));
+        // Prefer enabled commands in the requested section, then direct
+        // matches from other sections. Keep named controls such as
+        // "Interface and shortcuts" ahead of their section's other rows.
+        if let Some(category) = category {
+            self.matches.sort_by_cached_key(|&index| {
+                let row = &self.rows[index];
+                if row.group != Some(category) {
+                    return 3;
+                }
+                if row.action.is_none() {
+                    return 2;
+                }
+                let starts_with_query = [row.name.0, row.name.1]
+                    .iter()
+                    .any(|label| label.to_lowercase().starts_with(query.trim()));
+                u8::from(!starts_with_query)
+            });
+        }
         // A full command name takes precedence over matches assembled from
         // aliases. For example, "Pause meeting audio" must target one source
         // even though "Pause meeting" also has the search keyword "audio".
@@ -231,6 +252,57 @@ mod tests {
         menu.input(Input::Backspace);
         assert_eq!(menu.input(Input::Enter), Effect::Invoke(1));
         assert_eq!(menu.input(Input::Dismiss), Effect::Close);
+    }
+
+    #[test]
+    fn section_titles_in_either_language_find_their_commands() {
+        for (group, queries) in [
+            (Group::Session, &["Meeting", "Встреча"][..]),
+            (Group::Audio, &["Audio", "Звук"]),
+            (Group::AI, &["AI", "Answers", "ИИ", "Ответы"]),
+            (Group::Sharing, &["Screen", "Sharing", "Захват", "Показ"]),
+            (Group::Interface, &["Preferences", "Settings", "Настройки"]),
+        ] {
+            let (en, ru) = group.title();
+            for query in queries.iter().copied().chain([en, ru]) {
+                let mut menu = Menu::new(vec![Row::new("Test", "Тест", "", 1).group(group)], true);
+                menu.input(Input::Type(query.to_owned()));
+                assert_eq!(menu.input(Input::Enter), Effect::Invoke(1), "{query}");
+            }
+        }
+    }
+
+    #[test]
+    fn section_lookup_prioritizes_relevant_controls_and_keeps_clear_out_of_finish() {
+        for (query, expected) in [
+            ("AI", "hint"),
+            ("Audio", "source"),
+            ("capture", "privacy"),
+            ("settings", "language"),
+            ("Интерфейс", "interface"),
+            ("Finish", "confirm"),
+            ("Завершение", "confirm"),
+        ] {
+            let mut rows = vec![
+                Row::new("Hint", "Подсказать", "", "hint").group(Group::AI),
+                Row::new("Pause meeting", "Пауза", "audio", "pause").group(Group::Session),
+                Row::new("Pause microphone", "Микрофон", "capture", "source").group(Group::Audio),
+                Row::capture_privacy(false, "privacy"),
+                Row::new("Hide", "Скрыть", "settings", "hide").group(Group::Sharing),
+                Row::new("Language", "Язык", "", "language").group(Group::Interface),
+                Row::new("Interface", "Интерфейс и клавиши", "", "interface")
+                    .group(Group::Interface),
+            ];
+            rows.extend(Row::answer_commands(|action| Some(action.id())));
+            rows.push(Row::end_meeting("confirm"));
+            let mut menu = Menu::new(rows, false);
+            menu.input(Input::Type(query.to_owned()));
+            assert_eq!(
+                menu.input(Input::Enter),
+                Effect::Invoke(expected),
+                "{query}"
+            );
+        }
     }
 
     #[test]

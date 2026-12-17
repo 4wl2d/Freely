@@ -322,15 +322,7 @@ impl PanelView {
             .group(Group::Interface),
         );
         if self.session_running {
-            rows.push(
-                Row::new(
-                    "End meeting…",
-                    "Завершить встречу…",
-                    "save export сохранить",
-                    Panel(P::End),
-                )
-                .group(Group::End),
-            );
+            rows.push(Row::end_meeting(Panel(P::End)));
         }
         rows
     }

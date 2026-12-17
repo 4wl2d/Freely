@@ -289,15 +289,7 @@ fn rows(
         )
         .group(Group::Interface),
     );
-    rows.push(
-        Row::new(
-            "End meeting…",
-            "Завершить встречу…",
-            "save export сохранить",
-            Command::End,
-        )
-        .group(Group::End),
-    );
+    rows.push(Row::end_meeting(Command::End));
     rows
 }
 
