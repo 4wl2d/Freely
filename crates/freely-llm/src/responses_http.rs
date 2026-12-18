@@ -419,7 +419,12 @@ impl ResponsesHttpExecution {
             return Err(http_error(status, retry_after, Utc::now()).into());
         }
         if !has_content_type(&response, "text/event-stream") {
-            return Err(XaiError::MalformedStream.into());
+            // The ChatGPT plan endpoint can return a valid event stream without
+            // the SSE media type. Validate its framing on the original request.
+            if self.protocol != ResponsesProtocol::ChatGptPlan || status != 200 {
+                return Err(XaiError::MalformedStream.into());
+            }
+            progress.require_sse_fields();
         }
         if self.protocol == ResponsesProtocol::Xai {
             let zero_data_retention = response

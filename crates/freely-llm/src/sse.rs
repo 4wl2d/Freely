@@ -26,6 +26,7 @@ pub struct SseParser {
     skip_lf: bool,
     event_bytes: usize,
     first_line: bool,
+    require_known_fields: bool,
     max_event_bytes: usize,
 }
 
@@ -44,8 +45,15 @@ impl SseParser {
             skip_lf: false,
             event_bytes: 0,
             first_line: true,
+            require_known_fields: false,
             max_event_bytes: max_event_bytes.max(1),
         }
+    }
+
+    /// Without a reliable media type, don't silently skip non-SSE lines
+    /// (for example an HTML or JSON preamble before a data field).
+    pub(crate) fn require_known_fields(&mut self) {
+        self.require_known_fields = true;
     }
 
     pub fn append_byte(&mut self, byte: u8) -> Result<Option<SseEvent>, XaiError> {
@@ -121,6 +129,8 @@ impl SseParser {
             },
             // An empty event field resets a previous name to the default.
             "event" => self.name = (!value.is_empty()).then(|| value.to_string()),
+            "" | "id" | "retry" => {}
+            _ if self.require_known_fields => return Err(XaiError::MalformedStream),
             _ => {}
         }
         self.line.clear();
