@@ -31,6 +31,7 @@ pub enum Action {
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum AccountAction {
+    RequestKeychainAccess,
     Reauthorize,
     Approve,
     Catalog,
@@ -122,6 +123,10 @@ enum Failure {
     AccessDenied,
     ModelUnavailable,
     Verification,
+    RequestRejected,
+    MalformedStream,
+    GenerationFailed,
+    Settings,
     PermissionMissing,
     ApprovalRequired,
     RateLimited,
@@ -277,6 +282,16 @@ impl ChatGptSettingsPanel {
             return None;
         }
         match action {
+            AccountAction::RequestKeychainAccess
+                if matches!(self.notice, Some(Notice::Failed(Failure::Vault))) =>
+            {
+                self.profile = None;
+                self.clear_catalog();
+                self.start(
+                    Operation::Profile(account_id.clone()),
+                    Command::RequestKeychainAccess { account_id },
+                )
+            }
             AccountAction::Reauthorize => self.sign_in(
                 Some(account_id.clone()),
                 Command::Reauthorize { account_id },
@@ -299,19 +314,21 @@ impl ChatGptSettingsPanel {
                     Command::Catalog { account_id },
                 )
             }
-            AccountAction::Model(slug) if self.in_catalog(&slug) => {
+            AccountAction::Model(slug) if self.on_current_page(&slug) => {
                 self.model = Some(slug);
                 self.notice = None;
                 None
             }
-            AccountAction::Page(page) if page < self.page_count() => {
+            AccountAction::Page(page) if page != self.page && page < self.page_count() => {
                 self.page = page;
+                self.model = None;
+                self.notice = None;
                 None
             }
             AccountAction::Verify(slug)
                 if self.plan_approved()
                     && self.model.as_ref() == Some(&slug)
-                    && self.in_catalog(&slug) =>
+                    && self.on_current_page(&slug) =>
             {
                 self.start(
                     Operation::Verify {
@@ -363,10 +380,14 @@ impl ChatGptSettingsPanel {
             .is_some_and(|profile| profile.permission && profile.approved)
     }
 
-    fn in_catalog(&self, slug: &str) -> bool {
-        self.catalog
-            .as_ref()
-            .is_some_and(|models| models.iter().any(|model| model.slug == slug))
+    fn on_current_page(&self, slug: &str) -> bool {
+        self.catalog.as_ref().is_some_and(|models| {
+            models
+                .iter()
+                .skip(self.page * PAGE_SIZE)
+                .take(PAGE_SIZE)
+                .any(|model| model.slug == slug)
+        })
     }
 
     fn clear_catalog(&mut self) {
@@ -519,24 +540,22 @@ impl ChatGptSettingsPanel {
             (Event::Catalog { account_id, models }, Operation::Catalog(expected))
                 if &account_id == expected =>
             {
-                self.catalog = Some(models);
-                self.model = self
+                let saved = self
                     .selected
                     .as_ref()
-                    .filter(|selected| {
-                        selected.account_id == account_id && self.in_catalog(&selected.model_slug)
-                    })
-                    .map(|selected| selected.model_slug.clone());
-                if self.model.is_none()
-                    && self
-                        .selected
-                        .as_ref()
-                        .is_some_and(|saved| saved.account_id == account_id)
-                {
+                    .filter(|selected| selected.account_id == account_id);
+                let index = saved.and_then(|selected| {
+                    models
+                        .iter()
+                        .position(|model| model.slug == selected.model_slug)
+                });
+                self.page = index.unwrap_or_default() / PAGE_SIZE;
+                self.model = index.map(|i| models[i].slug.clone());
+                self.catalog = Some(models);
+                if saved.is_some() && self.model.is_none() {
                     self.rejected = true;
                     self.notice = Some(Notice::Failed(Failure::ModelUnavailable));
                 }
-                self.page = 0;
                 Received::Updated
             }
             (
@@ -725,6 +744,10 @@ impl From<WireFailure> for Failure {
             WireFailure::SignOutPending => Self::SignOutPending,
             WireFailure::AccessDenied => Self::AccessDenied,
             WireFailure::VerificationFailed => Self::Verification,
+            WireFailure::RequestRejected => Self::RequestRejected,
+            WireFailure::MalformedStream => Self::MalformedStream,
+            WireFailure::GenerationFailed => Self::GenerationFailed,
+            WireFailure::Settings => Self::Settings,
             WireFailure::ModelUnavailable => Self::ModelUnavailable,
             WireFailure::ApprovalRequired => Self::ApprovalRequired,
             WireFailure::RateLimited => Self::RateLimited,

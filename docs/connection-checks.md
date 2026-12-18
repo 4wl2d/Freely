@@ -49,7 +49,8 @@ build can still trigger a macOS warning when opened.
 1. Choose **ChatGPT plan** and **Continue with ChatGPT**. Sign in with an
    eligible account in the system browser and review the requested permissions.
 2. In Freely, choose **Approve use of this ChatGPT plan** and **Load account
-   models**. Choose a model and **Send a test request and select model**.
+   models**. Choose a model and click **Test and select** on Mac.
+   Check the model name on the button before you send the request.
    This sends a short synthetic question and uses some of the plan allowance.
 3. Return to **Meeting setup** and review the selected model. Meeting answers
    send relevant context to OpenAI. **Manage usage** opens ChatGPT settings.
@@ -58,7 +59,9 @@ build can still trigger a macOS warning when opened.
 
 If a grant was revoked, sign in again. If Keychain access fails, unlock it and
 finish any active meeting. An ad hoc build can have a different Keychain
-identity after an update. If the previous record remains inaccessible, use
+identity after an update. Select the saved account and choose **Request
+Keychain access** to let macOS ask for permission to reuse the sign-in.
+If the previous record remains inaccessible, use
 **Continue with ChatGPT** to create a new connection and verify its model.
 Remove unneeded grants in ChatGPT settings.
 
