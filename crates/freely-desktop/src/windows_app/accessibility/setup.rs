@@ -399,6 +399,7 @@ impl Scope {
                 Page::Preparation { .. },
                 Target::Language
                 | Target::ConnectAnswers
+                | Target::OpenActions
                 | Target::OpenSettings
                 | Target::OpenShortcuts,
             ) => true,
@@ -509,6 +510,7 @@ pub(in crate::windows_app) fn invoke(
         Target::PrepareDisplayPrivacy => view.confirm_display_privacy(cx),
         Target::BeginDisplayPrivacy => view.begin_display_privacy(cx),
         Target::CancelDisplayPrivacy => view.cancel_display_privacy(cx),
+        Target::OpenActions => view.toggle_actions(window, cx),
         Target::OpenSettings => view.open_settings(cx),
         Target::OpenShortcuts => view.open_hint_shortcuts(window, cx),
         Target::DisableShortcut => view.choose_hint_shortcut(None, cx),

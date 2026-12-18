@@ -2,7 +2,7 @@
 //! SettingsWindow. Closing or replacing it invalidates its queued controls.
 
 use super::{publish, publish_if_some, PanelRuntime};
-use crate::appearance::{self, DEFAULT_REM};
+use crate::appearance::DEFAULT_REM;
 use crate::model::ModelPreparation;
 use crate::native::{InstructionsHost, NativePanel};
 use crate::settings_window::{
@@ -53,6 +53,10 @@ impl PanelRuntime {
         }
         match SettingsWindow::open(self.window, scope, cx, self.mtm, &self.send) {
             Ok(Some(opened)) => {
+                // A shortcut or the status item can open Settings before
+                // mouse-up. Retire the guides and save the still-visible frame.
+                self.panel.cancel_drag();
+                self.end_drag()?;
                 // A floating panel would cover a normal Settings window.
                 self.panel.window.orderOut(None);
                 let id = opened.id();
@@ -499,11 +503,10 @@ impl PanelRuntime {
             view.panel_opacity.error = result.err();
             if let Ok(opacity) = result {
                 view.panel_opacity.saved = Some(opacity);
-                appearance::refresh(&self.panel.window, self.mtm, Some(opacity));
             }
             cx.notify();
         })?;
-        Ok(())
+        self.refresh_appearance(cx)
     }
 
     pub(super) fn text_size_saved(

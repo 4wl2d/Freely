@@ -54,14 +54,14 @@ pub(super) enum DisplayShareError {
     RecoveryWorkerStopped,
 }
 
-fn owned_window_thread(hwnd: HWND, own_pid: u32) -> Option<u32> {
+pub(super) fn owned_window_thread(hwnd: HWND, own_pid: u32) -> Option<u32> {
     let mut pid = 0;
     // Win32 writes the owner PID to this valid stack location.
     let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     (thread_id != 0 && pid == own_pid).then_some(thread_id)
 }
 
-fn visible_owned_windows() -> Result<Vec<HWND>, DisplayShareError> {
+pub(super) fn visible_owned_windows() -> Result<Vec<HWND>, DisplayShareError> {
     struct Inventory {
         pid: u32,
         windows: Vec<HWND>,
@@ -252,7 +252,7 @@ impl Drop for RevealGuard {
         }
         let native_ref = Rc::as_ptr(&self.state);
         // On failed removal the live callback stays blocked until WM_NCDESTROY.
-        self.state.blocked.set(true);
+        self.set_blocked(true);
         close_trace::mark("reveal-guard-removing");
         let removed =
             unsafe { RemoveWindowSubclass(self.hwnd, Some(guard_reveal), native_ref as usize) }
@@ -333,6 +333,9 @@ unsafe extern "system" fn guard_reveal(
     };
     if message == WM_NCDESTROY && state.installed.replace(false) {
         let retained = unsafe { Rc::from_raw(native_ref) };
+        if let Some(events) = &state.position_events {
+            events.cancel_drag();
+        }
         if let Some(tray) = state.tray.get() {
             tray.destroy();
         }
@@ -370,7 +373,7 @@ unsafe extern "system" fn guard_reveal(
     } else if message == WM_MOVING && !state.position_locked.get() && lparam.0 != 0 {
         if let Some(events) = &state.position_events {
             // Win32 gives us the proposed drag rectangle for this message.
-            // Adjust it in place without calling SetWindowPos inside the move loop.
+            // Adjust it in place without calling SetWindowPos on the panel.
             let bounds = unsafe { &mut *(lparam.0 as *mut RECT) };
             if events.on_moving(hwnd, bounds) {
                 return LRESULT(1);

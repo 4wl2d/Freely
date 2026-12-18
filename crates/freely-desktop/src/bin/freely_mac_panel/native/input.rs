@@ -110,6 +110,14 @@ impl EventRouter {
                 .window(mtm)
                 .is_some_and(|target| Retained::as_ptr(&target) == Retained::as_ptr(window))
         }) else {
+            // A native sheet or a second window can receive the final up.
+            if matches!(
+                native.r#type(),
+                NSEventType::LeftMouseUp | NSEventType::LeftMouseDown
+            ) && self.state.drag.take().is_some()
+            {
+                let _ = self.send.send(Message::PanelDragEnded);
+            }
             return false;
         };
         if native.r#type() == NSEventType::KeyUp {

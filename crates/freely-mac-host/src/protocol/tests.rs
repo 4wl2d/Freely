@@ -243,6 +243,7 @@ fn preparation_preserves_the_explicit_source() {
         &SessionCommand::Initialize(Box::new(SessionInitialization {
             revision: 7,
             display_share_active: false,
+            capture_privacy: true,
             settings_revision: Some([8; 32]),
             transcription_only: start.transcription_only,
             cloud_speech: None,
@@ -253,7 +254,12 @@ fn preparation_preserves_the_explicit_source() {
     .unwrap();
     assert!(matches!(
         read_message::<SessionCommand>(&mut wire.as_slice()).unwrap(),
-        Some(SessionCommand::Initialize(init)) if init.context == start.context && init.settings_revision == Some([8; 32]) && init.transcription_only && init.plan.is_none()
+        Some(SessionCommand::Initialize(init))
+            if init.capture_privacy
+                && init.context == start.context
+                && init.settings_revision == Some([8; 32])
+                && init.transcription_only
+                && init.plan.is_none()
     ));
 }
 
@@ -273,6 +279,7 @@ fn session_initialization_round_trips_the_plan_scope() {
         &SessionCommand::Initialize(Box::new(SessionInitialization {
             revision: 7,
             display_share_active: false,
+            capture_privacy: false,
             settings_revision: Some(scope.revision),
             transcription_only: false,
             cloud_speech: None,

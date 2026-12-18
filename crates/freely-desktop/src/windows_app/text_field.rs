@@ -143,6 +143,12 @@ pub(super) struct TextField {
 
 impl EventEmitter<SubmitQuestion> for TextField {}
 
+impl gpui::Focusable for TextField {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
 impl Drop for TextField {
     fn drop(&mut self) {
         if self.kind.is_secret() {

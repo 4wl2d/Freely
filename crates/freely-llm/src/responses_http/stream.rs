@@ -33,6 +33,10 @@ impl<'a> StreamProgress<'a> {
         }
     }
 
+    pub(super) fn require_sse_fields(&mut self) {
+        self.parser.require_known_fields();
+    }
+
     pub(super) fn consume(
         &mut self,
         chunk: impl IntoIterator<Item = u8>,

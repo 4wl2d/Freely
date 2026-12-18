@@ -4,7 +4,7 @@ use super::{screen_context, CloudAudio, LiveMeeting, MeetingFile, SetupWindow, S
 use freely_app::{AnswerControls, AnswerRetry, QuickAction};
 use freely_core::{AudioSource, GenerationId, SessionPhase};
 use freely_desktop::answer_actions::AnswerAction;
-use gpui::{point, px, Context, Window};
+use gpui::{point, px, Context, Focusable, Window};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
@@ -93,8 +93,7 @@ impl LiveMeeting {
     }
 
     pub(super) fn pause_control_phase(&self) -> Option<SessionPhase> {
-        (self.expanded
-            && !self.confirm_end
+        (!self.confirm_end
             && !self.saving
             && matches!(self.cloud_audio, CloudAudio::Local | CloudAudio::Sharing)
             && matches!(
@@ -224,6 +223,13 @@ impl SetupWindow {
             return;
         };
         live.panel_scroll.set_offset(point(px(0.), px(0.)));
+        if let Some(active) = self
+            .desktop
+            .as_mut()
+            .and_then(|desktop| desktop.meeting.as_mut())
+        {
+            active.preferences_open = false;
+        }
         self.expand_meeting(window, cx);
         self.request_quick_action(QuickAction::Hint, cx);
     }
@@ -236,6 +242,17 @@ impl SetupWindow {
         cx.notify();
     }
 
+    pub(super) fn focus_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((live, _)) = self.answer_target() else {
+            return;
+        };
+        if let Some(question) = live.question.as_ref().filter(|_| live.expanded) {
+            window.focus(&question.input.focus_handle(cx));
+            question.anchor.scroll_to(window, cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn submit_question(&mut self, cx: &mut Context<Self>) {
         let Some((live, runtime)) = self.answer_target() else {
             return;
@@ -245,6 +262,7 @@ impl SetupWindow {
         };
         if let Some(text) = composer.input.read(cx).question_to_send() {
             live.meeting.ask_question(text, runtime);
+            live.panel_scroll.set_offset(point(px(0.), px(0.)));
             cx.notify();
         }
     }

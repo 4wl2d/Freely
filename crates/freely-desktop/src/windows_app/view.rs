@@ -8,6 +8,7 @@ mod languages;
 mod meeting;
 mod meeting_answer;
 mod onboarding;
+mod privacy;
 mod settings;
 mod setup;
 mod speech;
@@ -16,7 +17,6 @@ mod style;
 use crate::windows_app::accessibility::{
     Frame as AccessibilityFrame, Target as AccessibilityTarget,
 };
-use crate::windows_app::backdrop::Backdrop;
 use crate::windows_app::settings_window::Section;
 use crate::windows_app::{
     chatgpt_settings, context_settings, diagnostics, grok_build_settings, Desktop, LiveMeeting,
@@ -45,12 +45,24 @@ impl Render for SetupWindow {
             .map_or(InterfaceLanguage::English, |d| {
                 d.settings.interface_language
             });
-        let style = Style::new(window, language, cx);
-        if self.primary_window(window) {
+        let hidden = self.display_ui_hidden();
+        let primary = self.primary_window(window);
+        let translucent = if primary {
+            self.translucent_backdrop
+        } else {
+            super::backdrop::supports_translucency(window)
+        };
+        let opacity = self
+            .desktop
+            .as_ref()
+            .filter(|_| translucent && !hidden)
+            .map_or(1., |desktop| desktop.settings.panel_opacity());
+        let style = Style::new(window, language, opacity, cx);
+        if primary {
             self.prepare_actions(window, cx);
         }
         let accessibility = self.accessibility_frame(window, cx);
-        if !self.primary_window(window) {
+        if !primary {
             return self
                 .settings_for_window(window)
                 .map_or_else(div, |settings| {
@@ -66,14 +78,7 @@ impl Render for SetupWindow {
         let compact = live.is_some_and(LiveMeeting::is_compact);
         let confirming_end = live.is_some_and(|live| live.confirm_end);
 
-        let hidden = self.display_ui_hidden();
-        let backdrop = Backdrop::new(
-            style.canvas,
-            self.desktop
-                .as_ref()
-                .map_or(1.0, |desktop| desktop.settings.preferences.overlay.opacity),
-            self.translucent_backdrop && style.contrast.is_none() && !hidden,
-        );
+        let backdrop = style.backdrop;
         let confirmation = self.display_share.as_ref().filter(|owner| owner.confirming);
         let screen = match (hidden, confirmation, self.desktop.as_ref(), live) {
             (true, _, _, _) => div(),
@@ -97,28 +102,69 @@ impl Render for SetupWindow {
                 )
                 .child(style.muted("Speech is local by default. Capture is off.")),
         };
-        let privacy_action = self.primary_privacy_control_visible();
-        let privacy_control = self
-            .display_share
-            .as_ref()
-            .filter(|_| privacy_action)
-            .map(|owner| {
-                div()
-                    .child(style.setup_control(
-                        cx,
-                        accessibility,
-                        AccessibilityTarget::PrepareDisplayPrivacy,
-                        "display-privacy-confirm",
-                        style.t(
-                            "Hide Freely for full-display sharing",
-                            "Скрыть Freely для показа всего экрана",
-                        ),
-                        false,
-                    ))
-                    .when_some(owner.notice, |control, notice| {
+        let meeting = live.filter(|live| {
+            !hidden
+                && self.settings_window.is_none()
+                && confirmation.is_none()
+                && !live.confirm_end
+                && self.hint_shortcut_editor.is_none()
+        });
+        let toolbar = meeting.map(|live| meeting::toolbar(live, self, accessibility, style, cx));
+        // Leave room for the reading pane. When enlarged text or a very small
+        // window needs extra rows, scroll all controls with the content.
+        let size = window.viewport_size();
+        let pin_toolbar = !compact
+            && size.width >= window.rem_size() * 27.
+            && size.height >= window.rem_size() * 17.;
+        let (pinned, scrolling) = if pin_toolbar {
+            (toolbar, None)
+        } else {
+            (None, toolbar)
+        };
+        let privacy_control = (!hidden
+            && self.settings_window.is_none()
+            && confirmation.is_none()
+            && !confirming_end
+            && meeting.is_none()
+            && self
+                .desktop
+                .as_ref()
+                .is_some_and(|desktop| !desktop.stopping))
+        .then(|| {
+            let status = self.privacy_status();
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(style.privacy_toggle(status, accessibility, cx))
+                        .when(self.primary_privacy_control_visible(), |row| {
+                            row.child(style.setup_control(
+                                cx,
+                                accessibility,
+                                AccessibilityTarget::PrepareDisplayPrivacy,
+                                "display-privacy-confirm",
+                                style.t(
+                                    "Hide Freely for full-display sharing",
+                                    "Скрыть Freely для показа всего экрана",
+                                ),
+                                false,
+                            ))
+                        }),
+                )
+                .children(style.privacy_notice(status, false, accessibility, cx))
+                .when_some(
+                    self.display_share.as_ref().and_then(|owner| owner.notice),
+                    |control, notice| {
                         control.child(style.muted(display_privacy_notice(style, notice)))
-                    })
-            });
+                    },
+                )
+        });
         let (above_screen, below_screen) = if guide.is_some() {
             (None, privacy_control.map(|control| control.mt_4()))
         } else {
@@ -133,46 +179,72 @@ impl Render for SetupWindow {
             .capture_key_down(cx.listener(Self::actions_key_down))
             .capture_key_up(cx.listener(Self::actions_key_up))
             .on_key_down(cx.listener(Self::panel_navigation))
-            .when(backdrop.inset_content, |root| root.p_2())
+            .when(backdrop.content_tint.is_some(), |root| {
+                if compact {
+                    root.p_1()
+                } else {
+                    root.p_2()
+                }
+            })
             .text_color(rgb(style.ink))
             .child(
                 div()
-                    .id(if compact {
-                        "meeting-bar"
-                    } else if confirming_end {
-                        "end-confirmation"
-                    } else if self.speech_consent.is_some() {
-                        "cloud-speech-consent"
-                    } else if self.speech_setup.is_some() {
-                        "cloud-speech-setup"
-                    } else if let Some(guide) = guide.filter(|_| self.settings_chrome_visible()) {
-                        // Each page owns scroll and focus state. A long provider form
-                        // must not reopen a later step scrolled past its heading.
-                        match guide.step {
-                            Step::Welcome => "welcome",
-                            Step::Audio => "guide-audio",
-                            Step::Speech => "guide-speech",
-                            Step::Answers => "guide-answers",
-                            Step::Ready => "guide-ready",
-                        }
-                    } else {
-                        "meeting-panel"
-                    })
+                    .id("primary-column")
                     .tab_group()
                     .size_full()
-                    .when(backdrop.inset_content, |panel| panel.bg(rgb(style.canvas)))
-                    .overflow_y_scroll()
-                    .when(compact, |panel| panel.px_3().py_2())
-                    .when(!compact, |panel| panel.p_6())
-                    .when_some(
-                        live.filter(|_| {
-                            !compact && !confirming_end && self.hint_shortcut_editor.is_none()
-                        }),
-                        |panel, live| panel.track_scroll(&live.panel_scroll),
-                    )
-                    .children(above_screen)
-                    .child(screen)
-                    .children(below_screen),
+                    .flex()
+                    .flex_col()
+                    .when_some(backdrop.content_tint, |panel, tint| panel.bg(tint))
+                    .when_some(pinned, |panel, toolbar| {
+                        panel.child(
+                            toolbar
+                                .flex_none()
+                                .px_3()
+                                .py_2()
+                                .border_b_1()
+                                .border_color(rgb(style.outline)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(if compact {
+                                "meeting-bar"
+                            } else if confirming_end {
+                                "end-confirmation"
+                            } else if self.speech_consent.is_some() {
+                                "cloud-speech-consent"
+                            } else if self.speech_setup.is_some() {
+                                "cloud-speech-setup"
+                            } else if let Some(guide) =
+                                guide.filter(|_| self.settings_chrome_visible())
+                            {
+                                // Each page owns scroll and focus state. A long provider form
+                                // must not reopen a later step scrolled past its heading.
+                                match guide.step {
+                                    Step::Welcome => "welcome",
+                                    Step::Audio => "guide-audio",
+                                    Step::Speech => "guide-speech",
+                                    Step::Answers => "guide-answers",
+                                    Step::Ready => "guide-ready",
+                                }
+                            } else {
+                                "meeting-panel"
+                            })
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .when(compact, |panel| panel.px_2().py_1())
+                            .when(!compact && meeting.is_some(), |panel| panel.p_3())
+                            .when(!compact && meeting.is_none(), |panel| panel.p_6())
+                            .when_some(meeting.filter(|_| !compact), |panel, live| {
+                                panel.track_scroll(&live.panel_scroll)
+                            })
+                            .when_some(scrolling, |panel, toolbar| panel.child(toolbar.mb_1()))
+                            .children(above_screen)
+                            .child(screen)
+                            .children(below_screen),
+                    ),
             )
             .children(self.render_actions(window, action_frame, style, cx))
             .when_some(accessibility.or(action_frame), |root, frame| {
@@ -273,6 +345,8 @@ impl SetupWindow {
                 self.close_screen_context(window, cx);
             } else if meeting.presentation.picker.is_some() {
                 self.close_presentation_picker(cx);
+            } else if meeting.preferences_open {
+                self.set_meeting_preferences(false, cx);
             } else if meeting.transcript_selection.is_some() {
                 self.jump_to_latest(cx);
             } else if meeting.expanded {
@@ -362,7 +436,7 @@ fn render_desktop(
         .gap_3()
         .child(content)
         .when(view.can_open_settings(), |column| {
-            column.child(style.actions_button(cx))
+            column.child(style.actions_button(cx, accessibility, false))
         })
         .when(
             desktop.guide().is_none() && view.diagnostics_visible(),

@@ -22,6 +22,18 @@ impl Host {
         else {
             return;
         };
+        // A hotkey can supersede Show while both Shown and a privacy click
+        // are still in the pipe. Keep the choice through that transition.
+        if let PanelEvent::SetCapturePrivacy(enabled) = event {
+            let in_flight = match &panel.closing {
+                Some(close) => !close.acknowledged && !close.shutdown.forced(),
+                None => panel.visible || panel.transition.is_some(),
+            };
+            if in_flight && !self.quitting {
+                self.capture_privacy = enabled;
+            }
+            return;
+        }
         if matches!(event, PanelEvent::Hidden { .. }) || panel.is_closing() {
             self.hidden_panel_event(event);
             return;

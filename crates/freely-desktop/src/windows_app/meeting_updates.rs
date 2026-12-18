@@ -136,7 +136,8 @@ impl SetupWindow {
             cx.new(|cx| TextField::answer(text, cx))
         });
         let hotkey_chord = hotkey::configured_hint(&desktop.settings);
-        let question = has_answers.then(|| QuestionComposer::new(cx));
+        let panel_scroll = ScrollHandle::new();
+        let question = has_answers.then(|| QuestionComposer::new(&panel_scroll, cx));
         let mut live = LiveMeeting {
             meeting,
             local_speech_model: selected_local_speech_model(&desktop.settings).cloned(),
@@ -156,8 +157,9 @@ impl SetupWindow {
             hotkey_issue: None,
             question,
             expanded: false,
+            preferences_open: false,
             compact_text_scale_before_show: None,
-            panel_scroll: ScrollHandle::new(),
+            panel_scroll,
             confirm_end: false,
             end_dialog_generation: 0,
             saving: false,
@@ -318,7 +320,7 @@ async fn live_access_results_cannot_reject_or_confirm_a_replacement_credential()
 }
 
 impl QuestionComposer {
-    fn new(cx: &mut Context<SetupWindow>) -> Self {
+    fn new(scroll: &ScrollHandle, cx: &mut Context<SetupWindow>) -> Self {
         let input = cx.new(TextField::question);
         let submit = cx.subscribe(&input, |this, input, _: &SubmitQuestion, cx| {
             let current_input = this
@@ -333,6 +335,7 @@ impl QuestionComposer {
         });
         QuestionComposer {
             input,
+            anchor: gpui::ScrollAnchor::for_handle(scroll.clone()),
             _submit: submit,
         }
     }

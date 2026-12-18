@@ -131,7 +131,7 @@ def upgrade_shortcuts():
 
 def stage(options, directory, token):
     """Never share the checkout, the host's home or a live Freely profile."""
-    bundle = stage_bundle(options.app, directory / "Freely.app", "1.1.1" if options.upgrade_from else None)
+    bundle = stage_bundle(options.app, directory / "Freely.app", "1.2.0" if options.upgrade_from else None)
     for name in ("FreelyProbe.swift", "journey.py", "provider.py"):
         shutil.copyfile(HERE / name, directory / name)
     if options.idle_samples:

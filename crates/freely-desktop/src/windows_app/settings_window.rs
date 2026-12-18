@@ -88,6 +88,7 @@ impl SetupWindow {
             // Native position messages can reenter GPUI. Reveal outside the
             // App borrow, then activate only this explicit user action.
             if let Ok(Some(hwnd)) = hwnd {
+                super::capture_privacy::before_show(hwnd);
                 if compact_position::place_in_work_area(hwnd, None, true).is_some()
                     && unsafe { IsWindowVisible(hwnd) }.as_bool()
                 {
@@ -235,6 +236,7 @@ fn open(owner: &Entity<SetupWindow>, cx: &mut App) -> Option<AnyWindowHandle> {
                 ..Default::default()
             }),
             window_min_size: Some(size(px(460.), px(340.))),
+            window_background: gpui::WindowBackgroundAppearance::Transparent,
             show: false,
             focus: false,
             ..Default::default()

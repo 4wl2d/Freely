@@ -1,6 +1,7 @@
 //! Expanded meeting layout, transcript and End confirmation. Compact mode
 //! shares the same status labels and command handlers.
 mod compact;
+mod toolbar;
 use super::languages::{render_answer_language, render_whisper_language};
 use super::meeting_answer::render_answer;
 use super::Style;
@@ -18,6 +19,7 @@ use freely_core::{AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
 use freely_desktop::meeting_export::{panel_entries, Entry};
 use freely_desktop::scene_trace::{self, TextScene};
 use gpui::{div, prelude::*, rgb, Context, Div, FontWeight, SharedString};
+pub(super) use toolbar::toolbar;
 
 impl Style {
     fn source_status(self, status: Option<&SourceStatus>) -> &'static str {
@@ -120,19 +122,38 @@ pub(super) fn render_meeting(
     div()
         .flex()
         .flex_col()
-        .gap_3()
-        .child(render_header(live, accessibility, style, cx))
-        .when(can_present(status), |panel| {
-            panel.child(presentation::render_controls(
-                live,
-                style,
-                accessibility,
-                cx,
-            ))
+        .gap_2()
+        .when_some(
+            view.display_share.as_ref().and_then(|owner| owner.notice),
+            |panel, notice| panel.child(style.muted(super::display_privacy_notice(style, notice))),
+        )
+        .when(!live.saving, |panel| match view.context_settings.as_ref() {
+            Some(settings) => panel.child(context_settings::render(settings, style, cx)),
+            None if live.preferences_open => {
+                panel.child(render_preferences(live, view, accessibility, style, cx))
+            }
+            None => panel,
         })
-        .when(screen_context::active(status.phase), |panel| {
-            panel.child(screen_context::render(live, style, accessibility, cx))
-        })
+        .when(
+            can_present(status)
+                && (live.presentation.picker.is_some()
+                    || live.presentation.error.is_some()
+                    || live.presentation.status(cx).is_some()),
+            |panel| {
+                panel.child(presentation::render_controls(
+                    live,
+                    view.privacy_status().enabled,
+                    style,
+                    accessibility,
+                    cx,
+                ))
+            },
+        )
+        .when(
+            screen_context::active(status.phase)
+                && (live.screen_control.automatic() || live.screen_control.blocks_questions()),
+            |panel| panel.child(screen_context::render(live, style, accessibility, cx)),
+        )
         .when_some(cloud_status, |panel, label| {
             panel.child(style.muted(label).when_some(accessibility, |row, frame| {
                 row.relative().child(frame.marker(
@@ -161,10 +182,57 @@ pub(super) fn render_meeting(
                     )),
             )
         })
-        .child(render_answer(live, accessibility, style, cx))
-        .when(view.can_open_meeting_actions(), |panel| {
-            panel.child(style.actions_button(cx))
+        .child(render_audio(live, accessibility, style, cx))
+        .when_some(status.error.clone(), |element, error| {
+            element.child(style.muted(error))
         })
+        .child(render_answer(live, accessibility, style, cx))
+        .child(render_transcript(live, accessibility, style, cx))
+}
+
+fn render_preferences(
+    live: &LiveMeeting,
+    view: &SetupWindow,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    style
+        .card()
+        .p_3()
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(style.t("Meeting preferences", "Параметры встречи")),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .text_sm()
+                .when(
+                    live.has_answers && !live.screen_control.blocks_questions(),
+                    |row| {
+                        row.child(style.setup_control(
+                            cx,
+                            accessibility,
+                            AccessibilityTarget::OpenShortcuts,
+                            "change-live-hint-shortcut",
+                            style.t("Interface and shortcuts", "Интерфейс и клавиши"),
+                            false,
+                        ))
+                    },
+                )
+                .child(style.meeting_panel_button(
+                    cx,
+                    accessibility,
+                    AccessibilityTarget::OpenMeetingContext,
+                    "configure-meeting-context",
+                    style.t("Context and instructions", "Контекст и инструкции"),
+                    false,
+                )),
+        )
         .when_some(view.next_answer_language(), |panel, (session, saved)| {
             panel.child(render_answer_language(
                 AnswerLanguageOwner::Meeting(session),
@@ -186,19 +254,9 @@ pub(super) fn render_meeting(
                 ))
             },
         )
-        .when(!live.saving, |panel| match view.context_settings.as_ref() {
-            Some(settings) => panel.child(context_settings::render(settings, style, cx)),
-            None => panel.child(context_settings::entry(style, cx)),
-        })
-        .child(render_levels(status, accessibility, style))
-        .when_some(status.error.clone(), |element, error| {
-            element.child(style.muted(error))
-        })
-        .child(render_controls(live, accessibility, style, cx))
-        .child(render_transcript(live, accessibility, style, cx))
 }
 
-fn render_header(
+fn render_audio(
     live: &LiveMeeting,
     accessibility: Option<&AccessibilityFrame>,
     style: Style,
@@ -207,162 +265,85 @@ fn render_header(
     let status = &live.status;
     div()
         .flex()
-        .items_center()
-        .justify_between()
-        .child(
-            div()
-                .text_xl()
-                .font_weight(FontWeight::SEMIBOLD)
-                .relative()
-                .when_some(accessibility, |phase, frame| {
-                    phase.child(frame.marker(
-                        AccessibilityTarget::Status,
-                        style.t("Meeting status", "Статус встречи").into(),
-                        Some(style.meeting_phase(status).into()),
-                    ))
-                })
-                .child(style.meeting_phase(status)),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(elapsed_label(status))
-                .when(!live.saving, |actions| {
-                    actions.child(style.meeting_panel_button(
-                        cx,
-                        accessibility,
-                        AccessibilityTarget::CollapseMeeting,
-                        "collapse-meeting",
-                        style.t("Collapse", "Свернуть"),
-                        false,
-                    ))
-                }),
-        )
-}
-
-fn render_levels(
-    status: &SessionStatusSlice,
-    accessibility: Option<&AccessibilityFrame>,
-    style: Style,
-) -> Div {
-    div()
-        .flex()
         .flex_wrap()
-        .gap_3()
+        .text_sm()
+        .gap_2()
         .children(AudioSource::ALL.into_iter().map(|source| {
-            let (activity, action) = style.source_activity(status, source);
+            let (activity, advice) = style.source_activity(status, source);
             let label = format!("{} · {activity}", style.source_name(source));
-            let target = match source {
-                AudioSource::LocalUser => AccessibilityTarget::CompactMicrophone,
-                AudioSource::SystemAudio => AccessibilityTarget::CompactComputerAudio,
+            let (id, target, activity_target) = match source {
+                AudioSource::LocalUser => (
+                    "microphone",
+                    AccessibilityTarget::MicrophoneControl,
+                    AccessibilityTarget::CompactMicrophone,
+                ),
+                AudioSource::SystemAudio => (
+                    "system-audio",
+                    AccessibilityTarget::ComputerAudioControl,
+                    AccessibilityTarget::CompactComputerAudio,
+                ),
             };
+            let command = live.status.session_id.zip(live.source_action(source));
+            let row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .when_some(command, |row, (session, action)| {
+                    let revision = status.interruption_revision;
+                    let (en, ru) = action.name(source);
+                    let title = style.t(en, ru);
+                    let short = match (source, action) {
+                        (AudioSource::LocalUser, SourceAction::Pause) => {
+                            style.t("Pause mic", "Пауза микрофона")
+                        }
+                        (AudioSource::LocalUser, SourceAction::Resume) => {
+                            style.t("Resume mic", "Включить микрофон")
+                        }
+                        (AudioSource::LocalUser, SourceAction::Retry) => {
+                            style.t("Retry mic", "Вернуть микрофон")
+                        }
+                        (AudioSource::SystemAudio, SourceAction::Pause) => {
+                            style.t("Pause PC audio", "Пауза звука ПК")
+                        }
+                        (AudioSource::SystemAudio, SourceAction::Resume) => {
+                            style.t("Resume PC audio", "Включить звук ПК")
+                        }
+                        (AudioSource::SystemAudio, SourceAction::Retry) => {
+                            style.t("Retry PC audio", "Вернуть звук ПК")
+                        }
+                    };
+                    row.child(
+                        style
+                            .control(cx, id, short, false, move |view, _| {
+                                view.control_source(session, source, action, revision);
+                            })
+                            .when_some(accessibility, |button, frame| {
+                                button
+                                    .relative()
+                                    .child(frame.marker(target, title.into(), None))
+                            }),
+                    )
+                })
+                .child(
+                    style
+                        .muted(if command.is_some() {
+                            activity.to_owned()
+                        } else {
+                            label.clone()
+                        })
+                        .when_some(accessibility, |level, frame| {
+                            level
+                                .relative()
+                                .child(frame.marker(activity_target, label, None))
+                        }),
+                );
             div()
                 .flex()
                 .flex_col()
-                .child(
-                    style
-                        .muted(label.clone())
-                        .when_some(accessibility, |row, frame| {
-                            row.relative().child(frame.marker(target, label, None))
-                        }),
-                )
-                .when_some(action, |status, action| status.child(style.muted(action)))
+                .child(row)
+                .when_some(advice, |group, advice| group.child(style.muted(advice)))
         }))
-}
-
-fn render_controls(
-    live: &LiveMeeting,
-    accessibility: Option<&AccessibilityFrame>,
-    style: Style,
-    cx: &Context<SetupWindow>,
-) -> Div {
-    let status = &live.status;
-    div()
-        .flex()
-        .flex_wrap()
-        .gap_2()
-        .when_some(
-            status.session_id.zip(live.pause_control_phase()),
-            |actions, (session, phase)| {
-                let (target, label) = if phase == SessionPhase::Paused {
-                    (
-                        AccessibilityTarget::ResumeMeeting,
-                        style.t("Resume", "Продолжить"),
-                    )
-                } else {
-                    (AccessibilityTarget::PauseMeeting, style.t("Pause", "Пауза"))
-                };
-                let revision = status.interruption_revision;
-                actions.child(
-                    style
-                        .window_control(cx, "pause", label, false, move |view, window, _| {
-                            view.invoke_meeting_audio(session, phase, revision, window);
-                        })
-                        .when_some(accessibility, |button, frame| {
-                            button
-                                .relative()
-                                .child(frame.marker(target, label.into(), None))
-                        }),
-                )
-            },
-        )
-        .children(AudioSource::ALL.into_iter().filter_map(|source| {
-            let session_id = live.status.session_id?;
-            let revision = live.status.interruption_revision;
-            let action = live.source_action(source)?;
-            let (id, target) = match (source, action) {
-                (AudioSource::LocalUser, SourceAction::Pause) => {
-                    ("pause-microphone", AccessibilityTarget::MicrophoneControl)
-                }
-                (AudioSource::LocalUser, SourceAction::Resume | SourceAction::Retry) => {
-                    ("resume-microphone", AccessibilityTarget::MicrophoneControl)
-                }
-                (AudioSource::SystemAudio, SourceAction::Pause) => (
-                    "pause-system-audio",
-                    AccessibilityTarget::ComputerAudioControl,
-                ),
-                (AudioSource::SystemAudio, SourceAction::Resume | SourceAction::Retry) => (
-                    "resume-system-audio",
-                    AccessibilityTarget::ComputerAudioControl,
-                ),
-            };
-            let (en, ru) = action.name(source);
-            let label = style.t(en, ru);
-            Some(
-                style
-                    .control(cx, id, label, false, move |view, _| {
-                        view.control_source(session_id, source, action, revision);
-                    })
-                    .when_some(accessibility, |button, frame| {
-                        button
-                            .relative()
-                            .child(frame.marker(target, label.into(), None))
-                    }),
-            )
-        }))
-        .when(
-            !live.saving && live.can_export(MeetingFile::Transcript),
-            |actions| {
-                actions.child(style.meeting_panel_button(
-                    cx,
-                    accessibility,
-                    AccessibilityTarget::SaveTranscript,
-                    "save-transcript",
-                    style.t("Save transcript", "Сохранить транскрипт"),
-                    false,
-                ))
-            },
-        )
-        .child(style.meeting_panel_button(
-            cx,
-            accessibility,
-            AccessibilityTarget::OfferEndMeeting,
-            "end",
-            style.t("End meeting", "Завершить встречу"),
-            true,
-        ))
 }
 
 fn render_transcript(
@@ -373,10 +354,13 @@ fn render_transcript(
 ) -> Div {
     style
         .card()
+        .p_3()
         .child(
             div()
                 .flex()
                 .flex_wrap()
+                .text_sm()
+                .gap_1()
                 .items_center()
                 .justify_between()
                 .child(
@@ -392,7 +376,20 @@ fn render_transcript(
                             accessibility,
                             AccessibilityTarget::SelectTranscript,
                             "select-transcript",
-                            style.t("Select retained text", "Выделить сохранённый текст"),
+                            style.t("Select text", "Выделить"),
+                            false,
+                        ))
+                    },
+                )
+                .when(
+                    !live.saving && live.can_export(MeetingFile::Transcript),
+                    |row| {
+                        row.child(style.meeting_panel_button(
+                            cx,
+                            accessibility,
+                            AccessibilityTarget::SaveTranscript,
+                            "save-transcript",
+                            style.t("Save…", "Сохранить…"),
                             false,
                         ))
                     },
@@ -544,31 +541,18 @@ fn render_end_confirmation(
         div()
             .flex()
             .flex_wrap()
+            .items_center()
             .gap_2()
-            .child(
-                style
-                    .window_control(
-                        cx,
-                        "end-discard",
-                        end,
-                        true,
-                        end_control(live, AccessibilityTarget::EndWithoutSaving),
-                    )
-                    .when_some(accessibility, |button, frame| {
-                        button.relative().child(frame.marker(
-                            AccessibilityTarget::EndWithoutSaving,
-                            end.into(),
-                            None,
-                        ))
-                    }),
-            )
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(style.outline))
             .child(
                 style
                     .window_control(
                         cx,
                         "end-continue",
                         stay,
-                        false,
+                        true,
                         end_control(live, AccessibilityTarget::ContinueMeeting),
                     )
                     .when_some(accessibility, |button, frame| {
@@ -578,6 +562,26 @@ fn render_end_confirmation(
                             None,
                         ))
                     }),
+            )
+            .child(div().flex_1())
+            .child(
+                style.destructive(
+                    style
+                        .window_control(
+                            cx,
+                            "end-discard",
+                            end,
+                            false,
+                            end_control(live, AccessibilityTarget::EndWithoutSaving),
+                        )
+                        .when_some(accessibility, |button, frame| {
+                            button.relative().child(frame.marker(
+                                AccessibilityTarget::EndWithoutSaving,
+                                end.into(),
+                                None,
+                            ))
+                        }),
+                ),
             ),
     )
 }

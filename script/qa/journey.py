@@ -209,6 +209,35 @@ class Journey:
         time.sleep(.15)
         capture(name, self.frame())
 
+    def privacy(self, enabled):
+        before = self.current()
+        require(before["capture_privacy"] is not enabled, "Unexpected initial privacy state")
+        bounds = self.frame()
+        self.click("capture-privacy")
+        wait("The host missed the privacy change", lambda: self.current()["capture_privacy"] is enabled)
+        label = "Privacy on · Limited" if enabled else "Privacy off"
+        wait("Missing privacy state", lambda: self.control("capture-privacy")["title"] == label)
+        require("macOS" in self.control("capture-privacy")["help"],
+                "The privacy button lost its accessible recording warning")
+        after = self.current()
+        require(after["visible"] and after["revision"] == before["revision"] and self.frame() == bounds,
+                "Privacy changed the local window")
+        require(after["session_status"] == before["session_status"] and after["route"] == before["route"]
+                and after["draft_utf16_len"] == before["draft_utf16_len"], "Privacy changed the meeting")
+        self.record("privacy-toggle", after, enabled=enabled)
+
+    def privacy_sample(self, step):
+        bounds = self.frame()
+        x, y = int(bounds["X"]), int(bounds["Y"])
+        outcome = probe("privacy-sample", x, y, x + int(bounds["Width"]) - 1,
+                        y + int(bounds["Height"]) - 1, step, self.window)
+        self.record("privacy-" + step, self.current(), **outcome)
+        require(outcome["samples"] > 100, "Empty privacy sample")
+        if step in ("during", "actions"):
+            require(outcome["samples"] == outcome["underlay"], "Panel visible in the guest display capture")
+        else:
+            require(not outcome["underlay"] and outcome["directImage"], "Missing visible control capture")
+
     def menu(self, label):
         pid = self.session or self.panel
         entries = probe("menu", pid)
@@ -334,7 +363,9 @@ class Journey:
             # grip after snapping right. Grab the left end of the same strip.
             dx = 56
         elif source != "grip":
-            left, top, _, height = self.control("meeting-hide")["frame"]
+            # Drag the blank gap immediately before the first header action.
+            controls = self.controls()
+            left, top, _, height = controls.get("freely-capture-privacy", controls["freely-meeting-hide"])["frame"]
             dx = {"title": 34, "header": dx, "gap": int(left - bounds["X"] - 6)}[source]
             dy = int(top + height / 2 - bounds["Y"])
         probe("drag", int(bounds["X"]) + dx, int(bounds["Y"]) + dy,
@@ -476,9 +507,75 @@ class Journey:
         visit("review")
         require(self.current()["session_pid"] is None, "Setup started a meeting")
 
+    def alignment_guides(self, before, work):
+        left, top, width, height = work
+        compact = before["Height"] < 360
+        grip = (int(before["Width"] / 2), 24 if compact else 11)
+        x = int(left + round((width - before["Width"]) / 2))
+        y = int(top + round((height - before["Height"]) / 2))
+        front = probe("check")["front"]
+
+        def observe():
+            windows = [w for w in probe("windows")["windows"] if w["pid"] == self.panel and w["layer"] == 3]
+            panel = next(w["bounds"] for w in windows if w["number"] == self.window)
+            lines = [w["bounds"] for w in windows if w["number"] != self.window]
+            return panel, sorted(lines, key=lambda rect: rect["Width"])
+
+        def move(offset, expected_x, precise=False):
+            probe("drag-move", x + grip[0] + offset, y + grip[1] + 4, "option" if precise else "snap")
+            # A new overlay can enter the WindowServer list a frame after
+            # the panel moves. Observe the original input without replaying it.
+            deadline = time.monotonic() + 1
+            while True:
+                panel, lines = observe()
+                if panel["X"] == expected_x and len(lines) == (0 if precise else 2):
+                    return panel, lines
+                require(time.monotonic() < deadline, f"Drag {offset} expected X={expected_x}, got {panel}, {lines}")
+                time.sleep(.02)
+
+        probe("drag-start", int(before["X"]) + grip[0], int(before["Y"]) + grip[1])
+        try:
+            require(observe() == (before, []), "Mouse-down alone showed guides or moved the panel")
+            panel, lines = move(-5, x)
+            require(abs(panel["X"] - x) <= 1 and abs(panel["Y"] - y) <= 1, "Missed center snap")
+            require(len(lines) == 2, "Expected two alignment guides during drag")
+            vertical, horizontal = lines
+            require(vertical["Height"] == height and vertical["Y"] == top and vertical["Width"] <= 8
+                    and abs(vertical["X"] + vertical["Width"] / 2 - (left + width / 2)) <= 1,
+                    "Vertical guide missed the work area center")
+            require(horizontal["Width"] == width and horizontal["X"] == left and horizontal["Height"] <= 8
+                    and abs(horizontal["Y"] + horizontal["Height"] / 2 - (top + height / 2)) <= 1,
+                    "Horizontal guide missed the work area center")
+            mode = "compact" if compact else ("meeting" if self.session else "onboarding")
+            capture("dragging-" + mode)
+            require(move(9, x)[0] == panel, "Small movement broke the center snap")
+            escaped, _ = move(11, x + 11)
+            require(escaped["X"] == x + 11 and escaped["Y"] == panel["Y"], "Sticky center snap")
+            free, bypass = move(5, x + 5, precise=True)
+            require(not bypass and free["X"] == x + 5 and free["Y"] == y + 4, "Option retained a guide")
+            restored = move(4, x)
+            require(restored == (panel, lines), f"Guides changed after Option: {restored} vs {(panel, lines)}")
+            # The other app still owns the keyboard. Modifier changes with
+            # no mouse motion must preview exactly where mouse-up will land.
+            try:
+                probe("option-down")
+                wait("Stationary Option did not release the snap",
+                     lambda: observe() == ({**panel, "X": x + 4, "Y": y + 4}, []), timeout=1)
+            finally:
+                probe("option-up")
+            wait("Stationary Option release did not restore the preview",
+                 lambda: observe() == (panel, lines), timeout=1)
+        finally:
+            probe("drag-end", x + grip[0] + 4, y + grip[1] + 4)
+        require(observe() == (panel, []), "Mouse-up changed the snap or left guides behind")
+        require(probe("check")["front"] == front, "Dragging stole focus")
+        self.record("alignment-guides", mode=mode, bounds=panel, guides=lines)
+
     def movement(self):
         before = self.frame()
-        left, top, width, height = probe("windows")["work"]
+        work = probe("windows")["work"]
+        self.alignment_guides(before, work)
+        left, top, width, height = work
         dx, dy = width - before["Width"], height - before["Height"]
         center = left + round(dx / 2)
         for x, y, snap_x, snap_y, precise in (
@@ -676,6 +773,17 @@ class Journey:
         if self.config["dark"]:
             require(probe("welcome-background")["dark"], "The captured panel is not in Dark Mode")
             self.record("dark-panel")
+        if self.config["scenario"] == "smoke":
+            bounds = self.frame()
+            x, y = int(bounds["X"]), int(bounds["Y"])
+            left, top, _, height = self.control("welcome-local")["frame"]
+            change = probe("welcome-transparency", x, y, x + int(bounds["Width"]) - 1,
+                           y + int(bounds["Height"]) - 1, left + 12, top + height // 2)
+            # Allow native materials to vary, but reject the old near-opaque
+            # panel, an unpainted background or global alpha on the controls.
+            require(.10 <= change["background"] <= .35 and change["button"] < .025,
+                    f"Unexpected onboarding backdrop or button response: {change}")
+            self.record("welcome-transparency", **change)
         if self.config["language"] == "ru":
             if not self.russian:
                 self.press("welcome-russian")
@@ -748,7 +856,34 @@ class Journey:
     def settings(self):
         # Use the actual AppKit status item and a second GPUI window. An
         # unsaved edit should survive a toggle from the native text editor.
-        self.menu("Settings…")
+        bounds = self.frame()
+        x = int(bounds["X"] + bounds["Width"] / 2)
+        y = int(bounds["Y"]) + 11
+
+        def guide_windows():
+            # AppKit may add a temporary, panel-sized window for its order-out
+            # animation. Only the two thin strips are alignment guides.
+            return [w for w in probe("windows")["windows"]
+                    if w["pid"] == self.panel and w["layer"] == 3
+                    and min(w["bounds"]["Width"], w["bounds"]["Height"]) <= 8]
+
+        probe("drag-start", x, y)
+        try:
+            probe("drag-move", x + 40, y)
+            wait("Missing guides before Settings", lambda: len(guide_windows()) == 2)
+            self.menu("Settings…")
+            self.control("panel-opacity-current")
+            remaining = guide_windows()
+            require(not remaining, f"Settings left alignment guides behind: {remaining}")
+            self.record("settings-interrupted-drag")
+        finally:
+            probe("drag-end", x + 40, y)
+        for index, percent in ((2, 100), (1, 85), (0, 76)):
+            self.press(f"panel-opacity-{index}")
+            wait("Opacity did not update", lambda: self.control("panel-opacity-current")["status"].endswith(f"{percent}%"))
+            profile = json.loads((PROFILE / "settings.json").read_text())
+            require(profile["preferences"]["overlay"]["opacity"] == percent / 100, "Opacity was not saved")
+        self.record("backdrop-choices")
         self.press("settings-context-and-instructions")
         self.press("context-open")
         self.press("context-general")
@@ -1030,10 +1165,28 @@ class Journey:
             self.llama.send_signal(signal.SIGCONT)
 
     def transcribe(self):
+        self.privacy_sample("before")
+        self.privacy(True)
+        self.privacy_sample("during")
+        self.privacy(False)
+        self.privacy_sample("after")
+        self.press("meeting-pause")
+        wait("Compact Pause did not apply", lambda: self.current()["session_status"] == "Paused")
+        self.press("meeting-resume")
+        wait("Compact Resume did not apply", lambda: self.current()["session_status"] == "Running")
         self.movement()
+        self.privacy(True)
         before = self.transition(False, lambda: self.press("meeting-hide"), "meeting-hide")
         self.hidden_audio(before)
         self.transition(True, lambda: self.menu(self.show), "meeting-menu-show")
+        require(self.current()["capture_privacy"], "Hide reset capture privacy")
+        self.press("meeting-expand")
+        self.click("open-actions")
+        self.control("action-selection")
+        self.privacy_sample("actions")
+        probe("escape")
+        self.privacy(False)
+        self.press("meeting-collapse")
         self.cycles()
         self.press("meeting-expand")
         self.press("meeting-transcript-tab")
@@ -1057,6 +1210,10 @@ class Journey:
                 require(self.fixture.first_delta.wait(timeout=12), "No reply from the local fixture")
                 wait("Freely did not receive the first answer delta",
                      lambda: self.current()["generation_status"] == "Streaming")
+                self.privacy(True)
+                self.privacy(False)
+                require(self.current()["generation_status"] == "Streaming",
+                        "Privacy interrupted the original streaming request")
                 hidden_request = self.transition(False, lambda: probe("toggle"), "streaming-hide")
                 require(hidden_request["generation_status"] == "Streaming", "Stream stopped during Hide")
                 self.fixture.finish_answer.set()
@@ -1072,6 +1229,13 @@ class Journey:
             wait("No completed answer", lambda: self.current()["generation_status"] == "Completed", timeout=90)
             self.record("meeting-answer", self.current())
             self.screenshot("08-answer")
+            self.click("open-actions")
+            self.control("action-selection")
+            self.screenshot("08-actions")
+            probe("escape")
+            self.press("answer-freeze")
+            self.press("answer-unfreeze")
+            self.press("answer-copy")
             self.press("focus-question")
             probe("draft", self.panel)
             hidden = self.transition(False, lambda: probe("toggle"), "draft-hide")
@@ -1092,6 +1256,10 @@ class Journey:
             if self.config["scenario"] != "deny-audio":
                 self.transcribe()
             if self.session:
+                self.press("meeting-end")
+                self.screenshot("09-end-confirmation")
+                self.press("end-cancel")
+                self.current()
                 self.press("meeting-end")
                 self.press("end-without-saving")
                 wait("Meeting did not end", lambda: status()["session_pid"] is None)

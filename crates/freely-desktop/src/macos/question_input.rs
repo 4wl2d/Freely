@@ -1,10 +1,14 @@
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAccessibility, NSAutoresizingMaskOptions, NSColor, NSEvent, NSEventModifierFlags, NSFont,
-    NSScrollView, NSTextInputClient, NSTextView, NSView, NSWindowOrderingMode,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSScrollView, NSStringDrawing,
+    NSTextInputClient, NSTextView, NSView, NSWindowOrderingMode,
 };
-use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRange, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    ns_string, MainThreadMarker, NSDictionary, NSPoint, NSRange, NSRect, NSSize, NSString,
+};
 
 // A draft and a session snapshot share the bounded Show frame. JSON may use
 // up to six bytes per UTF-16 code unit.
@@ -19,6 +23,28 @@ define_class!(
     pub struct QuestionEditor;
 
     impl QuestionEditor {
+        // Draw the prompt outside the text storage. It must never enter a
+        // draft, selection, IME composition, or a request to the model.
+        #[unsafe(method(drawRect:))]
+        fn draw(&self, rect: NSRect) {
+            let _: () = unsafe { msg_send![super(self), drawRect: rect] };
+            if self.string().length() != 0 || self.hasMarkedText() {
+                return;
+            }
+            if let (Some(prompt), Some(font)) = (self.accessibilityPlaceholderValue(), self.font()) {
+                let ink = NSColor::secondaryLabelColor();
+                let values: [&AnyObject; 2] = [&font, &ink];
+                // The drawing attributes are the AppKit font and color
+                // objects corresponding to these two attributed-string keys.
+                unsafe {
+                    let attributes = NSDictionary::from_slices(
+                        &[NSFontAttributeName, NSForegroundColorAttributeName], &values,
+                    );
+                    prompt.drawAtPoint_withAttributes(NSPoint::new(12.0, 6.0), Some(&attributes));
+                }
+            }
+        }
+
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
             true

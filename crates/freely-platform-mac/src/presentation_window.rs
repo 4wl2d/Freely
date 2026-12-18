@@ -153,6 +153,7 @@ impl PresentationWindow {
         // The Rust wrapper retains the window until its owner stops the output.
         unsafe { window.setReleasedWhenClosed(false) };
         window.setTitle(ns_string!("Freely Presentation"));
+        crate::capture_privacy::protect(&window);
         window.setFloatingPanel(false);
         window.setBecomesKeyOnlyIfNeeded(true);
         window.setHidesOnDeactivate(false);

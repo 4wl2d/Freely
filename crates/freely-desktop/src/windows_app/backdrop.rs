@@ -1,13 +1,13 @@
 use super::SetupWindow;
 use freely_storage::{InterfaceLanguage, PreferencesError};
-use gpui::{rgba, Context, Rgba, Window};
+use gpui::{Context, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOREDIRECTIONBITMAP,
 };
 
-pub(super) const OPACITIES: [u8; 3] = [85, 94, 100];
+pub(super) use freely_storage::PANEL_OPACITY_PERCENT_CHOICES as OPACITIES;
 
 pub(super) fn supports_translucency(window: &Window) -> bool {
     let Some(RawWindowHandle::Win32(raw)) = HasWindowHandle::window_handle(window)
@@ -21,23 +21,6 @@ pub(super) fn supports_translucency(window: &Window) -> bool {
     // swap chain. Its fallback HWND swap chain ignores per-pixel alpha.
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
     style & WS_EX_NOREDIRECTIONBITMAP.0 != 0
-}
-
-pub(super) struct Backdrop {
-    pub(super) fill: Rgba,
-    pub(super) inset_content: bool,
-}
-
-impl Backdrop {
-    pub(super) fn new(color: u32, saved: f64, translucency_allowed: bool) -> Self {
-        let opacity = if translucency_allowed { saved } else { 1.0 };
-        let alpha = (opacity * 255.0).round() as u32;
-        Self {
-            fill: rgba((color << 8) | alpha),
-            // Keep legacy lower opacity visible around a solid content layer.
-            inset_content: opacity < f64::from(OPACITIES[0]) / 100.0,
-        }
-    }
 }
 
 impl SetupWindow {
@@ -90,21 +73,4 @@ impl SetupWindow {
         };
         cx.notify();
     }
-}
-
-#[test]
-fn backdrop_preserves_legacy_alpha_and_keeps_content_readable() {
-    let backdrop = Backdrop::new(0x222222, 0.35, true);
-    assert_eq!(backdrop.fill, rgba(0x22222259));
-    assert!(backdrop.inset_content);
-    let standard = Backdrop::new(0x222222, 0.85, true);
-    assert_eq!(standard.fill, rgba(0x222222d9));
-    assert!(!standard.inset_content);
-}
-
-#[test]
-fn unsupported_or_high_contrast_backdrop_is_solid() {
-    let backdrop = Backdrop::new(0x222222, 0.35, false);
-    assert_eq!(backdrop.fill, rgba(0x222222ff));
-    assert!(!backdrop.inset_content);
 }

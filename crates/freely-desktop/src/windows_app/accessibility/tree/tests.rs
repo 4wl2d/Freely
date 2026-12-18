@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 mod audio;
 mod meeting;
+mod privacy;
 mod settings;
 
 fn expanded_meeting() -> MeetingScope {
@@ -21,6 +22,7 @@ fn expanded_meeting() -> MeetingScope {
         pause_phase: None,
         cloud_revoke_phase: None,
         prepare_display_privacy: false,
+        preferences_open: false,
         microphone: None,
         computer_audio: None,
         answer_controls: AnswerControls::default(),

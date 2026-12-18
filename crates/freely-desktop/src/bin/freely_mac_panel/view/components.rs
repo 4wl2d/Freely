@@ -2,7 +2,9 @@
 //! different sizing, but use the same keyboard and focus conventions.
 use super::PanelView;
 use crate::appearance::{colors, scaled_length, PANEL_GAP, PANEL_INSET};
-use crate::native::meeting_accessibility::{Choice, Frame as AccessibilityFrame, Target};
+use crate::native::meeting_accessibility::{
+    Choice, Frame as AccessibilityFrame, MeetingPanelControl, Target,
+};
 use crate::settings_window::SettingsControl;
 use crate::Message;
 use freely_mac_host::protocol::MeetingLanguage;
@@ -18,6 +20,91 @@ pub(crate) fn text(
     match language {
         MeetingLanguage::English => english,
         MeetingLanguage::Russian => russian,
+    }
+}
+
+// The compact panel has no room for the expanded recording notice.
+// Render its tip inside the existing GPUI window.
+struct PrivacyTip(&'static str);
+
+impl Render for PrivacyTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let palette = colors();
+        div()
+            .max_w(px(360.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded_md()
+            .bg(rgb(palette.panel))
+            .text_color(rgb(palette.foreground))
+            .border_1()
+            .border_color(rgb(palette.focus))
+            .text_sm()
+            .child(self.0)
+    }
+}
+
+impl PanelView {
+    pub(super) fn privacy_warning(&self) -> &'static str {
+        text(
+            self.settings_language(),
+            "macOS may still record Freely. Check the shared view or video.",
+            "Freely может попасть в запись экрана macOS. Проверьте показ или видео.",
+        )
+    }
+
+    pub(super) fn privacy_button(
+        &self,
+        frame: Option<&AccessibilityFrame>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let language = self.settings_language();
+        let label = if self.capture_privacy {
+            text(language, "Privacy on · Limited", "Защита вкл. · Частично")
+        } else {
+            text(language, "Privacy off", "Защита выкл.")
+        };
+        self.meeting_panel_control(
+            "capture-privacy",
+            label,
+            MeetingPanelControl::SetCapturePrivacy(!self.capture_privacy),
+            frame,
+            cx,
+        )
+        .text_sm()
+        .flex_none()
+        .px(px(8.0))
+        .rounded_full()
+        .when(self.capture_privacy, |pill| {
+            pill.text_color(rgb(colors().focus))
+        })
+        .when(self.session_running && self.compact_meeting, |pill| {
+            let warning = text(
+                language,
+                "macOS can still record Freely.",
+                "macOS всё равно может записать Freely.",
+            );
+            pill.tooltip(move |_, cx| cx.new(|_| PrivacyTip(warning)).into())
+        })
+    }
+
+    pub(super) fn privacy_notice(&self, frame: Option<&AccessibilityFrame>, settings: bool) -> Div {
+        let language = self.settings_language();
+        let notice = if settings {
+            text(language,
+                "Freely asks macOS to exclude all its windows, including Presentation, until you turn privacy off or quit. The built-in screen recorder can still show Freely even when screenshots don’t. Check the video or the recipient’s view.",
+                "Freely просит macOS скрывать на записи все свои окна, включая презентацию, пока вы не отключите защиту или не выйдете из приложения. Даже если Freely нет на снимке экрана, на видео оно может быть видно. Проверьте запись или уточните, что видит собеседник.")
+        } else {
+            self.privacy_warning()
+        };
+        div()
+            .relative()
+            .text_sm()
+            .text_color(rgb(colors().muted))
+            .when_some(frame, |row, frame| {
+                row.child(frame.marker(Target::CaptureNotice, notice.into(), None))
+            })
+            .child(notice)
     }
 }
 
@@ -52,9 +139,13 @@ pub(super) fn button(
     label: impl Into<SharedString>,
     selected: bool,
 ) -> Stateful<Div> {
+    colors().style_control(button_base(id, label), selected)
+}
+
+pub(super) fn button_base(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
     // GPUI synthesizes a click on unmodified Enter or Space key-up for focused
     // controls. A second key-down handler can run the new action on a toggle.
-    let control = div()
+    div()
         .id(id)
         .tab_index(0)
         .h(scaled_length(28.0))
@@ -63,8 +154,7 @@ pub(super) fn button(
         .px_3()
         .rounded(px(6.0))
         .cursor_pointer()
-        .child(label.into());
-    colors().style_control(control, selected)
+        .child(label.into())
 }
 
 pub(super) fn settings_control(

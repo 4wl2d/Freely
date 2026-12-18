@@ -56,6 +56,23 @@ impl Drop for Bridge {
 }
 
 impl Bridge {
+    // Test-only observation of the last clipped frame, without sending system
+    // input to the disabled hosted fixture or changing the active application.
+    #[cfg(test)]
+    pub(in crate::windows_app) fn painted_buttons(&self) -> Vec<String> {
+        self.published
+            .borrow()
+            .tree()
+            .nodes
+            .into_iter()
+            .filter_map(|(_, node)| {
+                node.supports_action(Action::Click)
+                    .then(|| node.label().map(str::to_owned))
+                    .flatten()
+            })
+            .collect()
+    }
+
     pub(in crate::windows_app) fn attach(
         window: &Window,
         cx: &mut Context<SetupWindow>,
@@ -138,7 +155,10 @@ impl Bridge {
         };
         let changed = {
             let mut published = self.published.borrow_mut();
-            let show_choices = matches!(scope, Some(Scope::Meeting(_) | Scope::Setup(_)));
+            let show_choices = matches!(
+                scope,
+                Some(Scope::Meeting(_) | Scope::Setup(_) | Scope::Actions | Scope::PrivacyOnly)
+            );
             let changed = published.update(scope, samples);
             published.update_choices(if show_choices { choices } else { Vec::new() }) || changed
         };

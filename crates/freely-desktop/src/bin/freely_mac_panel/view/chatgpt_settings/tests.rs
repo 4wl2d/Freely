@@ -186,6 +186,100 @@ fn unknown_helper_failures_are_not_displayed_or_used_for_control_flow() {
 }
 
 #[test]
+fn keychain_retry_requires_a_vault_failure_for_the_focused_account() {
+    let mut panel = ChatGptSettingsPanel {
+        open: true,
+        accounts: vec!["first".into(), "second".into()],
+        focused_account: Some("first".into()),
+        ..Default::default()
+    };
+    let retry = |id: &str| Action::ForAccount(id.into(), AccountAction::RequestKeychainAccess);
+    assert!(panel.action(retry("first")).is_none());
+    let Some(PanelEvent::ChatGptSettings { request_id, .. }) =
+        panel.action(Action::Profile("first".into()))
+    else {
+        panic!("expected a profile check");
+    };
+    panel.received(
+        request_id,
+        Event::Failed {
+            message: WireFailure::Vault,
+        },
+        true,
+    );
+    assert!(panel.action(retry("second")).is_none());
+    assert!(matches!(
+        panel.action(retry("first")),
+        Some(PanelEvent::ChatGptSettings {
+            command: Command::RequestKeychainAccess { account_id }, ..
+        }) if account_id == "first"
+    ));
+    assert!(panel.action(retry("first")).is_none());
+}
+
+#[test]
+fn changing_pages_cannot_test_a_model_from_the_previous_page() {
+    let mut panel = ChatGptSettingsPanel {
+        open: true,
+        focused_account: Some("account".into()),
+        profile: Some(Profile {
+            display_name: None,
+            email: None,
+            permission: true,
+            approved: true,
+        }),
+        catalog: Some(
+            (0..=PAGE_SIZE)
+                .map(|index| ChatGptSettingsModel {
+                    slug: format!("model-{index}"),
+                    display_name: format!("Model {index}"),
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    let scoped = |action| Action::ForAccount("account".into(), action);
+    // On a reload, scroll to the page that contains the saved selection.
+    let models = panel.catalog.take().unwrap();
+    panel.selected = Some(ChatGptSettingsSelection {
+        account_id: "account".into(),
+        model_slug: format!("model-{PAGE_SIZE}"),
+    });
+    let Some(PanelEvent::ChatGptSettings { request_id, .. }) =
+        panel.action(scoped(AccountAction::Catalog))
+    else {
+        panic!("expected a catalog request");
+    };
+    panel.received(
+        request_id,
+        Event::Catalog {
+            account_id: "account".into(),
+            models,
+        },
+        true,
+    );
+    assert_eq!(panel.page, 1);
+    assert_eq!(panel.model, Some(format!("model-{PAGE_SIZE}")));
+    panel.action(scoped(AccountAction::Page(0)));
+    panel.action(scoped(AccountAction::Model("model-0".into())));
+    panel.action(scoped(AccountAction::Page(1)));
+    assert!(panel.model.is_none());
+    // A queued click on the old page cannot restore the old target.
+    panel.action(scoped(AccountAction::Model("model-0".into())));
+    assert!(panel
+        .action(scoped(AccountAction::Verify("model-0".into())))
+        .is_none());
+    let slug = format!("model-{PAGE_SIZE}");
+    panel.action(scoped(AccountAction::Model(slug.clone())));
+    assert!(matches!(
+        panel.action(scoped(AccountAction::Verify(slug.clone()))),
+        Some(PanelEvent::ChatGptSettings {
+            command: Command::VerifyAndSelect { model_slug, .. }, ..
+        }) if model_slug == slug
+    ));
+}
+
+#[test]
 fn delayed_plan_verification_cannot_switch_the_approved_model() {
     let mut panel = ChatGptSettingsPanel {
         open: true,
@@ -275,7 +369,7 @@ fn rejected_plan_stops_offering_stale_verification_but_keeps_reconnect() {
         assert!(panel.rejected());
         assert_eq!(panel.selected().unwrap().model_slug, "model");
         assert!(!panel.plan_approved());
-        assert!(!panel.in_catalog("model"));
+        assert!(panel.catalog.is_none());
         assert!(panel.action(verify).is_none());
         assert!(matches!(
             panel.action(scoped(AccountAction::Reauthorize)),
@@ -287,7 +381,7 @@ fn rejected_plan_stops_offering_stale_verification_but_keeps_reconnect() {
 }
 
 #[test]
-fn a_build_without_plan_admission_preserves_disconnect_and_blocks_login() {
+fn an_unverified_helper_cannot_start_login_or_revoke_an_account() {
     let mut panel = ChatGptSettingsPanel::default();
     panel.action(Action::Open);
     panel.received(
@@ -308,8 +402,7 @@ fn a_build_without_plan_admission_preserves_disconnect_and_blocks_login() {
     assert!(panel.action(Action::Profile("account".into())).is_none());
     let scoped = |action| Action::ForAccount("account".into(), action);
     assert!(panel.action(scoped(AccountAction::Reauthorize)).is_none());
-    assert!(matches!(panel.action(scoped(AccountAction::Disconnect)),
-        Some(PanelEvent::ChatGptSettings { command:Command::Disconnect {account_id},.. }) if account_id == "account"));
+    assert!(panel.action(scoped(AccountAction::Disconnect)).is_none());
 }
 
 #[test]

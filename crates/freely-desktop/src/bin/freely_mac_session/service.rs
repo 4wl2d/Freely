@@ -144,7 +144,7 @@ async fn serve(
     let Some(request) = channels.initialize(launch_ready, &mut output).await? else {
         return Ok(None);
     };
-    ui.initialize(request.revision, request.display_share_active)?;
+    ui.initialize(&request)?;
     let Some(prepared) = channels
         .prepare(request, &ui, &retirement, plan_endpoint, &mut output)
         .await?
@@ -258,6 +258,10 @@ impl Channels {
                     Some(Input::Disconnected(result)) => result.map_err(anyhow::Error::from),
                     Some(Input::Command(SessionCommand::SetDisplayShare { revision, active })) => {
                         ui.request(revision, active);
+                        continue;
+                    }
+                    Some(Input::Command(SessionCommand::SetCapturePrivacy(enabled))) => {
+                        ui.set_capture_privacy(enabled);
                         continue;
                     }
                     Some(Input::Command(SessionCommand::ToggleShortcutStatus(status))) => {

@@ -30,6 +30,7 @@ impl Meeting<'_> {
         match command {
             SessionCommand::Initialize(_) => {}
             SessionCommand::ToggleShortcutStatus(status) => ui.set_toggle(status),
+            SessionCommand::SetCapturePrivacy(enabled) => ui.set_capture_privacy(enabled),
             SessionCommand::End => return Ok(ControlFlow::Break(())),
             SessionCommand::RevokeCloudSpeech => {
                 coordinator.revoke_cloud_speech();
@@ -214,4 +215,40 @@ fn audio_source(source: MeetingAudioSource) -> AudioSource {
         MeetingAudioSource::Microphone => AudioSource::LocalUser,
         MeetingAudioSource::SystemAudio => AudioSource::SystemAudio,
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn capture_privacy_keeps_the_active_speech_stream_and_meeting() {
+    use crate::service::{tests::start_streaming_fixture, SessionInitialization, SessionUi};
+    let ui = SessionUi::new();
+    ui.initialize(&SessionInitialization {
+        capture_privacy: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(ui.capture_privacy());
+    let started = start_streaming_fixture(&ui).await;
+    let coordinator = &started.coordinator;
+    let meeting_epoch = coordinator.active_epoch();
+    let source_epoch = coordinator.current_source_epoch(AudioSource::LocalUser);
+    let mut meeting = Meeting::new(&started, &ui);
+    let mut output = Vec::new();
+    for enabled in [false, true] {
+        let command = SessionCommand::SetCapturePrivacy(enabled);
+        let result = meeting.command(command, &mut output, true).unwrap();
+        assert!(result.is_continue());
+        assert_eq!(ui.capture_privacy(), enabled);
+        assert!(!ui.hidden_for_display_share());
+        assert_eq!(coordinator.phase(), SessionPhase::Running);
+        assert_eq!(coordinator.active_epoch(), meeting_epoch);
+        assert_eq!(
+            coordinator.current_source_epoch(AudioSource::LocalUser),
+            source_epoch
+        );
+        assert!(coordinator.cloud_speech_active());
+    }
+    assert!(output.is_empty());
+    coordinator.stop().await;
+    assert_eq!(coordinator.owned_task_count(), 0);
 }

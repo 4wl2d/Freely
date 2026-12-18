@@ -6,16 +6,16 @@ use crate::windows_app::display_share_control::{
 };
 use crate::windows_app::panel_host::expect_frame;
 use anyhow::{ensure, Result};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
-pub(super) const BOOT: [u8; 5] = *b"FPB\x01B";
+pub(super) const BOOT: [u8; 5] = *b"FPB\x02B";
 pub(super) const RUN: [u8; 5] = *b"FPB\x01G";
 pub(super) const RECONNECT: [u8; 5] = *b"FPB\x01C";
-const RETIREMENT: [u8; 5] = *b"FPB\x01T";
+const RETIREMENT: [u8; 5] = *b"FPB\x02T";
 const RETIREMENT_ACK: [u8; 5] = *b"FPB\x01A";
 
 async fn read_payload<T: DeserializeOwned>(pipe: &mut (impl AsyncRead + Unpin)) -> Result<T> {
@@ -44,13 +44,23 @@ pub(super) fn retirement_pipe_name(panel_pipe: &str) -> String {
     format!("{panel_pipe}.retirement")
 }
 
+/// Kept only on the authenticated owner/child pipe. The public display
+/// sharing status and the on-disk profile have no capture preference.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::windows_app) struct Retirement {
+    pub proof: HiddenIdleStatus,
+    pub capture_privacy: bool,
+}
+
 pub(super) async fn receive_retirement(
     pipe: &mut (impl AsyncRead + AsyncWrite + Unpin),
     panel_pid: u32,
-    saved: oneshot::Sender<HiddenIdleStatus>,
+    saved: oneshot::Sender<Retirement>,
 ) -> Result<()> {
     expect_frame(pipe, RETIREMENT).await?;
-    let proof: HiddenIdleStatus = read_payload(pipe).await?;
+    let retirement: Retirement = read_payload(pipe).await?;
+    let proof = retirement.proof;
     ensure!(
         proof.owner_pid == panel_pid
             && proof.hide_generation > 0
@@ -58,7 +68,7 @@ pub(super) async fn receive_retirement(
         "invalid resident retirement receipt"
     );
     saved
-        .send(proof)
+        .send(retirement)
         .map_err(|_| anyhow::anyhow!("resident owner stopped before saving retirement"))?;
     pipe.write_all(&RETIREMENT_ACK).await?;
     Ok(())
@@ -66,10 +76,10 @@ pub(super) async fn receive_retirement(
 
 pub(super) async fn send_retirement(
     pipe: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    proof: HiddenIdleStatus,
+    retirement: Retirement,
 ) -> Result<()> {
     pipe.write_all(&RETIREMENT).await?;
-    write_payload(pipe, &proof).await?;
+    write_payload(pipe, &retirement).await?;
     expect_frame(pipe, RETIREMENT_ACK).await
 }
 
@@ -146,10 +156,14 @@ mod tests {
             hide_generation: 2,
             verified_at_ns: Some(8_000_000_000),
         };
+        let receipt = Retirement {
+            proof: original,
+            capture_privacy: true,
+        };
         let receive = receive_retirement(&mut owner, original.owner_pid, saved);
         let retire = async {
-            send_retirement(&mut panel, original).await.unwrap();
-            assert_eq!(proof_in_owner.try_recv().unwrap(), original);
+            send_retirement(&mut panel, receipt).await.unwrap();
+            assert_eq!(proof_in_owner.try_recv().unwrap(), receipt);
         };
         let (received, ()) = tokio::join!(receive, retire);
         received.unwrap();
@@ -177,7 +191,11 @@ mod tests {
             let (saved, proof_in_owner) = oneshot::channel();
             let receive =
                 async move { receive_retirement(&mut owner, original.owner_pid, saved).await };
-            let (received, sent) = tokio::join!(receive, send_retirement(&mut panel, proof));
+            let receipt = Retirement {
+                proof,
+                capture_privacy: false,
+            };
+            let (received, sent) = tokio::join!(receive, send_retirement(&mut panel, receipt));
             assert!(received.is_err());
             assert!(sent.is_err());
             assert!(proof_in_owner.await.is_err());

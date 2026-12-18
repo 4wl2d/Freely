@@ -49,6 +49,213 @@ namespace Freely.InstalledTests
             }
         }
 
+        public sealed class PrivacySample
+        {
+            public uint? Affinity { get; internal set; }
+            public string Desktop { get; internal set; } = "unavailable";
+            public string PrintWindowClient { get; internal set; } = "unavailable";
+            public int BackgroundMatches { get; internal set; }
+            public int? ForegroundMatches { get; internal set; }
+            public int? UnchangedWithForeground { get; internal set; }
+            public int Samples { get; internal set; }
+        }
+
+        // Only used on the hosted unavailable-source meeting. Never return pixels from the desktop.
+        public static PrivacySample MeasurePrivacy(Process panel, IntPtr window)
+        {
+            SafeProcessHandle process = panel.SafeHandle;
+            int pid = panel.Id;
+            return Task.Run(() =>
+            {
+                IntPtr oldDpi = SetThreadDpiAwarenessContext(PerMonitorAwareV2);
+                if (oldDpi == IntPtr.Zero) throw new InvalidOperationException("Missing screenshot DPI context.");
+                try
+                {
+                    VerifyWindow(process, pid, window);
+                    Rectangle bounds = ClientBounds(window);
+                    var sample = new PrivacySample();
+                    // The readback API isn't available for every window style.
+                    if (GetWindowDisplayAffinity(window, out uint affinity)) sample.Affinity = affinity;
+                    MeasureDesktop(window, bounds, sample);
+                    // PrintWindow asks Freely to render. Report this distinct path even when
+                    // the compositor omits the window from desktop screenshots.
+                    using (var image = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb))
+                    {
+                        if (PrintClient(window, image)) sample.PrintWindowClient = HasContent(image) ? "detail" : "noDetail";
+                    }
+                    VerifyWindow(process, pid, window);
+                    return sample;
+                }
+                finally { SetThreadDpiAwarenessContext(oldDpi); }
+            }).WaitAsync(TimeSpan.FromSeconds(7)).GetAwaiter().GetResult();
+        }
+
+        private static void MeasureDesktop(IntPtr window, Rectangle bounds, PrivacySample sample)
+        {
+            // A two-tone underlay distinguishes omission from a blank rectangle,
+            // a failed read or a hidden window. Neither half can activate.
+            const uint blackRect = 4, whiteRect = 6;
+            // STATIC paints these styles using the current window frame and
+            // background colors, which need not be pure black and white.
+            Color dark = SystemColor(6), light = SystemColor(5);
+            if (Near(dark, light)) { sample.Desktop = "indistinctMarker"; return; }
+            int half = Math.Min(256, bounds.Width / 2 - 12);
+            int height = Math.Min(160, bounds.Height - 24);
+            var origin = new Point(bounds.Width / 2 - half, (bounds.Height - height) / 2);
+            if (!ClientToScreen(window, ref origin)) throw new InvalidOperationException("No client origin.");
+            var area = new Rectangle(origin.X, origin.Y, half * 2, height);
+            IntPtr left = IntPtr.Zero, right = IntPtr.Zero;
+            try
+            {
+                // Only the pinned test window on a disposable hosted desktop.
+                // Bring it above other windows without changing focus or size.
+                const uint noSizeMoveOrActivate = 0x13;
+                if (!SetWindowPos(window, IntPtr.Zero, 0, 0, 0, 0, noSizeMoveOrActivate))
+                {
+                    sample.Desktop = "placementUnavailable";
+                    return;
+                }
+                left = PlaceUnderlay(window, area.X, area.Y, half, height, blackRect);
+                right = PlaceUnderlay(window, area.X + half, area.Y, half, height, whiteRect);
+                Thread.Sleep(100);
+                if (DwmFlush() < 0) { sample.Desktop = "noComposition"; return; }
+                if (!Unobscured(window, area)) { sample.Desktop = "obscured"; return; }
+                using (var image = ReadDesktop(area))
+                {
+                    if (image == null) return;
+                    if (!Unobscured(window, area)) { sample.Desktop = "obscured"; return; }
+                    sample.BackgroundMatches = CountMatches(image, dark, light, sample);
+                    sample.Desktop = sample.BackgroundMatches == sample.Samples ? "underlay" :
+                        (HasContent(image) ? "detail" : "noDetail");
+
+                    // A disconnected desktop can return a detailed but static
+                    // image. Reverse the marker and put it ABOVE the client
+                    // to check that BitBlt actually sees these windows.
+                    IntPtr topmost = new IntPtr(-1);
+                    const uint noSizeOrActivate = 0x11;
+                    var first = new Rectangle(area.X, area.Y, half, height);
+                    var second = new Rectangle(area.X + half, area.Y, half, height);
+                    if (!SetWindowPos(right, topmost, first.X, first.Y, 0, 0, noSizeOrActivate) ||
+                        !SetWindowPos(left, topmost, second.X, second.Y, 0, 0, noSizeOrActivate)) return;
+                    Thread.Sleep(100);
+                    if (DwmFlush() < 0 || !Unobscured(right, first) || !Unobscured(left, second)) return;
+                    using (var foreground = ReadDesktop(area))
+                    {
+                        if (foreground == null || !Unobscured(right, first) || !Unobscured(left, second)) return;
+                        sample.ForegroundMatches = CountMatches(foreground, light, dark, sample, image);
+                    }
+                }
+            }
+            finally
+            {
+                if (right != IntPtr.Zero) DestroyWindow(right);
+                if (left != IntPtr.Zero) DestroyWindow(left);
+            }
+        }
+
+        private static int CountMatches(Bitmap image, Color left, Color right, PrivacySample sample,
+            Bitmap previous = null)
+        {
+            int matches = 0, unchanged = 0, count = 0;
+            for (int row = 1; row < 16; row += 2)
+            {
+                for (int column = 1; column < 32; column += 2)
+                {
+                    int x = image.Width * column / 32, y = image.Height * row / 16;
+                    Color pixel = image.GetPixel(x, y);
+                    count++;
+                    if (Near(pixel, column < 16 ? left : right)) matches++;
+                    if (previous != null && pixel == previous.GetPixel(x, y)) unchanged++;
+                }
+            }
+            if (previous == null) sample.Samples = count;
+            else sample.UnchangedWithForeground = unchanged;
+            return matches;
+        }
+
+        private static Bitmap ReadDesktop(Rectangle area)
+        {
+            var image = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppRgb);
+            bool copied = false;
+            try
+            {
+                using (Graphics graphics = Graphics.FromImage(image))
+                {
+                    IntPtr screen = GetDC(IntPtr.Zero);
+                    if (screen == IntPtr.Zero) return null;
+                    try
+                    {
+                        IntPtr dc = graphics.GetHdc();
+                        try
+                        {
+                            const uint sourceCopy = 0x00CC0020, captureBlt = 0x40000000;
+                            copied = BitBlt(dc, 0, 0, area.Width, area.Height, screen, area.X, area.Y,
+                                sourceCopy | captureBlt);
+                        }
+                        finally { graphics.ReleaseHdc(dc); }
+                    }
+                    finally { ReleaseDC(IntPtr.Zero, screen); }
+                }
+                return copied ? image : null;
+            }
+            finally { if (!copied) image.Dispose(); }
+        }
+
+        private static Color SystemColor(int index)
+        {
+            uint color = GetSysColor(index);
+            return Color.FromArgb((byte)color, (byte)(color >> 8), (byte)(color >> 16));
+        }
+
+        private static bool Near(Color a, Color b) => Math.Abs(a.R - b.R) <= 8 &&
+            Math.Abs(a.G - b.G) <= 8 && Math.Abs(a.B - b.B) <= 8;
+
+        private static bool Unobscured(IntPtr window, Rectangle area)
+        {
+            // A hosted desktop can have no input surface for WindowFromPoint.
+            // Verify the entire sampled rectangle and the actual stacking order
+            // before and after the read. Never record or return desktop pixels.
+            if (!IsWindowVisible(window) || !GetWindowRect(window, out Rect target) ||
+                !Rectangle.FromLTRB(target.Left, target.Top, target.Right, target.Bottom).Contains(area))
+                return false;
+            const uint previous = 3; // GW_HWNDPREV
+            IntPtr above = window;
+            for (int i = 0; i < 256; i++)
+            {
+                above = GetWindow(above, previous);
+                if (above == IntPtr.Zero) return true;
+                if (!IsWindowVisible(above)) continue;
+                if (!GetWindowRect(above, out Rect frame) ||
+                    Rectangle.FromLTRB(frame.Left, frame.Top, frame.Right, frame.Bottom).IntersectsWith(area))
+                    return false;
+            }
+            return false;
+        }
+
+        private static IntPtr PlaceUnderlay(IntPtr window, int x, int y, int width, int height, uint style)
+        {
+            const uint noActivateTool = 0x08000080, disabledPopup = 0x88000000, showWithoutActivation = 0x50;
+            IntPtr handle = CreateWindowExW(noActivateTool, "STATIC", null, disabledPopup | style,
+                x, y, width, height, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            if (handle == IntPtr.Zero || !SetWindowPos(handle, window, x, y, width, height, showWithoutActivation)
+                || !UpdateWindow(handle))
+            {
+                if (handle != IntPtr.Zero) DestroyWindow(handle);
+                throw new InvalidOperationException("Could not set up the capture test background.");
+            }
+            return handle;
+        }
+
+        private static bool PrintClient(IntPtr window, Bitmap image)
+        {
+            using (Graphics graphics = Graphics.FromImage(image))
+            {
+                IntPtr dc = graphics.GetHdc();
+                try { return PrintWindow(window, dc, ClientOnly | RenderFullContent); }
+                finally { graphics.ReleaseHdc(dc); }
+            }
+        }
+
         private static HostedSetupScreenshot CaptureClient(SafeProcessHandle process, int pid, IntPtr window)
         {
             IntPtr oldDpi = SetThreadDpiAwarenessContext(PerMonitorAwareV2);
@@ -69,19 +276,7 @@ namespace Freely.InstalledTests
                     bounds = ClientBounds(window);
                     using (var image = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb))
                     {
-                        bool printed;
-                        using (Graphics graphics = Graphics.FromImage(image))
-                        {
-                            IntPtr dc = graphics.GetHdc();
-                            try
-                            {
-                                printed = PrintWindow(window, dc, ClientOnly | RenderFullContent);
-                            }
-                            finally
-                            {
-                                graphics.ReleaseHdc(dc);
-                            }
-                        }
+                        bool printed = PrintClient(window, image);
                         attempts++;
                         if (printed) successfulPrints++;
                         VerifyWindow(process, pid, window);
@@ -185,6 +380,34 @@ namespace Freely.InstalledTests
 
         [DllImport("user32.dll")]
         private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowDisplayAffinity(IntPtr window, out uint affinity);
+        [DllImport("user32.dll")]
+        private static extern bool ClientToScreen(IntPtr window, ref Point location);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindow(IntPtr window, uint command);
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr window, out Rect bounds);
+        [DllImport("user32.dll")]
+        private static extern uint GetSysColor(int index);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern IntPtr CreateWindowExW(uint extended, string type, string title, uint style,
+            int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+        [DllImport("user32.dll")]
+        private static extern bool UpdateWindow(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern bool DestroyWindow(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr window, IntPtr dc);
+        [DllImport("gdi32.dll")]
+        private static extern bool BitBlt(IntPtr dest, int x, int y, int width, int height,
+            IntPtr source, int sourceX, int sourceY, uint operation);
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmFlush();
         [DllImport("user32.dll")]
         private static extern bool PrintWindow(IntPtr window, IntPtr target, uint flags);
         [DllImport("user32.dll")]

@@ -66,6 +66,7 @@ impl Action {
 
 pub(in crate::windows_app) fn render_controls(
     live: &LiveMeeting,
+    privacy_enabled: bool,
     style: Style,
     accessibility: Option<&Frame>,
     cx: &Context<SetupWindow>,
@@ -93,10 +94,17 @@ pub(in crate::windows_app) fn render_controls(
             ))
             .child(style.choice_label(
                 accessibility,
-                style.t(
-                    "Select the Freely Presentation window in your meeting app.",
-                    "Выберите окно Freely Presentation в приложении для встречи.",
-                ),
+                if privacy_enabled {
+                    style.t(
+                        "Privacy also applies to Freely Presentation. Check what participants see.",
+                        "Защита действует и для Freely Presentation. Проверьте, что видят участники.",
+                    )
+                } else {
+                    style.t(
+                        "Select the Freely Presentation window in your meeting app.",
+                        "Выберите окно Freely Presentation в приложении для встречи.",
+                    )
+                },
             ));
     }
     if let Some(error) = presentation.error {

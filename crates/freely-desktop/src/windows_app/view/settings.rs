@@ -60,7 +60,8 @@ pub(super) fn render_settings_window(
     div()
         .relative()
         .size_full()
-        .bg(rgb(style.canvas))
+        .bg(style.backdrop.fill)
+        .when(style.backdrop.content_tint.is_some(), |root| root.p_2())
         .text_color(rgb(style.ink))
         .child(
             div()
@@ -68,6 +69,7 @@ pub(super) fn render_settings_window(
                 .track_focus(&settings.focus)
                 .tab_group()
                 .size_full()
+                .when_some(style.backdrop.content_tint, |panel, tint| panel.bg(tint))
                 .overflow_y_scroll()
                 .p_6()
                 .flex()
@@ -370,13 +372,22 @@ fn render_section(
             ))
             .child(render_backdrop_controls(
                 view.translucent_backdrop,
-                desktop.settings.preferences.overlay.opacity,
+                desktop.settings.panel_opacity(),
                 accessibility,
                 style,
                 cx,
             )),
         Section::Privacy => style
             .card()
+            .child(style.privacy_toggle(view.privacy_status(), accessibility, cx))
+            .child(style.choice_label(
+                accessibility,
+                style.t(
+                    "Ask Windows to exclude all Freely windows, including Presentation, from supported screen shares, recordings and screenshots. Freely stays visible here. Verify the result before sharing.",
+                    "Попросить Windows исключить все окна Freely, включая Presentation, из поддерживаемых показов экрана, записей и снимков. На вашем экране окна останутся. Перед показом проверьте результат.",
+                ),
+            ))
+            .children(style.privacy_notice(view.privacy_status(), false, accessibility, cx))
             .child(style.setup_control(
                 cx,
                 accessibility,

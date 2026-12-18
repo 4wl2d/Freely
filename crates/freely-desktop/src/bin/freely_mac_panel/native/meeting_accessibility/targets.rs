@@ -34,6 +34,9 @@ macro_rules! targets {
 
 targets! {
     Status: Text => "freely-meeting-status",
+    CapturePrivacy: Button => "freely-capture-privacy",
+    CaptureNotice: Text => "freely-capture-notice",
+    OpenActions: Button => "freely-open-actions",
     Hint: Button => "freely-quick-hint",
     Say: Button => "freely-quick-say",
     Clarify: Button => "freely-quick-clarify",
@@ -192,6 +195,8 @@ targets! {
     SettingsCustomAnswerOpen: Button => "freely-settings-custom-answer-open",
     SettingsChatGptSummary: Text => "freely-settings-chatgpt-summary",
     SettingsChatGptOpen: Button => "freely-settings-chatgpt-open",
+    ChatGptStatus: Text => "freely-chatgpt-status",
+    ChatGptDisclosure: Text => "freely-chatgpt-disclosure",
     SettingsGrokBuildSummary: Text => "freely-settings-grok-build-summary",
     SettingsGrokBuildOpen: Button => "freely-settings-grok-build-open",
     EndPrompt: Text => "freely-end-prompt",

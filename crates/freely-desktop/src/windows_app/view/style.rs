@@ -4,6 +4,7 @@ use crate::windows_app::accessibility::{
 use crate::windows_app::contrast::Palette;
 use crate::windows_app::SetupWindow;
 use freely_core::AudioSource;
+use freely_desktop::backdrop::Backdrop;
 use freely_storage::InterfaceLanguage;
 use gpui::{
     div, prelude::*, rgb, Context, Div, ElementId, SharedString, Stateful, Window, WindowAppearance,
@@ -14,11 +15,13 @@ pub(in crate::windows_app) struct Style {
     pub(super) language: InterfaceLanguage,
     pub(super) contrast: Option<Palette>,
     pub(super) canvas: u32,
+    pub(super) backdrop: Backdrop,
     pub(super) surface: u32,
     pub(super) ink: u32,
     pub(super) muted: u32,
     pub(super) outline: u32,
     pub(super) accent: u32,
+    warning: u32,
 }
 
 impl Style {
@@ -28,17 +31,41 @@ impl Style {
             ink: self.ink,
             muted: self.muted,
             accent: self.accent,
+            danger: self.warning,
         }
     }
 
-    pub(super) fn actions_button(self, cx: &Context<SetupWindow>) -> Stateful<Div> {
+    pub(super) fn actions_button(
+        self,
+        cx: &Context<SetupWindow>,
+        frame: Option<&AccessibilityFrame>,
+        compact: bool,
+    ) -> Stateful<Div> {
+        let full_label = self.t("Actions · Ctrl+K", "Действия · Ctrl+K");
         self.window_control(
             cx,
             "open-actions",
-            self.t("Actions · Ctrl+K", "Действия · Ctrl+K"),
+            if compact {
+                self.t("Actions", "Действия")
+            } else {
+                full_label
+            },
             false,
             SetupWindow::toggle_actions,
         )
+        .when_some(frame, |button, frame| {
+            button.relative().child(frame.marker(
+                AccessibilityTarget::OpenActions,
+                full_label.into(),
+                None,
+            ))
+        })
+    }
+
+    pub(super) fn destructive(self, button: Stateful<Div>) -> Stateful<Div> {
+        button
+            .text_color(rgb(self.warning))
+            .border_color(rgb(self.warning))
     }
 
     pub(in crate::windows_app) fn russian(self) -> bool {
@@ -48,32 +75,39 @@ impl Style {
     pub(super) fn new(
         window: &Window,
         language: InterfaceLanguage,
+        opacity: f64,
         cx: &Context<SetupWindow>,
     ) -> Self {
         let contrast = Palette::current(cx);
-        let (canvas, surface, ink, muted, outline, accent) = match (contrast, window.appearance()) {
-            (Some(colors), _) => (
-                colors.background,
-                colors.background,
-                colors.text,
-                colors.text,
-                colors.text,
-                colors.text,
-            ),
-            (None, WindowAppearance::Dark | WindowAppearance::VibrantDark) => {
-                (0x181a1e, 0x22252b, 0xf0f3f8, 0xb6bfcc, 0x383e48, 0x91bdff)
-            }
-            _ => (0xf4f6fa, 0xffffff, 0x171e2b, 0x4b576b, 0xd5dde9, 0x1a55a9),
-        };
+        let (canvas, surface, ink, muted, outline, accent, warning) =
+            match (contrast, window.appearance()) {
+                (Some(colors), _) => (
+                    colors.background,
+                    colors.background,
+                    colors.text,
+                    colors.text,
+                    colors.text,
+                    colors.text,
+                    colors.text,
+                ),
+                (None, WindowAppearance::Dark | WindowAppearance::VibrantDark) => (
+                    0x111317, 0x22252b, 0xf0f3f8, 0xccd7e8, 0x424b59, 0xa6ceff, 0xffb4aa,
+                ),
+                _ => (
+                    0xf4f6fa, 0xffffff, 0x171e2b, 0x374255, 0xc6cdd8, 0x0b438b, 0xa02922,
+                ),
+            };
         Self {
             language,
             contrast,
             canvas,
+            backdrop: Backdrop::new(canvas, if contrast.is_none() { opacity } else { 1. }),
             surface,
             ink,
             muted,
             outline,
             accent,
+            warning,
         }
     }
 
@@ -119,7 +153,7 @@ impl Style {
             .rounded_lg()
             .border_1()
             .border_color(rgb(self.outline))
-            .bg(rgb(self.surface))
+            .bg(self.backdrop.card(self.surface))
             .p_4()
     }
 
@@ -260,6 +294,7 @@ impl Style {
             .py_1()
             .border_1()
             .border_color(rgb(if emphasis { self.accent } else { self.outline }))
+            .bg(rgb(self.surface))
             .text_color(ink)
             .hover(move |style| match self.contrast {
                 Some(colors) => style

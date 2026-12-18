@@ -69,6 +69,76 @@ async fn expect_plan_answer(mut stream: LlmEventStream) {
 }
 
 #[tokio::test]
+async fn plan_checks_event_framing_when_the_stream_media_type_is_missing_or_incorrect() {
+    within(async {
+        let (listener, origin, client) = authority().await;
+        let host_id = Uuid::new_v4();
+        let attempt = client.begin(host_id, None).await.unwrap();
+        let browser = Browser::for_attempt(&attempt, &origin, host_id, false);
+        let server = async {
+            serve_login(&listener, &origin, &browser, Some(SCOPES), SUBJECT).await;
+            serve_plan_catalog(&listener).await;
+            let body = [PLAN_DELTA, PLAN_COMPLETE].concat();
+            let mut request = accept_plan_response_request(&listener).await;
+            request
+                .socket
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nev")
+                .await
+                .unwrap();
+            request.socket.write_all(&body[2..]).await.unwrap();
+            drop(request);
+            accept_plan_response_request(&listener)
+                .await
+                .send("200 OK", "application/json", &body)
+                .await;
+            for invalid in [
+                [b"<html>not a stream</html>\n".as_slice(), &body].concat(),
+                b"{\"status\":\"completed\",\"output_text\":\"hello\"}\n".to_vec(),
+            ] {
+                accept_plan_response_request(&listener)
+                    .await
+                    .send("200 OK", "text/plain", &invalid)
+                    .await;
+            }
+            accept_plan_response_request(&listener)
+                .await
+                .send("200 OK", "text/plain", PLAN_DELTA)
+                .await;
+        };
+        let workflow = async {
+            let mut account = finish_login(&client, attempt, &browser, true)
+                .await
+                .unwrap();
+            account.approve_plan_use().unwrap();
+            client.models(&account).await.unwrap();
+            let provider = client
+                .answer_provider(&account, PLAN_SLUG, Arc::default())
+                .unwrap();
+            for _ in 0..2 {
+                expect_plan_answer(provider.stream(plan_request()).await.unwrap()).await;
+            }
+            for _ in 0..2 {
+                let mut stream = provider.stream(plan_request()).await.unwrap();
+                assert_eq!(
+                    stream.recv().await,
+                    Some(Err(LlmError::ChatGptPlan(
+                        ChatGptPlanError::MalformedStream
+                    )))
+                );
+            }
+            let mut stream = provider.stream(plan_request()).await.unwrap();
+            expect_plan_text(&mut stream).await;
+            assert_eq!(
+                stream.recv().await,
+                Some(Err(LlmError::ChatGptPlan(ChatGptPlanError::Interrupted)))
+            );
+        };
+        tokio::join!(server, workflow);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn rejected_catalog_revokes_stale_model_proof_until_a_new_catalog_succeeds() {
     within(async {
         let (listener, origin, client) = authority().await;

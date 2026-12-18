@@ -4,7 +4,6 @@ use super::{
     answer_models_settings, hint_shortcut, meeting_context, panel_surface, settings_control,
     whisper_language, DiagnosticsOrigin, PanelView, SettingsSurface,
 };
-use crate::appearance::colors;
 use crate::native::meeting_accessibility::{Frame as AccessibilityFrame, Target};
 use crate::preparation::{self, Preparation};
 use crate::settings_window::{SettingsControl, SettingsScope, SettingsSection, SharingPreparation};
@@ -14,7 +13,7 @@ use freely_mac_host::protocol::{
     MeetingLanguage, DISPLAY_SHARE_SHOW_SHORTCUT, DISPLAY_SHARE_UNLOCK_SHORTCUT,
 };
 use freely_storage::DesktopLocalSpeechModel;
-use gpui::{div, prelude::*, rgb, Context, Div, KeyDownEvent, Stateful, WindowId};
+use gpui::{div, prelude::*, Context, Div, KeyDownEvent, Stateful, WindowId};
 
 impl PanelView {
     pub(super) fn render_settings(&self, settings: &SettingsSurface, cx: &Context<Self>) -> Div {
@@ -136,7 +135,7 @@ impl PanelView {
             ),
         ];
         panel_surface()
-            .bg(rgb(colors().panel))
+            .rounded_none()
             .on_key_down(move |event: &KeyDownEvent, _, cx| {
                 let key = &event.keystroke;
                 if !event.is_held
@@ -295,67 +294,91 @@ impl PanelView {
         };
         layout.child(
             div()
-                .flex()
-                .flex_col()
-                .gap_3()
+                .id("sharing-privacy-settings")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .child(
                     div()
-                        .relative()
-                        .when_some(frame, |row, frame| {
-                            row.child(frame.marker(
-                                Target::SettingsPrivacyStatus,
-                                status.into(),
-                                Some(format!("{status} {recovery_text}")),
+                        .flex()
+                        .items_center()
+                        .child(self.privacy_button(frame, cx)),
+                )
+                .child(self.privacy_notice(frame, true).mt_2())
+                .child(
+                    div()
+                        .mt_4()
+                        .mb_2()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(tr(
+                            "Hide Freely for display sharing",
+                            "Скрыть Freely для показа экрана",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .relative()
+                                .when_some(frame, |row, frame| {
+                                    row.child(frame.marker(
+                                        Target::SettingsPrivacyStatus,
+                                        status.into(),
+                                        Some(format!("{status} {recovery_text}")),
+                                    ))
+                                })
+                                .child(status),
+                        )
+                        .child(recovery_text)
+                        .when(recovery.checking && !recovery.shortcuts_available, |pane| {
+                            pane.child(settings_control(
+                                "settings-enable-sharing-recovery",
+                                tr(
+                                    "Enable recovery shortcuts",
+                                    "Включить сочетания для возврата",
+                                ),
+                                false,
+                                Some(SettingsControl::EnablePrivacyRecovery(id)),
+                                Target::SettingsEnablePrivacyRecovery,
+                                frame,
+                                cx,
                             ))
                         })
-                        .child(status),
-                )
-                .child(recovery_text)
-                .when(recovery.checking && !recovery.shortcuts_available, |pane| {
-                    pane.child(settings_control(
-                        "settings-enable-sharing-recovery",
-                        tr(
-                            "Enable recovery shortcuts",
-                            "Включить сочетания для возврата",
+                        .when(!recovery.checking, |pane| {
+                            pane.child(settings_control(
+                                "settings-test-sharing-recovery",
+                                tr(
+                                    "Test recovery shortcuts",
+                                    "Проверить сочетания для возврата",
+                                ),
+                                false,
+                                Some(SettingsControl::TestPrivacyRecovery(id)),
+                                Target::SettingsTestPrivacyRecovery,
+                                frame,
+                                cx,
+                            ))
+                        })
+                        .when(
+                            self.can_prepare_display_share()
+                                && settings.sharing != SharingPreparation::Pending,
+                            |pane| {
+                                pane.child(div().flex().child(settings_control(
+                                    "settings-hide-for-sharing",
+                                    tr(
+                                        "Hide Freely for display sharing",
+                                        "Скрыть Freely для показа экрана",
+                                    ),
+                                    false,
+                                    Some(SettingsControl::HideForSharing(id)),
+                                    Target::SettingsHideForSharing,
+                                    frame,
+                                    cx,
+                                )))
+                            },
                         ),
-                        false,
-                        Some(SettingsControl::EnablePrivacyRecovery(id)),
-                        Target::SettingsEnablePrivacyRecovery,
-                        frame,
-                        cx,
-                    ))
-                })
-                .when(!recovery.checking, |pane| {
-                    pane.child(settings_control(
-                        "settings-test-sharing-recovery",
-                        tr(
-                            "Test recovery shortcuts",
-                            "Проверить сочетания для возврата",
-                        ),
-                        false,
-                        Some(SettingsControl::TestPrivacyRecovery(id)),
-                        Target::SettingsTestPrivacyRecovery,
-                        frame,
-                        cx,
-                    ))
-                })
-                .when(
-                    self.can_prepare_display_share()
-                        && settings.sharing != SharingPreparation::Pending,
-                    |pane| {
-                        pane.child(div().flex().child(settings_control(
-                            "settings-hide-for-sharing",
-                            tr(
-                                "Hide Freely for display sharing",
-                                "Скрыть Freely для показа экрана",
-                            ),
-                            false,
-                            Some(SettingsControl::HideForSharing(id)),
-                            Target::SettingsHideForSharing,
-                            frame,
-                            cx,
-                        )))
-                    },
                 ),
         )
     }

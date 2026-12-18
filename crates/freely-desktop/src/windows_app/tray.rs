@@ -1,4 +1,4 @@
-use super::{settings_window::Section, SetupWindow, UpdateCheck};
+use super::{capture_privacy::Status, settings_window::Section, SetupWindow, UpdateCheck};
 use freely_storage::{DesktopSettingsStore, InterfaceLanguage};
 use gpui::{AnyWindowHandle, Context};
 use std::cell::Cell;
@@ -29,6 +29,9 @@ const MARKER_FILE: &str = "tray-icon-presence";
 const SHOW: usize = 1;
 const HIDE: usize = 2;
 const UPDATES: usize = 3;
+const ENABLE_PRIVACY: usize = 4;
+const DISABLE_PRIVACY: usize = 5;
+const RETRY_PRIVACY: usize = 6;
 
 pub(super) enum Event {
     Add(u64),
@@ -333,6 +336,25 @@ impl Tray {
             ),
         };
         menu.append(SHOW, show, true)?;
+        let privacy = match (options.language, options.privacy.enabled) {
+            (InterfaceLanguage::English, false) => w!("Privacy off · Turn on"),
+            (InterfaceLanguage::English, true) => w!("Privacy on · Turn off"),
+            (InterfaceLanguage::Russian, false) => w!("Защита выкл. · Включить"),
+            (InterfaceLanguage::Russian, true) => w!("Защита вкл. · Выключить"),
+        };
+        let action = if options.privacy.enabled {
+            DISABLE_PRIVACY
+        } else {
+            ENABLE_PRIVACY
+        };
+        menu.append(action, privacy, true)?;
+        if options.privacy.failed {
+            let retry = match options.language {
+                InterfaceLanguage::English => w!("Privacy incomplete · Retry"),
+                InterfaceLanguage::Russian => w!("Не все окна обновлены · Повторить"),
+            };
+            menu.append(RETRY_PRIVACY, retry, true)?;
+        }
         menu.append(HIDE, hide, options.can_hide)?;
         menu.append(UPDATES, updates, options.can_check_updates)?;
 
@@ -406,6 +428,7 @@ impl Drop for Menu {
 
 struct MenuOptions {
     language: InterfaceLanguage,
+    privacy: Status,
     can_hide: bool,
     can_check_updates: bool,
 }
@@ -415,6 +438,7 @@ impl SetupWindow {
         let desktop = self.desktop.as_ref()?;
         Some(MenuOptions {
             language: desktop.settings.interface_language,
+            privacy: self.privacy_status(),
             can_hide: self.primary_privacy_control_visible() && !self.native_dialog_open(),
             can_check_updates: self.can_open_settings()
                 && !matches!(desktop.update_check, UpdateCheck::Checking),
@@ -431,6 +455,17 @@ impl SetupWindow {
                     .as_ref()
                     .map_or(self.window, |settings| settings.handle),
             ),
+            ENABLE_PRIVACY | DISABLE_PRIVACY => {
+                // The modal menu can dispatch other events before it returns.
+                if self.privacy_status().enabled != (selection == ENABLE_PRIVACY) {
+                    self.toggle_privacy(cx);
+                }
+                None
+            }
+            RETRY_PRIVACY => {
+                self.retry_privacy(cx);
+                None
+            }
             HIDE if self.primary_privacy_control_visible() && !self.native_dialog_open() => {
                 self.confirm_display_privacy(cx);
                 Some(self.window)

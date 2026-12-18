@@ -98,6 +98,8 @@ pub(crate) enum MeetingPanelControl {
     End,
     UnlockPosition,
     Hide,
+    SetCapturePrivacy(bool),
+    Actions,
     SharingPrivacy,
     NextAnswerLanguage,
     Audio(MeetingAudioControl),
@@ -121,6 +123,8 @@ impl MeetingPanelControl {
             Self::End => Message::ConfirmEnd,
             Self::UnlockPosition => Message::SetPositionLock(false),
             Self::Hide => Message::Action(ShellAction::Hide),
+            Self::SetCapturePrivacy(enabled) => Message::SetCapturePrivacy(enabled),
+            Self::Actions => Message::Actions(freely_desktop::action_menu::Input::Toggle),
             Self::SharingPrivacy => Message::OpenMeetingPrivacy,
             Self::NextAnswerLanguage => Message::OpenNextMeetingAnswerLanguage,
             Self::Audio(control) => Message::MeetingAudio(control),
@@ -176,9 +180,11 @@ impl Press {
 // VoiceOver button must not approve a new preview or a different Presentation.
 #[derive(Clone, PartialEq)]
 pub(crate) enum Choice {
+    MenuRow(Uuid, usize),
     LocalAnswer(crate::view::local_answers::Action),
     ApiAnswer(crate::view::api_answers::Action),
     CustomAnswer(crate::view::custom_answers::Action),
+    ChatGpt(crate::view::chatgpt_settings::Action),
     Setup(SetupChoice),
     Screen(screen_context::Action),
     Presentation(presentation::Action),
@@ -205,9 +211,13 @@ impl From<presentation::Action> for Choice {
 impl Choice {
     pub(crate) fn message(self) -> Message {
         match self {
+            Self::MenuRow(id, index) => {
+                Message::Actions(freely_desktop::action_menu::Input::Click(id, index))
+            }
             Self::LocalAnswer(action) => Message::LocalAnswer(action),
             Self::ApiAnswer(action) => Message::ApiAnswer(action),
             Self::CustomAnswer(action) => Message::CustomAnswer(action),
+            Self::ChatGpt(action) => Message::ChatGptSettings(action),
             Self::Setup(choice) => Message::SetupChoice(choice),
             Self::Screen(action) => Message::ScreenContext(action),
             Self::Presentation(action) => Message::Presentation(action),
@@ -381,6 +391,7 @@ impl MeetingAccessibility {
                 if !view.isHidden() {
                     view.setHidden(true);
                     view.setAccessibilityLabel(None);
+                    view.setAccessibilityHelp(None);
                     // The view never owns any other value type.
                     unsafe { view.setAccessibilityValue(None) };
                     layout_changed = true;
@@ -414,6 +425,7 @@ impl MeetingAccessibility {
             let label = NSString::from_str(&sample.label);
             if view.accessibilityLabel().as_deref() != Some(&*label) {
                 view.setAccessibilityLabel(Some(&label));
+                view.setAccessibilityHelp(sample.help.map(NSString::from_str).as_deref());
             }
             if let Some(value) = sample.value {
                 let value = NSString::from_str(&value);
@@ -518,6 +530,7 @@ struct Sample {
     label: String,
     value: Option<String>,
     action: Option<Press>,
+    help: Option<&'static str>,
 }
 
 struct ChoiceSample {

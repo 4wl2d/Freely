@@ -38,8 +38,9 @@ pub use desktop_data_cleanup::{
 pub use desktop_settings::{
     ApiAnswerProvider, ApiAnswerSettings, DesktopAppearanceSettings, DesktopLocalSpeechModel,
     DesktopSettings, DesktopSettingsStore, DesktopSettingsWriter, GrokBuildAnswerSettings,
-    InterfaceLanguage, WindowsPanelPosition, WindowsSetup, DEFAULT_TEXT_SIZE_PERCENT,
-    DESKTOP_SETTINGS_FORMAT, DESKTOP_SETTINGS_SCHEMA_VERSION, TEXT_SIZE_PERCENT_CHOICES,
+    InterfaceLanguage, WindowsPanelPosition, WindowsSetup, DEFAULT_PANEL_OPACITY,
+    DEFAULT_TEXT_SIZE_PERCENT, DESKTOP_SETTINGS_FORMAT, DESKTOP_SETTINGS_SCHEMA_VERSION,
+    PANEL_OPACITY_PERCENT_CHOICES, TEXT_SIZE_PERCENT_CHOICES,
 };
 pub use display_share::{DisplayShareMode, DisplayShareState, DisplayShareStore};
 pub use local_answer::{local_answer_origin, LocalAnswerProfile, LocalAnswerSettings};

@@ -16,17 +16,22 @@ use std::os::unix::{ffi::OsStrExt, net::UnixStream};
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 
+mod package;
+pub mod probe;
+
 const HOST_ID: &str = "local.freely.app.host";
 const SESSION_ID: &str = "local.freely.app.session";
+const PANEL_ID: &str = "local.freely.app.panel";
 const HOST_APP: &str = "FreelyHost.app";
 const HOST_EXECUTABLE: &str = "Contents/MacOS/FreelyHost";
 const SESSION_EXECUTABLE: &str = "FreelySession.app/Contents/MacOS/FreelySession";
+const PANEL_EXECUTABLE: &str = "FreelyPanel.app/Contents/MacOS/FreelyPanel";
 const CDHASH_BYTES: usize = 20;
 
 fn denied() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "Freely Plan requires its installed Developer ID signed host",
+        "Freely could not verify the installed ChatGPT helpers",
     )
 }
 
@@ -40,7 +45,7 @@ pub struct PlanParent {
 
 impl PlanParent {
     /// The endpoint comes from the spawn allowlist, not from a listening socket.
-    /// Ad-hoc QA signatures cannot authorize the eventual credential owner.
+    /// The channel alone cannot authorize the eventual credential owner.
     pub fn authenticate(inherited: OwnedFd) -> io::Result<(Self, UnixStream)> {
         let channel = private_channel(inherited)?;
         Ok((Self::verify_host()?, channel))
@@ -107,10 +112,63 @@ pub fn settings_can_use_plan() -> bool {
     PlanParent::verify_host().is_ok()
 }
 
-/// Verify the still-owned child before sending Init or using its receipts.
-/// The host must retain its Child handle without reaping it during this check.
-pub fn verify_plan_owner_child(child_pid: u32) -> io::Result<()> {
-    let pid = libc::pid_t::try_from(child_pid).map_err(|_| denied())?;
+/// Pin the installed code before passing private endpoints to a child. The
+/// same requirement must hold for the running image before sending commands.
+pub struct PlanChild {
+    executable: PathBuf,
+    requirement: CFRetained<SecRequirement>,
+}
+
+impl PlanChild {
+    pub fn session() -> io::Result<Self> {
+        Self::installed(SESSION_ID, SESSION_EXECUTABLE)
+    }
+
+    pub fn panel() -> io::Result<Self> {
+        Self::installed(PANEL_ID, PANEL_EXECUTABLE)
+    }
+
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
+
+    /// The host must retain its Child without reaping it during this check.
+    pub fn verify(self, child_pid: u32) -> io::Result<()> {
+        let pid = libc::pid_t::try_from(child_pid).map_err(|_| denied())?;
+        let before = process_info(pid)?;
+        let host_pid = unsafe { libc::getpid() } as u32;
+        if before.pbi_ppid != host_pid
+            || process_executable(pid)?.canonicalize()? != self.executable
+        {
+            return Err(denied());
+        }
+        let child = guest_code(pid)?;
+        success(unsafe {
+            child.check_validity(SecCSFlags::DefaultFlags, Some(&self.requirement))
+        })?;
+        let after = process_info(pid)?;
+        if after.pbi_ppid != host_pid
+            || before.pbi_start_tvsec != after.pbi_start_tvsec
+            || before.pbi_start_tvusec != after.pbi_start_tvusec
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    fn installed(child_id: &str, relative_path: &str) -> io::Result<Self> {
+        let executable = installed_child(relative_path)?;
+        let app = executable.ancestors().nth(3).ok_or_else(denied)?;
+        let requirement =
+            parse_requirement(&installed_sibling_requirement(HOST_ID, child_id, app)?)?;
+        Ok(Self {
+            executable,
+            requirement,
+        })
+    }
+}
+
+fn installed_child(relative_path: &str) -> io::Result<PathBuf> {
     let executable = std::env::current_exe()?.canonicalize()?;
     let host_app = executable.ancestors().nth(3).ok_or_else(denied)?;
     let helpers = host_app.parent().ok_or_else(denied)?;
@@ -121,27 +179,11 @@ pub fn verify_plan_owner_child(child_pid: u32) -> io::Result<()> {
     {
         return Err(denied());
     }
-    let expected = helpers.join(SESSION_EXECUTABLE);
-    let before = process_info(pid)?;
-    let host_pid = unsafe { libc::getpid() } as u32;
-    if before.pbi_ppid != host_pid
-        || expected.canonicalize()? != expected
-        || process_executable(pid)?.canonicalize()? != expected
-    {
+    let expected = helpers.join(relative_path);
+    if expected.canonicalize().map_err(|_| denied())? != expected {
         return Err(denied());
     }
-    let app = expected.ancestors().nth(3).ok_or_else(denied)?;
-    let requirement = parse_requirement(&installed_sibling_requirement(HOST_ID, SESSION_ID, app)?)?;
-    let child = guest_code(pid)?;
-    success(unsafe { child.check_validity(SecCSFlags::DefaultFlags, Some(&requirement)) })?;
-    let after = process_info(pid)?;
-    if after.pbi_ppid != host_pid
-        || before.pbi_start_tvsec != after.pbi_start_tvsec
-        || before.pbi_start_tvusec != after.pbi_start_tvusec
-    {
-        return Err(denied());
-    }
-    Ok(())
+    Ok(expected)
 }
 
 fn host_app_for_session(session: &Path) -> Option<PathBuf> {
@@ -286,14 +328,6 @@ fn installed_sibling_requirement(
         let status = own.copy_static_code(SecCSFlags::DefaultFlags, NonNull::from(&mut own_static));
         adopt_code(status, own_static)?
     };
-    let team = signing_information(&own_static)?
-        .get(unsafe { kSecCodeInfoTeamIdentifier })
-        .and_then(|team| team.downcast::<CFString>().ok())
-        .ok_or_else(denied)?
-        .to_string();
-    let own_requirement = parse_requirement(&requirement_text(own_id, &team, None)?)?;
-    success(unsafe { own.check_validity(SecCSFlags::DefaultFlags, Some(&own_requirement)) })?;
-
     let url = CFURL::from_directory_path(sibling_app).ok_or_else(denied)?;
     let mut sibling_static = ptr::null();
     let sibling_static = unsafe {
@@ -304,6 +338,30 @@ fn installed_sibling_requirement(
         );
         adopt_code(status, sibling_static)?
     };
+    let own_info = signing_information(&own_static)?;
+    // A failed certificate check must never fall back to package-local trust.
+    // A missing team alone is insufficient: both parties must be explicitly
+    // ad hoc, hardened and pinned to the same signed set of helper hashes.
+    let Some(team) = own_info.get(unsafe { kSecCodeInfoTeamIdentifier }) else {
+        package::require_hardened_adhoc(&own_info)?;
+        let sibling_info = signing_information(&sibling_static)?;
+        package::require_hardened_adhoc(&sibling_info)?;
+        let binding = package::Binding::read(sibling_app)?;
+        let own_requirement = parse_requirement(&binding.requirement(own_id)?)?;
+        let sibling_text = binding.requirement(sibling_id)?;
+        let sibling_requirement = parse_requirement(&sibling_text)?;
+        let strict = SecCSFlags::from_bits_retain(kSecCSStrictValidate);
+        success(unsafe { own_static.check_validity(strict, Some(&own_requirement)) })?;
+        success(unsafe { own.check_validity(SecCSFlags::DefaultFlags, Some(&own_requirement)) })?;
+        success(unsafe { sibling_static.check_validity(strict, Some(&sibling_requirement)) })?;
+        return Ok(sibling_text);
+    };
+    let team = team
+        .downcast::<CFString>()
+        .map_err(|_| denied())?
+        .to_string();
+    let own_requirement = parse_requirement(&requirement_text(own_id, &team, None)?)?;
+    success(unsafe { own.check_validity(SecCSFlags::DefaultFlags, Some(&own_requirement)) })?;
     let sibling_requirement = parse_requirement(&requirement_text(sibling_id, &team, None)?)?;
     success(unsafe {
         sibling_static.check_validity(
@@ -381,7 +439,7 @@ fn parse_requirement(text: &str) -> io::Result<CFRetained<SecRequirement>> {
 }
 
 fn requirement_text(identifier: &str, team: &str, cdhash: Option<&[u8]>) -> io::Result<String> {
-    if !matches!(identifier, HOST_ID | SESSION_ID)
+    if !matches!(identifier, HOST_ID | SESSION_ID | PANEL_ID)
         || team.len() != 10
         || !team
             .bytes()
@@ -429,7 +487,8 @@ mod tests {
         assert!(parse_requirement(&text).is_ok());
         assert!(requirement_text(HOST_ID, "", None).is_err());
         assert!(requirement_text(HOST_ID, "A1B2\"D4E5", None).is_err());
-        assert!(requirement_text("local.freely.app.panel", "A1B2C3D4E5", None).is_err());
+        assert!(requirement_text(PANEL_ID, "A1B2C3D4E5", None).is_ok());
+        assert!(requirement_text("local.freely.app.other", "A1B2C3D4E5", None).is_err());
         assert!(requirement_text(HOST_ID, "A1B2C3D4E5", Some(&[0; 21])).is_err());
     }
 

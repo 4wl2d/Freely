@@ -1,4 +1,4 @@
-use super::appearance::{hint_issue_message, hint_label};
+use super::appearance::hint_issue_message;
 use super::style::transcription_status;
 use super::Style;
 use crate::windows_app::accessibility::{
@@ -7,10 +7,9 @@ use crate::windows_app::accessibility::{
 };
 use crate::windows_app::presentation::{self, completed_answer};
 use crate::windows_app::{LiveMeeting, SetupWindow};
-use freely_app::{AnswerRetry, QuickAction};
+use freely_app::AnswerRetry;
 use freely_core::AnswerLifecycle;
 use freely_desktop::answer_actions::AnswerAction;
-use freely_desktop::quick_actions;
 use freely_desktop::scene_trace::{self, TextScene};
 use gpui::{div, prelude::*, Context, Div, FontWeight};
 
@@ -20,99 +19,84 @@ pub(super) fn render_answer(
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
-    let mut card = style.card().child(
-        div()
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(style.t("Answer", "Ответ")),
-    );
     if live.transcription_only {
-        return card.child(transcription_status(
+        return transcription_status(
             style.t(
                 "Transcription only for this meeting.",
                 "На этой встрече только расшифровка.",
             ),
             accessibility,
             style,
-        ));
-    }
-    if !live.has_answers {
-        return card.child(style.muted(style.t(
-            "Connect an answer model before the next meeting.",
-            "Подключите модель ответов перед следующей встречей.",
-        )));
-    }
-    card = card
-        .when_some(live.hotkey_issue, |card, issue| {
-            card.child(style.muted(hint_issue_message(issue, style)))
-        })
-        .child(style.setup_control(
-            cx,
-            accessibility,
-            AccessibilityTarget::OpenShortcuts,
-            "change-live-hint-shortcut",
-            style.t("Interface and shortcuts", "Интерфейс и клавиши"),
-            false,
-        ));
-    let can_ask = live.can_request_answer();
-    if can_ask {
-        card = card.child(
-            div().flex().flex_wrap().gap_2().children(
-                quick_actions::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, item)| {
-                        let action = item.action;
-                        let label = if action == QuickAction::Hint {
-                            hint_label(live, style)
-                        } else {
-                            style.t(item.label.0, item.label.1).to_owned()
-                        };
-                        style
-                            .control(
-                                cx,
-                                ("meeting-quick-action", index),
-                                label.clone(),
-                                action == QuickAction::Hint,
-                                move |view, cx| {
-                                    view.request_quick_action(action, cx);
-                                },
-                            )
-                            .relative()
-                            .when_some(accessibility, |button, frame| {
-                                button.child(frame.marker(action.into(), label, None))
-                            })
-                    }),
-            ),
         );
     }
-    if let Some(question) = &live.question {
-        card = card
-            .child(div().child(style.t("Your question", "Ваш вопрос")))
-            .child(question.input.clone())
-            .when(can_ask, |card| {
-                card.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(style.control(
+    if !live.has_answers {
+        return style.muted(style.t(
+            "Connect an answer model before the next meeting.",
+            "Подключите модель ответов перед следующей встречей.",
+        ));
+    }
+    let card = style
+        .card()
+        .p_3()
+        .when_some(live.hotkey_issue, |card, issue| {
+            card.child(style.muted(hint_issue_message(issue, style)))
+                .when(
+                    !live.preferences_open && !live.screen_control.blocks_questions(),
+                    |card| {
+                        card.child(style.setup_control(
+                            cx,
+                            accessibility,
+                            AccessibilityTarget::OpenShortcuts,
+                            "fix-hint-shortcut",
+                            style.t("Change shortcut", "Изменить сочетание"),
+                            false,
+                        ))
+                    },
+                )
+        });
+    let header = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(style.t("Answer", "Ответ")),
+        )
+        .children(answer_controls(live, accessibility, style, cx));
+    let composer = live.question.as_ref().map(|question| {
+        div()
+            .id("question-composer")
+            .anchor_scroll(Some(question.anchor.clone()))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .child(style.muted(style.t("Your question", "Ваш вопрос")))
+                    .when(live.can_request_answer(), |row| {
+                        row.child(style.control(
                             cx,
                             "submit-meeting-question",
-                            style.t("Send question", "Отправить вопрос"),
+                            style.t("Send · Enter", "Отправить · Enter"),
                             true,
                             SetupWindow::submit_question,
                         ))
-                        .child(style.muted(style.t(
-                            "Enter to send · Shift+Enter for a new line",
-                            "Enter отправляет · Shift+Enter добавляет строку",
-                        ))),
-                )
-            });
-    }
-    let controls = answer_controls(live, accessibility, style, cx);
+                        .child(style.muted(
+                            style.t("Shift+Enter for a new line", "Shift+Enter для новой строки"),
+                        ))
+                    }),
+            )
+            .child(question.input.clone())
+    });
     let Some(answer) = live.answer.presentation.displayed() else {
-        return card.when_some(controls, |card, controls| card.child(controls));
+        return card.child(header).children(composer);
     };
     let presentation_output = completed_answer(&live.answer)
         .and_then(|_| live.presentation.status(cx))
@@ -133,7 +117,7 @@ pub(super) fn render_answer(
         AnswerLifecycle::Cancelled => style.t("Stopped", "Остановлено"),
         AnswerLifecycle::Failed => style.t("Connection failed", "Ошибка подключения"),
     };
-    card.child(style.muted(frozen.unwrap_or(state)))
+    card.child(header.child(style.muted(frozen.unwrap_or(state))))
         .when_some(
             live.answer_text
                 .as_ref()
@@ -164,8 +148,13 @@ pub(super) fn render_answer(
             div()
                 .flex()
                 .flex_wrap()
-                .gap_2()
+                .gap_1()
+                .text_sm()
                 .children(AnswerAction::ALL.into_iter().filter_map(|action| {
+                    // Clear is deliberately available through Actions only.
+                    if action == AnswerAction::Clear {
+                        return None;
+                    }
                     let generation = live.answer_action(action)?;
                     let (english, russian) = action.name();
                     let label = style.t(english, russian);
@@ -199,7 +188,7 @@ pub(super) fn render_answer(
                     ))
                 }),
         )
-        .when_some(controls, |card, controls| card.child(controls))
+        .children(composer)
 }
 
 fn answer_controls(

@@ -18,7 +18,7 @@ pub use connections::{
 mod ui;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub use ui::{
-    action_menu, answer_actions, answer_preferences, audio_actions, onboarding, profiles,
+    action_menu, answer_actions, answer_preferences, audio_actions, backdrop, onboarding, profiles,
     quick_actions,
 };
 

@@ -7,6 +7,7 @@ pub(super) use commands::{listen, report_reply, without_owner};
 
 use super::display_share::{self, RecoveryAction, RecoveryHotkeys, RevealGuard};
 use super::display_share_control::HiddenIdleStatus;
+use super::resident_panel::Retirement;
 use super::tray::{self, Tray};
 use super::SetupWindow;
 use freely_platform_win::screen_capture::{screen_captures_drained, set_screen_captures_blocked};
@@ -26,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
 pub(super) struct PanelPrivacy {
     pub(super) state: DisplayShareState,
     pub(super) shortcuts_available: bool,
-    pub(super) retired: Rc<Cell<Option<HiddenIdleStatus>>>,
+    pub(super) retired: Rc<Cell<Option<Retirement>>>,
     pub(super) owner_connected: Arc<AtomicBool>,
 }
 
@@ -474,7 +475,11 @@ async fn retire_hidden_resident(
             if desktop.local_model.cancel.is_some() || !desktop.pending_settings.is_idle() {
                 return Some(None);
             }
-            Some(Some((Rc::clone(retired), owner.hidden_idle_status())))
+            let receipt = Retirement {
+                proof: owner.hidden_idle_status(),
+                capture_privacy: view.privacy_status().enabled,
+            };
+            Some(Some((Rc::clone(retired), receipt)))
         });
         match pending.ok().flatten() {
             Some(Some((retired, proof))) => {

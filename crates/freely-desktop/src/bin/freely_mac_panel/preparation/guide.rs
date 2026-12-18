@@ -74,7 +74,7 @@ pub(crate) fn render(
                 .h(px(3.))
                 .rounded_full()
                 .bg(rgb(colors().focus))
-                .when(i > step.number(), |bar| bar.opacity(0.2))
+                .when(i > step.number(), |bar| bar.opacity(0.32))
         }));
     div()
         .id("first-launch-guide")
@@ -385,7 +385,7 @@ impl Guide<'_> {
                     .gap_1()
                     .p_3()
                     .rounded(px(10.))
-                    .bg(rgb(colors().editor))
+                    .bg(colors().card())
                     .child(
                         self.detail(Target::WelcomeChoices, name)
                             .text_base()
@@ -498,7 +498,7 @@ impl Guide<'_> {
                 self.detail(Target::WelcomeChoices, details)
                     .p_3()
                     .rounded(px(10.))
-                    .bg(rgb(colors().editor))
+                    .bg(colors().card())
                     .text_color(rgb(colors().foreground)),
             );
         } else if self.view.answer_access_denied() {
@@ -615,7 +615,7 @@ impl Guide<'_> {
                     .text_color(rgb(colors().foreground))
                     .p_3()
                     .rounded(px(10.))
-                    .bg(rgb(colors().editor)),
+                    .bg(colors().card()),
             )
             .child(self.detail(Target::WelcomeData, audio_guidance(prep)))
             .when_some(self.view.session.error.as_ref(), |body, error| {

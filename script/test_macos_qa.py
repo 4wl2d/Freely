@@ -92,7 +92,7 @@ class MacQaIsolation(unittest.TestCase):
 
     def test_upgrade_stages_only_signed_bundles_and_a_synthetic_profile(self):
         old = self.root / "previous/Freely.app"
-        for app, version in ((old, "1.0.0"), (self.app, "1.1.1")):
+        for app, version in ((old, "1.0.0"), (self.app, "1.2.0")):
             executable = app / "Contents/MacOS/Freely"
             executable.parent.mkdir(parents=True)
             executable.write_text(version)

@@ -216,9 +216,9 @@ impl<C: Serialize + Send + 'static> Helper<C> {
                 freely_mac_host::plan_owner::SESSION_FD,
                 data.as_raw_fd().to_string(),
             );
-            let mut child = spawn_with_inherited_fds(command, [lock.into(), data])?;
-            verify_plan_child(&mut child)?;
-            child
+            spawn_plan_child(command, [lock.into(), data])?
+        } else if matches!(role, Role::ChatGptSettings) {
+            spawn_plan_child(command, [lock.into()])?
         } else {
             spawn_with_inherited_fds(command, [lock.into()])?
         };
@@ -313,20 +313,31 @@ impl<C: Serialize + Send + 'static> Helper<C> {
     }
 }
 
-fn verify_plan_child(child: &mut Child) -> io::Result<()> {
-    #[cfg(feature = "desktop-release")]
-    let proof = freely_llm::macos_plan_admission::verify_plan_owner_child(child.id());
-    #[cfg(not(feature = "desktop-release"))]
-    let proof = Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "Plan requires Freely Desktop",
-    ));
-    if proof.is_err() {
+#[cfg(feature = "desktop-release")]
+fn spawn_plan_child<const N: usize>(
+    command: Command,
+    descriptors: [OwnedFd; N],
+) -> io::Result<Child> {
+    let expected = freely_llm::macos_plan_admission::PlanChild::session()?;
+    if Path::new(command.get_program()) != expected.executable() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut child = spawn_with_inherited_fds(command, descriptors)?;
+    if let Err(error) = expected.verify(child.id()) {
         // The exact child has not received any control or been admitted.
         let _ = child.kill();
         let _ = child.wait();
+        return Err(error);
     }
-    proof
+    Ok(child)
+}
+
+#[cfg(not(feature = "desktop-release"))]
+fn spawn_plan_child<const N: usize>(_: Command, _: [OwnedFd; N]) -> io::Result<Child> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Plan requires Freely Desktop",
+    ))
 }
 
 #[cfg(test)]
@@ -339,6 +350,34 @@ mod tests {
     const CONTROL_FD: &str = "FREELY_TEST_INHERITED_CONTROL_FD";
     const LIFETIME_FD: &str = "FREELY_TEST_INHERITED_LIFETIME_FD";
     const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+    // On macOS the system's _notify_fork_child can abort before pre_exec
+    // when another test is initializing Foundation. Re-exec just this case
+    // with a normal Command (posix_spawn), then exercise the real fd transfer
+    // in a process without competing GUI tests.
+    fn in_fork_fixture(name: &str) -> bool {
+        const CASE: &str = "FREELY_TEST_FORK_CASE";
+        if std::env::var_os(CASE).as_deref() == Some(std::ffi::OsStr::new(name)) {
+            return true;
+        }
+        let test = format!("host::child::tests::{name}");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &test,
+                "--test-threads=1",
+                "--color=never",
+                "--format=pretty",
+            ])
+            .env(CASE, name)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated {test}: {output:?}"
+        );
+        false
+    }
 
     struct FixtureChild(Child);
 
@@ -382,6 +421,9 @@ mod tests {
 
     #[test]
     fn only_selected_socket_ends_survive_exec() {
+        if !in_fork_fixture("only_selected_socket_ends_survive_exec") {
+            return;
+        }
         let (mut control, child_control) = UnixStream::pair().unwrap();
         let (lifetime, child_lifetime) = UnixStream::pair().unwrap();
         let (mut unlisted_peer, unlisted) = UnixStream::pair().unwrap();
@@ -418,6 +460,9 @@ mod tests {
 
     #[test]
     fn a_failed_spawn_releases_transferred_descriptors() {
+        if !in_fork_fixture("a_failed_spawn_releases_transferred_descriptors") {
+            return;
+        }
         let (mut peer, selected) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
         // The test executable is a file, so this path cannot refer to a child.

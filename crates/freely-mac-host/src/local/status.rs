@@ -87,6 +87,9 @@ pub struct HostStatus {
     pub hotkey_tap: HotkeyTapStatus,
     #[serde(default)]
     pub display_share: DisplayShareStatus,
+    /// Requested by the user. Capture tools decide which protections they honor.
+    #[serde(default)]
+    pub capture_privacy: bool,
     pub draft_utf16_len: usize,
     pub selection: [usize; 2],
     pub route: Route,

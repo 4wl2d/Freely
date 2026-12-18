@@ -91,6 +91,40 @@ class MountedDesktopOwnershipTests(unittest.TestCase):
             "reason": "diagnostic_wait_timed_out", "operation": "wait_for_owned_exit",
         })
 
+    def test_quit_waits_for_both_processes_before_querying_the_socket(self):
+        self.app.panel_pid = 26
+        host = (os.geteuid(), self.app.host)
+        panel = (os.geteuid(), self.app.panel)
+        live = {25: host, 26: panel}
+        actions = []
+
+        def status(action="--status"):
+            if "--quit" in actions:
+                self.assertEqual(live, {})
+                self.assertEqual(action, "--status")
+                return None
+            actions.append(action)
+            return {"host_pid": 25, "session_pid": None}
+
+        def step(_delay):
+            del live[min(live)]
+
+        with (patch.object(self.app, "status", side_effect=status),
+              patch.object(probe, "process", side_effect=live.get),
+              patch.object(probe.time, "sleep", side_effect=step)):
+            self.app.quit()
+        self.assertEqual(actions, ["--status", "--quit"])
+        self.assertFalse(self.app.start_requested)
+
+    def test_quit_rejects_a_successor_without_stopping_it(self):
+        ours = {"host_pid": 25, "session_pid": None}
+        other = {"host_pid": 29, "session_pid": None}
+        with (patch.object(self.app, "status", side_effect=[ours, ours, other]) as status,
+              patch.object(probe, "process", side_effect=[(os.geteuid(), self.app.host), None]),
+              self.assertRaisesRegex(probe.DiagnosticFailure, "unexpected_host_change")):
+            self.app.quit()
+        self.assertEqual(status.call_count, 3)
+
     def test_a_running_meeting_is_never_closed_during_diagnostic_cleanup(self):
         with (
             patch.object(probe, "process", return_value=(os.geteuid(), self.app.host)),

@@ -71,10 +71,14 @@ pub(super) fn audio_sources(
 ) -> Div {
     let session = &view.session;
     let tr = |english, russian| text(language, english, russian);
-    let recovery = audio_recovery(session, language).or_else(|| view.waiting_for_call().then(|| tr(
-        "No meeting audio yet. If you can hear the call, check Freely’s system audio access in System Settings › Privacy & Security. Then pause and resume meeting audio.",
-        "Звука встречи пока нет. Если вы слышите собеседников, проверьте доступ Freely к системному звуку в Системных настройках › Конфиденциальность и безопасность. Затем поставьте звук встречи на паузу и возобновите его.",
-    )));
+    let recovery = audio_recovery(session, language).or_else(|| {
+        view.waiting_for_call().then(|| {
+            tr(
+                "If you hear the call, check system audio access in Privacy & Security.",
+                "Слышите собеседника? Проверьте доступ Freely к системному звуку.",
+            )
+        })
+    });
     let needs_input = |activity| {
         matches!(
             activity,
@@ -89,7 +93,7 @@ pub(super) fn audio_sources(
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_2()
+            .gap_1()
             .child(format!("{name} · {}", audio_activity(activity, language)))
             .when_some(toggle, |row, control| {
                 let (id, action) = match control.action {
@@ -158,11 +162,12 @@ pub(super) fn audio_sources(
             div()
                 .flex()
                 .flex_wrap()
-                .gap_3()
+                .gap_x_3()
+                .gap_y_1()
                 .child(source_row(
                     "retry-microphone",
                     MeetingAudioSource::Microphone,
-                    tr("Microphone", "Микрофон"),
+                    tr("Mic", "Микрофон"),
                     session.microphone_activity,
                 ))
                 .child(source_row(

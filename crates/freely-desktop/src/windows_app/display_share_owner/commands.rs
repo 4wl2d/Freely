@@ -125,6 +125,7 @@ fn complete_command(view: &WeakEntity<SetupWindow>, cx: &mut AsyncApp, command: 
         .map_err(|_| ControlFailure::Unavailable)??;
     let mut shown = None;
     if let Some(hwnd) = native.reveal {
+        crate::windows_app::capture_privacy::before_show(hwnd);
         let result = show_panel(hwnd).and_then(|()| {
             view.update(cx, |view, cx| {
                 let owner = view

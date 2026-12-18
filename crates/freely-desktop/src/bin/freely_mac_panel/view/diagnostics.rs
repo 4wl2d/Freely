@@ -28,6 +28,10 @@ pub(super) struct Diagnostics {
 }
 
 impl PanelView {
+    pub(super) fn has_diagnostics_feedback(&self) -> bool {
+        self.diagnostics_in_progress() || self.diagnostics.result.is_some()
+    }
+
     pub(super) fn diagnostics_owner(&self, origin: DiagnosticsOrigin) -> Option<DiagnosticsOwner> {
         let preparation = self.preparation.as_ref()?;
         if let DiagnosticsOrigin::Settings(id) = origin {

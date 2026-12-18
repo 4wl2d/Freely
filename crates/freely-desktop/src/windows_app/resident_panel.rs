@@ -27,6 +27,7 @@ use std::time::Duration;
 use tokio::runtime::Builder;
 use tokio::sync::mpsc;
 use tokio::time::interval;
+pub(super) use transport::Retirement;
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 pub(super) const RESIDENT_FLAG: &str = "--resident-panel";
@@ -40,6 +41,7 @@ struct Owner {
     executable: PathBuf,
     panel: Option<ResidentPanel>,
     retired: Option<RetiredPanel>,
+    capture_privacy: bool,
     canceled_startup_show: Option<ControlFailure>,
 }
 
@@ -172,6 +174,7 @@ impl Owner {
             executable,
             panel: None,
             retired: None,
+            capture_privacy: false,
             canceled_startup_show: None,
         }
     }
@@ -185,7 +188,13 @@ impl Owner {
     ) -> Result<()> {
         if startup == Startup::Show {
             let reply = wait_for_panel_start(
-                show_cold_panel(&mut self.panel, &self.executable, shortcuts_available, None),
+                show_cold_panel(
+                    &mut self.panel,
+                    &self.executable,
+                    shortcuts_available,
+                    self.capture_privacy,
+                    None,
+                ),
                 requests,
                 requests_open,
             )
@@ -249,13 +258,20 @@ impl Owner {
                 self.control.store().mode() == DisplayShareMode::Active,
                 "the panel retired without an active display-sharing lock"
             );
-            self.retired = Some(RetiredPanel {
-                proof: exited.take_retirement(),
-            });
+            self.remember_retirement(exited.take_retirement());
             return Ok(false);
         }
         ensure!(code == 0, "the resident panel exited with status {code}");
         Ok(true)
+    }
+
+    fn remember_retirement(&mut self, receipt: Option<Retirement>) {
+        // A lost receipt must not silently expose a previously excluded
+        // panel on Show. Leave the independent hide proof unavailable.
+        self.capture_privacy = receipt.is_none_or(|r| r.capture_privacy);
+        self.retired = Some(RetiredPanel {
+            proof: receipt.map(|r| r.proof),
+        });
     }
 
     async fn apply_command(
@@ -269,6 +285,7 @@ impl Owner {
             control,
             panel,
             retired,
+            capture_privacy,
             ..
         } = self;
         if command == Command::Show && panel.is_none() {
@@ -276,7 +293,14 @@ impl Owner {
                 return Err(ControlFailure::Rejected);
             }
             *retired = None;
-            return show_cold_panel(panel, executable, shortcuts_available, request).await;
+            return show_cold_panel(
+                panel,
+                executable,
+                shortcuts_available,
+                *capture_privacy,
+                request,
+            )
+            .await;
         }
         if let Some(panel) = panel {
             if request.is_some_and(|request| !request.pending()) {
@@ -384,20 +408,30 @@ mod tests {
             .apply_command(Command::HiddenIdleStatus, None, false)
             .await;
         assert_eq!(status, Err(ControlFailure::Unavailable));
-        owner.retired = Some(RetiredPanel {
-            proof: Some(HiddenIdleStatus {
+        assert!(!owner.capture_privacy);
+        owner.remember_retirement(None);
+        assert!(owner.capture_privacy);
+        assert!(owner.retired.as_ref().unwrap().proof.is_none());
+        let mut receipt = Retirement {
+            proof: HiddenIdleStatus {
                 owner_pid: 123,
                 capture_end_tick: Some(7_000),
                 hide_generation: 1,
                 verified_at_ns: Some(8_000_000_000),
-            }),
-        });
+            },
+            capture_privacy: false,
+        };
+        owner.remember_retirement(Some(receipt));
+        assert!(!owner.capture_privacy);
+        receipt.capture_privacy = true;
+        owner.remember_retirement(Some(receipt));
         let unlocked = owner
             .apply_command(Command::Unlock, None, false)
             .await
             .unwrap();
         assert_eq!(unlocked.mode, DisplayShareMode::AwaitingShow);
         assert!(owner.retired.is_none());
+        assert!(owner.capture_privacy);
         let status = owner
             .apply_command(Command::HiddenIdleStatus, None, false)
             .await;

@@ -116,6 +116,7 @@ pub(in crate::windows_app) fn open_surface_fixture(
 }
 
 fn show_without_activation(hwnd: HWND, scale: f32) -> bool {
+    crate::windows_app::capture_privacy::before_show(hwnd);
     // GPUI's Windows backend does not honor focus=false on the initial reveal.
     unsafe {
         SetWindowPos(

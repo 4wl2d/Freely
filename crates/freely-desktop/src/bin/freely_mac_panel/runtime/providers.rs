@@ -169,6 +169,17 @@ impl PanelRuntime {
             if matches!(action, chatgpt_settings::Action::Open) && !view.can_open_setup_editor() {
                 return None;
             }
+            if matches!(action, chatgpt_settings::Action::ManageUsage) && view.chatgpt_settings.open
+            {
+                use objc2_app_kit::NSWorkspace;
+                use objc2_foundation::{NSString, NSURL};
+                if let Some(url) =
+                    NSURL::URLWithString(&NSString::from_str("https://chatgpt.com/settings/usage"))
+                {
+                    NSWorkspace::sharedWorkspace().openURL(&url);
+                }
+                return None;
+            }
             view.chatgpt_settings.action(action)
         })
     }

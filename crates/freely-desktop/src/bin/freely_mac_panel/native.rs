@@ -9,7 +9,7 @@ pub(super) mod provider_fields;
 use self::api_key_field::ApiKeyField;
 use crate::appearance::{
     EDITOR_HEIGHT, ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, HEADER_HEIGHT, PANEL_GAP,
-    PANEL_INSET, PROFILE_ROW_HEIGHT,
+    PANEL_INSET, PROFILE_ROW_HEIGHT, QUESTION_ACTIONS,
 };
 use crate::placement::{DragHeader, PanelDrag};
 use crate::view::text;
@@ -112,6 +112,7 @@ impl NativePanel {
             .contentView()
             .context("GPUI panel has no content view")?;
         configure_floating_panel(&window, true, mtm);
+        freely_platform_mac::capture_privacy::protect(&window);
         if desktop {
             // AppKit's server-side drag and Option tiling compete with our
             // magnetic guides. Freely tracks only its own title and grip.
@@ -272,7 +273,9 @@ impl NativePanel {
         let editor_top = MARGIN + HEADER * scale + GAP;
         let editor_font = NSFont::systemFontOfSize(14.0 * scale);
         if let Some(scroll) = self.question.editor.enclosingScrollView() {
-            place_control(&scroll, bounds, MARGIN, editor_top, EDITOR_HEIGHT);
+            let mut editor = bounds;
+            editor.size.width -= f64::from(QUESTION_ACTIONS) * scale;
+            place_control(&scroll, editor, MARGIN, editor_top, EDITOR_HEIGHT);
         }
         set_editor_font(&self.question.editor, &editor_font);
 
@@ -319,7 +322,24 @@ impl NativePanel {
         &self,
         session: Option<uuid::Uuid>,
         transcription_only: bool,
+        language: MeetingLanguage,
     ) {
+        if self.question_session.get() != session {
+            self.question
+                .editor
+                .setAccessibilityPlaceholderValue(Some(&NSString::from_str(text(
+                    language,
+                    "Ask a question…",
+                    "Задайте вопрос…",
+                ))));
+            self.question
+                .editor
+                .setAccessibilityLabel(Some(&NSString::from_str(text(
+                    language,
+                    "Question draft",
+                    "Черновик вопроса",
+                ))));
+        }
         self.question_session.set(session);
         if self
             .input_state
@@ -371,6 +391,49 @@ impl NativePanel {
 
     pub(super) fn cancel_drag(&self) {
         self.input_state.drag.take();
+    }
+
+    pub(super) fn watch_drag(
+        &self,
+        cx: &gpui::AsyncApp,
+        mtm: MainThreadMarker,
+        send: UnboundedSender<Message>,
+    ) {
+        let Some(mut active) = self.input_state.drag.take() else {
+            return;
+        };
+        // A passive panel can receive the drag while the frontmost app gets
+        // modifier changes. Check only button/Option state during this gesture.
+        // Mouse events remain authoritative for position and immediate cleanup.
+        let state = Rc::downgrade(&self.input_state);
+        let window = Weak::new(&*self.window);
+        active.modifier_watch = Some(cx.spawn(async move |cx| {
+            let mut released = false;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(24))
+                    .await;
+                let (Some(state), Some(window)) = (state.upgrade(), window.load()) else {
+                    break;
+                };
+                let Some(mut drag) = state.drag.take() else {
+                    break;
+                };
+                let up = objc2_app_kit::NSEvent::pressedMouseButtons() & 1 == 0;
+                if up && released {
+                    // Allow one turn for a queued mouse-up before recovering
+                    // from a release consumed by another application.
+                    let _ = send.send(Message::PanelDragEnded);
+                    break;
+                }
+                if !up {
+                    drag.update_modifier(&window, mtm);
+                }
+                released = up;
+                state.drag.set(Some(drag));
+            }
+        }));
+        self.input_state.drag.set(Some(active));
     }
 
     pub(super) fn set_position_locked(&self, locked: bool) {
@@ -445,7 +508,14 @@ impl NativePanel {
             }
             self.set_editor_visible(false);
             self.expanded_size.set(frame.size);
-            let height = COMPACT_HEIGHT * f64::from(text_size_percent) / 100.0;
+            let scale = f64::from(text_size_percent) / 100.0;
+            let height = if frame.size.width < f64::from(crate::appearance::NARROW_WIDTH) * scale {
+                // Three scaled control rows plus the audio readout. Leave
+                // enough room for the grip and insets at every text size.
+                72.0 + 113.0 * scale
+            } else {
+                COMPACT_HEIGHT * scale
+            };
             frame.size.height = height;
             height
         } else {

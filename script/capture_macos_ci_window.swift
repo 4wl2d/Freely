@@ -24,10 +24,11 @@ private enum FixtureScene: String, Encodable {
         let text = lines.joined(separator: " ")
         switch self {
         case .meeting:
-            // The fixture feeds silence, so the status can change before
-            // capture. Vision can also join the words on the End meeting button.
+            // A cold capture may start after four seconds of fixture silence.
+            // Accept the waiting label in both current and older Preview builds.
             let compact = text.filter { !$0.isWhitespace }
-            let active = compact.contains("listening") || compact.contains("waitingformeetingaudio")
+            let active = compact.contains("listening") || compact.contains("waitingforaudio")
+                || compact.contains("waitingformeetingaudio")
             return active && compact.contains("endmeeting") && compact.contains("pause")
         case .answer:
             return text.contains("preview fixture answer") || text.contains("preview fixture row")

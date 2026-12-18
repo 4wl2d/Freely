@@ -25,7 +25,10 @@ const END_TIMEOUT: Duration = Duration::from_secs(2);
 /// particular, an audio hotkey can fire while the Plan owner is still starting.
 enum Phase {
     Initializing(Box<SessionInitialization>),
-    Initialized { ui_revision: u64 },
+    Initialized {
+        ui_revision: u64,
+        capture_privacy: bool,
+    },
     Ending(EndRequest),
 }
 
@@ -120,11 +123,18 @@ impl Session {
     }
 
     /// Return true only when the first command has been handed to the pipe.
-    fn sync_control(&mut self, revision: u64, active: bool, plan_begun: bool) -> bool {
+    fn sync_control(
+        &mut self,
+        revision: u64,
+        active: bool,
+        capture_privacy: bool,
+        plan_begun: bool,
+    ) -> bool {
         match &mut self.phase {
             Phase::Initializing(initial) if !self.uses_plan || plan_begun => {
                 initial.revision = revision;
                 initial.display_share_active = active;
+                initial.capture_privacy = capture_privacy;
                 if self
                     .process
                     .try_send(SessionCommand::Initialize(initial.clone()))
@@ -132,15 +142,30 @@ impl Session {
                 {
                     self.phase = Phase::Initialized {
                         ui_revision: revision,
+                        capture_privacy,
                     };
                     return true;
                 }
             }
-            Phase::Initialized { ui_revision } if *ui_revision != revision => {
-                if self
-                    .process
-                    .try_send(SessionCommand::SetDisplayShare { revision, active })
-                    == Delivery::Queued
+            Phase::Initialized {
+                ui_revision,
+                capture_privacy: sent,
+            } => {
+                // The writer wakes us as it drains. Keep retrying the latest
+                // choice without changing display-share acknowledgements.
+                if *sent != capture_privacy
+                    && self
+                        .process
+                        .try_send(SessionCommand::SetCapturePrivacy(capture_privacy))
+                        == Delivery::Queued
+                {
+                    *sent = capture_privacy;
+                }
+                if *ui_revision != revision
+                    && self
+                        .process
+                        .try_send(SessionCommand::SetDisplayShare { revision, active })
+                        == Delivery::Queued
                 {
                     *ui_revision = revision;
                 }
@@ -235,7 +260,7 @@ impl Host {
             .plan_owner
             .as_ref()
             .is_some_and(PlanOwnerProcess::begun);
-        if session.sync_control(self.ui_revision, active, plan_begun) {
+        if session.sync_control(self.ui_revision, active, self.capture_privacy, plan_begun) {
             self.plan_startup_until = None;
         }
         if session.revoke_cloud_speech

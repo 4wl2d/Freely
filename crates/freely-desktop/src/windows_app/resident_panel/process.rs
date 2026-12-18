@@ -4,11 +4,11 @@ use super::{
     transport::{
         dispatch, exchange, receive_retirement, retirement_pipe_name, BOOT, RECONNECT, RUN,
     },
-    BOOTSTRAP_TIMEOUT, COMMAND_TIMEOUT, RECONNECT_DELAY,
+    Retirement, BOOTSTRAP_TIMEOUT, COMMAND_TIMEOUT, RECONNECT_DELAY,
 };
 use crate::windows_app::{
     close_trace,
-    display_share_control::{Command, ControlFailure, ControlRequest, HiddenIdleStatus, Reply},
+    display_share_control::{Command, ControlFailure, ControlRequest, Reply},
     panel_host::{accept_child, expect_frame, pipe_name, HELLO, READY},
     panel_process::PanelProcess,
     private_pipe::{private_panel_listener, random_nonce},
@@ -34,7 +34,7 @@ pub(super) struct ResidentPanel {
 struct Relay {
     control: mpsc::Sender<ControlRequest>,
     task: JoinHandle<Result<()>>,
-    retirement: oneshot::Receiver<HiddenIdleStatus>,
+    retirement: oneshot::Receiver<Retirement>,
     receipt_task: JoinHandle<Result<()>>,
 }
 
@@ -52,7 +52,11 @@ enum RelayStart {
 }
 
 impl PreparedPanel {
-    async fn start(executable: &Path, shortcuts_available: bool) -> Result<Self> {
+    async fn start(
+        executable: &Path,
+        shortcuts_available: bool,
+        capture_privacy: bool,
+    ) -> Result<Self> {
         let nonce = random_nonce()?;
         let name = pipe_name(&nonce);
         let mut pipe = private_panel_listener(&name)?;
@@ -72,6 +76,7 @@ impl PreparedPanel {
             close_trace::mark("owner-panel-hello-received");
             pipe.write_all(&BOOT).await?;
             pipe.write_u8(u8::from(shortcuts_available)).await?;
+            pipe.write_u8(u8::from(capture_privacy)).await?;
             close_trace::mark("owner-boot-sent");
             expect_frame(&mut pipe, READY).await?;
             close_trace::mark("owner-panel-ready-received");
@@ -147,7 +152,7 @@ impl PreparedPanel {
 
 impl ResidentPanel {
     pub(super) async fn start(executable: &Path, shortcuts_available: bool) -> Result<Self> {
-        Ok(PreparedPanel::start(executable, shortcuts_available)
+        Ok(PreparedPanel::start(executable, shortcuts_available, false)
             .await?
             .adopt(RelayStart::Authorize))
     }
@@ -156,7 +161,7 @@ impl ResidentPanel {
         self.relay.is_none()
     }
 
-    pub(super) fn take_retirement(&mut self) -> Option<HiddenIdleStatus> {
+    pub(super) fn take_retirement(&mut self) -> Option<Retirement> {
         self.relay.as_mut()?.retirement.try_recv().ok()
     }
 
@@ -277,9 +282,10 @@ pub(super) async fn show_cold_panel(
     panel: &mut Option<ResidentPanel>,
     executable: &Path,
     shortcuts_available: bool,
+    capture_privacy: bool,
     request: Option<&ControlRequest>,
 ) -> Reply {
-    let mut prepared = PreparedPanel::start(executable, shortcuts_available)
+    let mut prepared = PreparedPanel::start(executable, shortcuts_available, capture_privacy)
         .await
         .map_err(|_| ControlFailure::Unavailable)?;
     if request.is_some_and(|request| !request.pending()) {

@@ -14,15 +14,25 @@
 4. **Review and start.** Click **Start meeting**, then allow the selected audio sources when macOS asks. Check the source levels as people speak.
 5. **Save what you need.** Export the transcript or a completed summary as Markdown or plain text. **End meeting** clears the meeting from memory.
 
+To use a **ChatGPT plan**, install the complete Mac app from [Releases](https://github.com/4wl2d/Freely/releases). Choose **ChatGPT plan** and **Continue with ChatGPT**, sign in through your browser, then approve plan use and [verify a model](docs/connection-checks.md#answers). The test and meeting answers count toward your plan limits.
+
 ## Keep the panel out of the way
 
 On Mac, drag the grip, title or empty header space at any setup step. If the panel is locked, choose **Unlock position** beside **Hide** first. Freely remembers the new position when you hide it or quit.
 
-The panel snaps to screen edges, corners, either centerline and a position above center. Keep dragging to release it, or hold <kbd>Option</kbd> for precise placement.
+While you drag, dotted lines mark the center of the usable screen. A line brightens when the panel snaps to it. You can also align the panel with an edge, a corner or the upper guide. Keep dragging to pass a guide, or hold <kbd>Option</kbd> on Mac or <kbd>Alt</kbd> on Windows for precise placement. The guides disappear when you let go.
+
+The panel starts at 76% backdrop opacity, including during setup. In **Settings → Interface**, choose 85% for a darker tint in Dark Mode or 100% for a solid background. Freely 1.2.0 treats the previous 94% preset as the new default. macOS Reduce Transparency and high-contrast modes keep the background solid.
 
 On Mac, press <kbd>⌘</kbd> + <kbd>&#92;</kbd> (Command–backslash) to hide or show Freely from any app. The shortcut works without Accessibility permission. **Hide** keeps your meeting, transcription, answers and drafts alive. Press the shortcut again or choose **Show Freely** in the menu bar. Use the [display-sharing control](docs/privacy-and-permissions.md#before-sharing-a-display) before broadcasting a full display.
 
-After setup, press <kbd>Cmd</kbd> + <kbd>K</kbd> to search actions, including **Clarify**, **Summary · 5 min** and **Lock position**. With an answer model connected, use **Hint** or enable extra shortcuts for <kbd>Cmd</kbd> + <kbd>Enter</kbd>.
+## During a meeting
+
+Use **Privacy off** to request screen capture protection while you keep working in Freely. Select it again to restore normal capture. The setting applies to all Freely windows, including Presentation, until you switch it off or quit. **Check the shared view or recording before showing sensitive content.** The built-in macOS recorder can show Freely even when a screenshot hides it. See [screen privacy and its limits](docs/privacy-and-permissions.md#screen-privacy).
+
+The compact panel keeps the timer, audio levels, pause or resume, and **Hint** within reach. Expand to type a question, read the transcript or work with an answer. Each audio source has its own controls. **End** opens a separate confirmation with the available export options.
+
+Open **Actions** with <kbd>Cmd</kbd> + <kbd>K</kbd> on Mac or <kbd>Ctrl</kbd> + <kbd>K</kbd> on Windows. Search for **What to say**, **Clarify**, **Summary · 5 min**, **Presentation**, **Screen context** or **Lock position**. Type in English or Russian, use the arrow keys to choose, and press Enter to run or Escape to close. With an answer model connected, you can also enable the extra Hint shortcut.
 
 ## What leaves your Mac?
 
@@ -32,13 +42,13 @@ For offline answers, connect a local server such as Ollama. If you choose a remo
 
 ## Build from source
 
-Freely 1.1.1 targets **macOS 15 or later on Apple Silicon**. Build from the project root with [Rust](rust-toolchain.toml), Xcode, Metal tools and CMake installed.
+Freely 1.2.0 targets **macOS 15 or later on Apple Silicon**. Build from the project root with [Rust](rust-toolchain.toml), Xcode, Metal tools and CMake installed.
 
 ```sh
 ./script/build_and_run.sh --release --build-only
 ```
 
-The script prints the path to `Freely.app`. Open it to set up your first meeting. If you used the Swift preview, select your sources and reconnect your services in the new app. Your preview settings stay intact. An ad hoc build can use local servers and API keys. ChatGPT Plan requires an installed Developer ID signed build.
+The script prints the path to `Freely.app`. Open it to set up your first meeting. If you used the Swift preview, select your sources and reconnect your services in the new app. Your preview settings stay intact.
 
 The desktop clients use Rust and GPUI. [Windows x64 and ARM64 builds](script/windows/README.md) are available for testing.
 

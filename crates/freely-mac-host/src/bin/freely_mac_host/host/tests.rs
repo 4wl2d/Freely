@@ -59,6 +59,7 @@ pub(super) fn visible_panel(host: &mut Host) -> (u32, mpsc::Receiver<PanelComman
     let pid = process.pid();
     assert!(host.show(true));
     host.panel = Some(Panel::new(process, host.revision, None));
+    host.panel.as_mut().unwrap().verified_for_plan = true;
     host.panel_event(
         pid,
         PanelEvent::Shown {

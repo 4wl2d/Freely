@@ -188,9 +188,13 @@ class MountedApp:
         status = self.owned_status(self.status(), "quit")
         require(status["session_pid"] is None, "unexpected_active_meeting", "quit")
         self.status("--quit")
-        wait_for(lambda: self.status() is None and process(self.host_pid) is None
+        # An exiting host can still accept a status connection after its
+        # event loop has stopped replying. Observe both owned processes first,
+        # then check for a successor without sending a second Quit.
+        wait_for(lambda: process(self.host_pid) is None
                  and (self.panel_pid is None or process(self.panel_pid) is None),
                  "wait_for_owned_exit")
+        require(self.status() is None, "unexpected_host_change", "wait_for_owned_exit")
         self.start_requested = False
         self.host_pid = None
         self.panel_pid = None

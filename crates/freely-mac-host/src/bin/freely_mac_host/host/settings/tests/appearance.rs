@@ -106,6 +106,20 @@ fn saving_compact_placement_preserves_expanded_and_disconnected_frames() {
 }
 
 #[test]
+fn upgraded_opacity_is_editable_against_the_displayed_value() {
+    let (_directory, store) = fixture_store();
+    let mut settings = store.read_existing().unwrap();
+    settings.preferences.overlay.opacity = 0.94;
+    store.open_writer().unwrap().save(&settings).unwrap();
+    assert_eq!(save_panel_opacity(&store, 0.76, 1.0), Ok(1.0));
+    assert_eq!(save_panel_opacity(&store, 1.0, 0.76), Ok(0.76));
+    assert_eq!(
+        store.read_existing().unwrap().preferences.overlay.opacity,
+        0.76
+    );
+}
+
+#[test]
 fn saving_panel_opacity_compares_the_existing_setting_and_keeps_other_preferences() {
     let (_directory, store) = fixture_store();
     let mut settings = store.read_existing().unwrap();

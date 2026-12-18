@@ -52,7 +52,12 @@ impl Default for Published {
 }
 
 impl Published {
-    pub(super) fn update_choices(&mut self, next: Vec<(Option<Choice>, Sample)>) -> bool {
+    pub(super) fn update_choices(&mut self, mut next: Vec<(Option<Choice>, Sample)>) -> bool {
+        if matches!(self.scope, Some(Scope::PrivacyOnly)) {
+            next.retain(|(choice, _)| {
+                matches!(choice, Some(Choice::Privacy(_) | Choice::RetryPrivacy(_)))
+            });
+        }
         if self.choices == next {
             return false;
         }
@@ -78,6 +83,10 @@ impl Published {
             let status = samples[Target::ActionsStatus as usize].take();
             samples = empty_samples();
             samples[Target::ActionsStatus as usize] = status;
+        } else if matches!(scope, Some(Scope::PrivacyOnly)) {
+            let status = samples[Target::PrivacyStatus as usize].take();
+            samples = empty_samples();
+            samples[Target::PrivacyStatus as usize] = status;
         }
         if self.scope == scope && self.samples == samples {
             return false;
