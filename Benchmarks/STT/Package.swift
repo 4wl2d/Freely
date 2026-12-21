@@ -5,8 +5,8 @@ let package = Package(
     name: "STTGate",
     platforms: [.macOS(.v15)],
     dependencies: [
-        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.6"),
-        .package(url: "https://github.com/argmaxinc/WhisperKit.git", exact: "1.1.1")
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.7"),
+        .package(url: "https://github.com/argmaxinc/WhisperKit.git", exact: "1.2.0")
     ],
     targets: [
         .target(name: "EndpointVAD", path: "EndpointVAD", publicHeadersPath: "include"),
