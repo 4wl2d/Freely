@@ -504,11 +504,12 @@ impl Guide<'_> {
                 title,
                 if short {
                     1.75
-                } else if large {
-                    // The CI check of the text size measures this title,
-                    // which has to grow by well over 1.6 times.
+                } else if large && room.height < 250. {
+                    // The tail of the title still fits above the picture.
                     1.95
                 } else {
+                    // The CI check of the text size measures this title on a
+                    // 1x screen, where it has to grow by well over 1.6 times.
                     type_size::display().0
                 },
                 1.125,
