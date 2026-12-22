@@ -163,7 +163,7 @@ fi
 hdiutil verify "$dmg"
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$dmg"
 mounted=true
-[[ "$(readlink "$mount/Applications")" == /Applications ]]
+[[ "$(readlink "$mount/Applications")" == /Applications ]] || die "The disk image has no Applications link."
 mounted_app="$mount/Freely.app"
 codesign --verify --deep --strict "$mounted_app"
 # Check both directions inside the final image without starting the UI,

@@ -2,9 +2,12 @@
 """Download a pinned speech model and verify every byte before use."""
 import argparse
 import hashlib
+import http.client
 import json
 import re
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -29,6 +32,16 @@ def verified_digest(path, size, sha256, git_oid):
         return sha.hexdigest() if git.hexdigest() == git_oid else None
 
 
+def transient(error):
+    if isinstance(error, urllib.error.HTTPError):
+        error.close()
+        # A response that names its own delay is left to the caller.
+        return error.code in {408, 500, 502, 503, 504} and "Retry-After" not in error.headers
+    if isinstance(error, urllib.error.URLError):
+        error = error.reason
+    return isinstance(error, (ConnectionError, TimeoutError, http.client.IncompleteRead))
+
+
 def fetch_verified(root, relative, url, size, *, sha256=None, git_oid=None):
     """Reuse a verified file, or stage and validate a private replacement."""
     relative = Path(relative)
@@ -47,6 +60,18 @@ def fetch_verified(root, relative, url, size, *, sha256=None, git_oid=None):
         return digest
     path.parent.mkdir(parents=True, exist_ok=True)
     print("Fetching", relative, size, "bytes", flush=True)
+    for delay in (1, 2):
+        try:
+            return download(path, relative, url, size, sha256, git_oid)
+        except (OSError, http.client.IncompleteRead) as error:
+            if not transient(error):
+                raise
+        print(f"Temporary download failure for {relative}. Retrying in {delay} s.", flush=True)
+        time.sleep(delay)
+    return download(path, relative, url, size, sha256, git_oid)
+
+
+def download(path, relative, url, size, sha256, git_oid):
     temporary = None
     try:
         with (
@@ -60,6 +85,9 @@ def fetch_verified(root, relative, url, size, *, sha256=None, git_oid=None):
                 if remaining < 0:
                     raise RuntimeError(f"Download exceeds declared size for {relative}")
                 output.write(chunk)
+        if remaining:
+            # A bounded read reports a dropped connection as an ordinary end.
+            raise ConnectionError(f"Download ended {remaining} bytes early for {relative}")
         digest = verified_digest(temporary, size, sha256, git_oid)
         if digest is None:
             raise RuntimeError(f"Checksum or size mismatch: {relative}")

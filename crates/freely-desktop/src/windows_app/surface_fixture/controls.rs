@@ -69,6 +69,7 @@ pub(super) async fn enable_privacy(
             // The composer's one button. Ask takes its place for typed words.
             "Hint",
             "Actions · Ctrl+K",
+            "Meeting preferences",
             "Collapse",
             "End meeting…",
         ],
@@ -120,9 +121,15 @@ pub(super) async fn restore_and_exercise_panel(
         Ok(())
     })??;
     show_without_input(window, size(MIN_WIDTH, MIN_PANEL_HEIGHT), cx)?;
+    // The smallest panel leaves Meeting preferences to Actions.
     visible(
         panel,
-        &["Privacy off", "Collapse", "Meeting preferences"],
+        &[
+            "Privacy off",
+            "Actions · Ctrl+K",
+            "Collapse",
+            "End meeting…",
+        ],
         cx,
     )
     .await?;
@@ -143,7 +150,11 @@ pub(super) async fn restore_and_exercise_panel(
     .await?;
     keys(window, "ctrl-k c l a r i f y", cx)?;
     visible(panel, &["Clarify"], cx).await?;
-    keys(window, "escape ctrl-k p r e f e r e n c e s enter", cx)?;
+    keys(
+        window,
+        "escape ctrl-k m e e t i n g space p r e f e r e n c e s enter",
+        cx,
+    )?;
     visible(panel, &["Back to the meeting"], cx).await?;
     // The way back has the keyboard and leaves with the page. The panel
     // takes it over, or Ctrl+K would reach nothing.
@@ -160,6 +171,7 @@ pub(super) async fn restore_and_exercise_panel(
     })?;
     visible(panel, &["Keep meeting running", "End without saving"], cx).await?;
     keys(window, "escape", cx)?;
+    show_without_input(window, size(gpui::px(680.), gpui::px(670.)), cx)?;
     panel.update(cx, |view, _, cx| {
         view.desktop.as_mut().unwrap().settings.interface_language =
             freely_storage::InterfaceLanguage::Russian;

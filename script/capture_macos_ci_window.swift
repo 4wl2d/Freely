@@ -33,7 +33,7 @@ private enum FixtureScene: String, Encodable {
         case .answer:
             return text.contains("preview fixture answer") || text.contains("preview fixture row")
         case .connectionError:
-            return text.contains("connection was interrupted")
+            return text.contains("connection broke off")
         case .presentation:
             return text.contains("approved fixture presentation answer") && hasFixtureFrame(image)
         }
