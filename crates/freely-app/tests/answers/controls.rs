@@ -403,3 +403,83 @@ async fn accepted_manual_answer_restores_only_current_source_errors() {
         coordinator.stop().await;
     }
 }
+
+#[tokio::test]
+async fn a_written_summary_stays_for_the_file_until_it_is_cleared() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let coordinator = session_fixture(
+        MockCapture::new(false, false),
+        Arc::new(MockScreen::default()),
+        provider,
+        silent_model(),
+    );
+    let mut prefs = microphone_only();
+    prefs.ai.automatic_answers = false;
+    coordinator.start(prefs, String::new(), String::new(), false, false);
+    eventually(|| coordinator.phase() == SessionPhase::Running).await;
+    let source = AudioSource::LocalUser;
+    let stream = coordinator.current_source_epoch(source);
+    let mut segment = final_segment(source, stream, 1, "We decided to ship in March.");
+    segment.start_time = 0.0;
+    segment.end_time = 0.000_001;
+    coordinator.receive_event(
+        TranscriptEvent::Insert(segment),
+        source,
+        coordinator.active_epoch(),
+        stream,
+    );
+    eventually(|| !coordinator.slices.transcript.borrow().segments.is_empty()).await;
+    let answers = &coordinator.slices.answer;
+    let written = || {
+        answers
+            .borrow()
+            .written_summary
+            .as_ref()
+            .map(|summary| summary.text.clone())
+    };
+    let mut write = async |action, text: &str| {
+        coordinator.quick_action(action);
+        let (request, events) = next_request(&mut requests).await;
+        events
+            .send(Ok(LlmEvent::TextDelta(text.into())))
+            .await
+            .unwrap();
+        events.send(Ok(LlmEvent::Completed)).await.unwrap();
+        let id = GenerationId::from_uuid(request.diagnostic_request_id);
+        eventually(|| {
+            let answer = answers.borrow();
+            let shown = &answer.presentation;
+            let done = [shown.displayed(), shown.latest_replacement()]
+                .into_iter()
+                .flatten()
+                .any(|answer| answer.id() == id && answer.lifecycle == AnswerLifecycle::Completed);
+            done
+        })
+        .await;
+        id
+    };
+
+    // Behind a pinned answer it is written all the same.
+    let hint = write(QuickAction::Hint, "A hint").await;
+    assert!(coordinator.edit_displayed_answer(hint, AnswerEdit::Freeze));
+    write(QuickAction::Summary, "The first summary").await;
+    assert_eq!(
+        answers.borrow().presentation.displayed().unwrap().id(),
+        hint
+    );
+    assert_eq!(written().as_deref(), Some("The first summary"));
+    assert!(coordinator.edit_displayed_answer(hint, AnswerEdit::Unfreeze));
+
+    // Another answer takes its place on the page, and clearing that one
+    // does not remove the summary.
+    let hint = write(QuickAction::Hint, "Another hint").await;
+    assert!(coordinator.edit_displayed_answer(hint, AnswerEdit::Clear));
+    assert_eq!(written().as_deref(), Some("The first summary"));
+
+    // A newer summary replaces it, and clearing it leaves nothing to save.
+    let summary = write(QuickAction::Summary, "The second summary").await;
+    assert_eq!(written().as_deref(), Some("The second summary"));
+    assert!(coordinator.edit_displayed_answer(summary, AnswerEdit::Clear));
+    assert_eq!(written(), None);
+    coordinator.stop().await;
+}

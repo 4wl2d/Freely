@@ -1,12 +1,15 @@
 //! Translate desktop commands into session-scoped questions and screen approvals.
 //! The generation coordinator owns request scheduling and result publication.
 
+use super::cloud_speech::SessionSpeech;
 use super::{GenerationCoordinator, ScreenSelection, SessionCoordinator, SessionState};
-use crate::AnswerEdit;
+use crate::generation::conversation_question;
+use crate::{AnswerEdit, TranscriptSlice};
 use freely_audio::monotonic_uptime_seconds;
 use freely_core::{
     AnswerStyle, ContextTask, GenerationId, MeetingPeriod, QuestionId, QuestionState,
-    QuestionTrigger, ScreenContextMode, SessionEpoch, SessionId, SessionPhase, VisualSnapshotId,
+    QuestionTrigger, ScreenContextMode, SessionEpoch, SessionId, SessionPhase, TranscriptFinality,
+    VisualSnapshotId,
 };
 use freely_storage::UserProfile;
 use std::sync::Arc;
@@ -27,12 +30,33 @@ pub struct ScreenIntentToken {
 }
 
 impl SessionState {
+    /// A meeting whose cloud speech was stopped for good stays paused, since
+    /// nothing may listen any more. Its words are still there to ask about.
     fn answers_available(&self) -> bool {
-        matches!(
-            self.lifecycle.phase(),
-            SessionPhase::Running | SessionPhase::Recovering
-        )
+        match self.lifecycle.phase() {
+            SessionPhase::Running | SessionPhase::Recovering => true,
+            SessionPhase::Paused => {
+                matches!(self.speech, SessionSpeech::Revoked) && !self.system_paused
+            }
+            _ => false,
+        }
     }
+}
+
+/// Whether there is something to help with. The words on the screen count
+/// before their sentence ends, because that is when people ask. A summary
+/// needs final words, because people keep it.
+fn heard_enough(transcript: &TranscriptSlice, action: QuickAction) -> bool {
+    const WORDS: usize = 4;
+    let final_words = transcript.segments.iter().any(|segment| {
+        segment.finality == TranscriptFinality::Final && !segment.text.trim().is_empty()
+    });
+    final_words
+        || (action != QuickAction::Summary
+            && transcript
+                .turns
+                .iter()
+                .any(|turn| turn.text.split_whitespace().nth(WORDS - 1).is_some()))
 }
 
 impl SessionCoordinator {
@@ -43,13 +67,28 @@ impl SessionCoordinator {
         if st.answers_available() {
             return st.generation.as_ref();
         }
-        self.slices.session_status.send_modify(|status| {
-            status.error = Some(
-                "Wait for session preparation, or start/resume a session before asking for an answer."
-                    .to_string(),
-            );
-        });
+        self.refuse_request(Some(
+            "Wait for session preparation, or start/resume a session before asking for an answer.",
+        ));
         None
+    }
+
+    /// Count an answer request its caller declined before it reached the
+    /// coordinator, for example while the meeting is paused for sleep.
+    pub fn refuse_answer_request(&self) {
+        self.refuse_request(None);
+    }
+
+    /// Record a request that ends without an answer. The count changes even
+    /// when the words repeat the error already shown, so a client can tell
+    /// this refusal from the previous one.
+    fn refuse_request(&self, error: Option<&str>) {
+        self.slices.session_status.send_modify(|status| {
+            if let Some(error) = error {
+                status.error = Some(error.to_string());
+            }
+            status.refusal_revision = status.refusal_revision.wrapping_add(1);
+        });
     }
 
     fn clear_request_error(&self, st: &SessionState) {
@@ -79,21 +118,14 @@ impl SessionCoordinator {
             let tail_start = turns.len().saturating_sub(3);
             let latest = &turns[tail_start..];
             if latest.is_empty() && !capture_visual {
-                self.slices.session_status.send_modify(|s| {
-                    s.error = Some("Type a question or wait for conversation context.".to_string());
-                });
+                self.refuse_request(Some("Type a question or wait for conversation context."));
                 return;
             }
             QuestionState {
                 id: QuestionId::new(),
                 revision: 1,
                 supporting_turn_ids: latest.iter().map(|t| t.id).collect(),
-                text: if capture_visual {
-                    "Explain the selected screen and answer the current conversation question."
-                        .to_string()
-                } else {
-                    "What is the most useful response to the current conversation?".to_string()
-                },
+                text: conversation_question(ContextTask::Answer, capture_visual).text,
                 trigger_reason: QuestionTrigger::Manual,
                 related_prior_question: None,
                 antecedent: None,
@@ -126,48 +158,29 @@ impl SessionCoordinator {
         let Some(generator) = self.generator_for_request(&st) else {
             return;
         };
-        let has_finalized_turn = self
-            .slices
-            .transcript
-            .borrow()
-            .turns
-            .iter()
-            .any(|turn| turn.is_final && !turn.text.trim().is_empty());
-        if !has_finalized_turn {
-            self.slices.session_status.send_modify(|status| {
-                status.error = Some(freely_core::insufficient_conversation_context().user_action);
-            });
+        if !heard_enough(&self.slices.transcript.borrow(), action) {
+            self.refuse_request(Some(
+                &freely_core::insufficient_conversation_context().user_action,
+            ));
             return;
         }
-        let (task, fallback) = match action {
-            QuickAction::Hint => (
-                ContextTask::Hint,
-                "Answer the current conversation question.",
-            ),
-            QuickAction::Say => (ContextTask::Say, "Suggest what I can say next."),
-            QuickAction::Clarify => (
-                ContextTask::Clarify,
-                "Suggest questions I can ask to clarify.",
-            ),
+        let task = match action {
+            QuickAction::Hint => ContextTask::Hint,
+            QuickAction::Say => ContextTask::Say,
+            QuickAction::Clarify => ContextTask::Clarify,
             QuickAction::Summary => {
                 let elapsed = (monotonic_uptime_seconds() - st.session_origin).max(0.0);
-                let period = MeetingPeriod::trailing(
+                ContextTask::Summary(MeetingPeriod::trailing(
                     Duration::from_secs_f64(elapsed),
                     Duration::from_secs(300),
-                );
-                (
-                    ContextTask::Summary(period),
-                    "Summarize the selected meeting period.",
-                )
+                ))
             }
         };
         let question = match task {
-            ContextTask::Clarify | ContextTask::Summary(_) => QuestionState::manual(fallback),
-            _ => st
-                .last_question
-                .clone()
-                .unwrap_or_else(|| QuestionState::manual(fallback)),
-        };
+            ContextTask::Clarify | ContextTask::Summary(_) => None,
+            _ => st.last_question.clone(),
+        }
+        .unwrap_or_else(|| conversation_question(task, false));
         self.clear_request_error(&st);
         generator.request_quick_action(question, task);
     }
@@ -223,10 +236,11 @@ impl SessionCoordinator {
         let Some(generator) = self.generator_for_request(&st) else {
             return false;
         };
-        if screen.is_some_and(|screen| screen.session_epoch != st.lifecycle.epoch()) {
-            return false;
-        }
-        if !generator.retry_answer(generation, screen.map(|screen| screen.revision), reviewed) {
+        if screen.is_some_and(|screen| screen.session_epoch != st.lifecycle.epoch())
+            || !generator.retry_answer(generation, screen.map(|screen| screen.revision), reviewed)
+        {
+            // The retry offer was already gone. Nothing new to explain.
+            self.refuse_request(None);
             return false;
         }
         self.clear_request_error(&st);
@@ -311,6 +325,22 @@ impl SessionCoordinator {
         }
     }
 
+    /// Like `prepare_screen_selection`, for choosing a picture for another
+    /// question: finished answers from approved pictures stay.
+    pub fn prepare_screen_review(&self, selection: Option<ScreenSelection>) -> ScreenIntentToken {
+        let mut st = self.inner.lock();
+        if st.generation.is_some() || st.lifecycle.phase() == SessionPhase::Idle {
+            st.selected_screen = selection.clone();
+        }
+        ScreenIntentToken {
+            session_epoch: st.lifecycle.epoch(),
+            revision: st
+                .generation
+                .as_ref()
+                .map_or(0, |generator| generator.prepare_screen_review(selection)),
+        }
+    }
+
     pub fn commit_screen_intent(&self, token: ScreenIntentToken) -> bool {
         let st = self.inner.lock();
         st.lifecycle.epoch() == token.session_epoch
@@ -350,11 +380,15 @@ impl SessionCoordinator {
 
     pub fn edit_displayed_answer(&self, generation: GenerationId, edit: AnswerEdit) -> bool {
         let st = self.inner.lock();
-        if !st.answers_available() {
-            return false;
+        let accepted = st.answers_available()
+            && st
+                .generation
+                .as_ref()
+                .is_some_and(|generator| generator.edit_displayed_answer(generation, edit));
+        if !accepted && edit == AnswerEdit::Detailed {
+            // A detailed answer is a new request, refused like the others.
+            self.refuse_request(None);
         }
-        st.generation
-            .as_ref()
-            .is_some_and(|generator| generator.edit_displayed_answer(generation, edit))
+        accepted
     }
 }

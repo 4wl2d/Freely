@@ -29,7 +29,9 @@ use freely_storage::{
 };
 use hint_shortcut::save_hint_shortcut;
 pub(super) use hint_shortcut::{desktop_shortcuts, load_desktop_shortcuts};
-pub(super) use meeting::{confirm_first_capture, meeting_preparation, save_meeting_preparation};
+pub(super) use meeting::{
+    confirm_first_capture, meeting_preparation, save_meeting_preparation, system_audio_reset,
+};
 pub(super) use placement::{last_panel_placement, PanelWrites};
 
 const CONNECTION_SETTINGS_UNAVAILABLE: &str =

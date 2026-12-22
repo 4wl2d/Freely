@@ -146,19 +146,21 @@ fn run_loop(
 ) -> Result<()> {
     let outcome = Rc::new(RefCell::new(default_result));
     let result = Rc::clone(&outcome);
-    Application::new().run(move |cx| {
-        if close_trace::is_active() {
-            cx.on_app_quit(|_| {
-                close_trace::mark("gpui-app-quit");
-                std::future::ready(())
-            })
-            .detach();
-        }
-        if let Err(error) = open(cx, Rc::clone(&result)) {
-            *result.borrow_mut() = Err(error);
-            cx.quit();
-        }
-    });
+    Application::new()
+        .with_assets(freely_desktop::icons::Assets)
+        .run(move |cx| {
+            if close_trace::is_active() {
+                cx.on_app_quit(|_| {
+                    close_trace::mark("gpui-app-quit");
+                    std::future::ready(())
+                })
+                .detach();
+            }
+            if let Err(error) = open(cx, Rc::clone(&result)) {
+                *result.borrow_mut() = Err(error);
+                cx.quit();
+            }
+        });
     close_trace::mark("gpui-loop-returned");
     outcome.replace(Ok(()))
 }
@@ -219,6 +221,7 @@ fn open_window(resident: Option<Resident>, cx: &mut App) -> Result<WindowHandle<
                 }
                 display_share_owner::listen(requests, cx);
                 contrast::observe(window, cx);
+                SetupWindow::keep_keyboard(window, cx);
                 compact_position::observe(window, cx, positions);
                 view.translucent_backdrop = backdrop::supports_translucency(window);
                 view.accessibility = accessibility::Bridge::attach(window, cx);

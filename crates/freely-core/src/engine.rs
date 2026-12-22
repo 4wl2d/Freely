@@ -9,8 +9,8 @@ use summaries::Summaries;
 use watch::GenerationContextWatch;
 
 use crate::context::{
-    ContextBuilder, ContextConfiguration, ContextSnapshot, PriorSuggestion, RollingSummary,
-    SummaryRequest, TokenEstimator,
+    ContextBuilder, ContextConfiguration, ContextSnapshot, LiveSpeech, PriorSuggestion,
+    RollingSummary, SummaryRequest, TokenEstimator,
 };
 use crate::domain::{
     AppError, AppErrorCategory, AppErrorDomain, AudioDiscontinuity, AudioSource, ConversationTurn,
@@ -97,16 +97,41 @@ impl ConversationEngine {
         self.epoch = invalidated_epoch;
     }
 
+    /// Retire a recognizer together with the words it had not finished.
     pub fn set_source_epoch(
         &mut self,
         source_epoch: SourceEpoch,
         source: AudioSource,
         session_epoch: SessionEpoch,
     ) -> ConversationUpdate {
+        self.advance_source(source_epoch, source, session_epoch, false)
+    }
+
+    /// Retire a recognizer because somebody paused or muted its source. The
+    /// words heard until then stay as they were shown.
+    pub fn pause_source_epoch(
+        &mut self,
+        source_epoch: SourceEpoch,
+        source: AudioSource,
+        session_epoch: SessionEpoch,
+    ) -> ConversationUpdate {
+        self.advance_source(source_epoch, source, session_epoch, true)
+    }
+
+    fn advance_source(
+        &mut self,
+        source_epoch: SourceEpoch,
+        source: AudioSource,
+        session_epoch: SessionEpoch,
+        keep_live_words: bool,
+    ) -> ConversationUpdate {
         if self.session_id.is_none() || session_epoch != self.epoch {
             return self.update(ReconciliationResult::WrongEpoch, None, Vec::new());
         }
         let revision = self.store.revision();
+        if keep_live_words {
+            self.store.cut_off_live_speech(source);
+        }
         self.store.set_source_epoch(source_epoch, source);
         if revision == self.store.revision() {
             return self.update(ReconciliationResult::Duplicate, None, Vec::new());
@@ -123,10 +148,19 @@ impl ConversationEngine {
         if retired.is_empty() {
             return self.current_update();
         }
-        for watch in self.context_watches_mut() {
+        // Nothing may answer half a sentence unasked. A deliberate answer
+        // rests on the same words as before when they stay.
+        if let Some(watch) = &mut self.speculative_context {
             watch.retire(&retired);
         }
-        let invalidated = self.detector.retract_segments(&retired);
+        let invalidated = if keep_live_words {
+            Vec::new()
+        } else {
+            if let Some(watch) = &mut self.generation_context {
+                watch.retire(&retired);
+            }
+            self.detector.retract_segments(&retired)
+        };
         self.reconcile(self.last_reconciliation_time, invalidated)
     }
 
@@ -180,6 +214,15 @@ impl ConversationEngine {
         self.update(ReconciliationResult::Accepted, None, Vec::new())
     }
 
+    /// Whether all that was heard so far is one sentence still being said.
+    pub fn is_first_sentence_unfinished(&self) -> bool {
+        !self.cached_segments.is_empty()
+            && self
+                .cached_segments
+                .iter()
+                .all(|segment| segment.finality == TranscriptFinality::Partial)
+    }
+
     pub fn recent_questions(&self) -> &[QuestionState] {
         self.detector.questions()
     }
@@ -201,12 +244,26 @@ impl ConversationEngine {
                 "session_inactive",
             )
         })?;
+        let settled;
+        let turns = if configuration.live_speech == LiveSpeech::Omit {
+            // The finalized start of a turn stays when only its end is live.
+            let segments: Vec<_> = self
+                .cached_segments
+                .iter()
+                .filter(|segment| segment.finality == TranscriptFinality::Final)
+                .cloned()
+                .collect();
+            settled = self.build_turns(&segments, self.last_reconciliation_time);
+            &settled
+        } else {
+            &*self.turns
+        };
         ContextBuilder::build(
             session_id,
             self.epoch,
             self.store.revision(),
             question,
-            &self.turns,
+            turns,
             self.summaries.current.as_ref(),
             &self.suggestions,
             self.store.gaps(),
@@ -272,8 +329,15 @@ impl ConversationEngine {
         question: QuestionState,
         configuration: &ContextConfiguration,
     ) -> Result<(ContextSnapshot, GenerationContextWatch), AppError> {
+        let behind = self.detector.segments_behind(&question);
         let snapshot = self.context(question, configuration)?;
-        let watch = GenerationContextWatch::new(&snapshot, &self.store, self.rolling_summary());
+        let watch = GenerationContextWatch::new(
+            &snapshot,
+            &self.store,
+            self.rolling_summary(),
+            behind,
+            configuration.live_speech == LiveSpeech::MayContinue,
+        );
         Ok((snapshot, watch))
     }
 
@@ -366,6 +430,22 @@ impl ConversationEngine {
         self.summaries.failed(request_id, &self.store);
     }
 
+    fn build_turns(&self, segments: &[TranscriptSegment], now: f64) -> Vec<ConversationTurn> {
+        let mut turns = TurnBuilder::build(
+            segments,
+            now,
+            DEFAULT_GAP_THRESHOLD,
+            DEFAULT_STABILITY_DELAY,
+            self.store.gaps(),
+            &self.turns,
+        );
+        self.store.mark_earlier_interruptions(&mut turns);
+        for turn in &mut turns {
+            turn.is_stable &= !self.store.is_cut_off(turn);
+        }
+        turns
+    }
+
     fn reconcile(&mut self, now: f64, invalidated: Vec<QuestionId>) -> ConversationUpdate {
         self.last_reconciliation_time = now;
         let transcript_changed = self.reconciled_revision != Some(self.store.revision());
@@ -378,15 +458,7 @@ impl ConversationEngine {
         if transcript_changed {
             self.cached_segments = Arc::new(self.store.segments());
         }
-        let mut rebuilt = TurnBuilder::build(
-            &self.cached_segments,
-            now,
-            DEFAULT_GAP_THRESHOLD,
-            DEFAULT_STABILITY_DELAY,
-            self.store.gaps(),
-            &self.turns,
-        );
-        self.store.mark_earlier_interruptions(&mut rebuilt);
+        let rebuilt = self.build_turns(&self.cached_segments, now);
         let rebuilt_ids: HashSet<TurnId> = rebuilt.iter().map(|t| t.id).collect();
         let structurally_removed: HashSet<TurnId> = self
             .turns
@@ -406,7 +478,7 @@ impl ConversationEngine {
         self.next_stability_time = self
             .turns
             .last()
-            .filter(|t| t.is_final && !t.is_stable)
+            .filter(|t| t.is_final && !t.is_stable && !self.store.is_cut_off(t))
             .map(|t| t.end_time + DEFAULT_STABILITY_DELAY);
         let (question, det_invalidated) = self
             .detector

@@ -1,28 +1,42 @@
 //! Export reviewed meeting content and prepare the bounded transcript excerpt.
 
-use freely_app::{AnswerSlice, AppStateSlices, TranscriptSlice};
-use freely_core::{AudioSource, GenerationId, MeetingPeriod, SessionPhase, TranscriptFinality};
+use freely_app::{AppStateSlices, TranscriptSlice, WrittenSummary};
+use freely_core::{AudioSource, SessionPhase, TranscriptFinality};
 use freely_desktop::macos_export::ExportDestination;
-use freely_desktop::meeting_export::{format_summary, format_transcript, panel_entries, Entry};
+use freely_desktop::meeting_export::{
+    format_summary, format_transcript, panel_entries, Entry, Held,
+};
 use freely_mac_host::protocol::{
     ExportDocument, MeetingAudioSource, MeetingLanguage, SummaryExport, TranscriptDetail,
     TranscriptExport, TranscriptExportError, TranscriptExportFormat, TranscriptLine,
     TranscriptSceneIdentity, TranscriptTiming,
 };
 use freely_storage::InterfaceLanguage;
+use std::time::SystemTime;
+
+/// Names the summary that the End page can save.
+pub(super) fn summary_target(summary: &WrittenSummary, session_id: &str) -> SummaryExport {
+    SummaryExport {
+        session_id: session_id.to_string(),
+        answer_id: summary.generation.raw_value().to_string(),
+        period_label: summary.period.label(),
+    }
+}
 
 pub fn save(
     slices: &AppStateSlices,
+    started: SystemTime,
     export: &TranscriptExport,
 ) -> Result<(), TranscriptExportError> {
-    let valid_session = {
+    let (valid_session, seconds) = {
         let current = slices.session_status.borrow();
-        matches!(
+        let valid = matches!(
             current.phase,
             SessionPhase::Running | SessionPhase::Paused | SessionPhase::Recovering
         ) && current
             .session_id
-            .is_some_and(|id| id.to_string() == export.session_id)
+            .is_some_and(|id| id.to_string() == export.session_id);
+        (valid, current.elapsed_seconds)
     };
     if !valid_session {
         return Err(TranscriptExportError::Unavailable);
@@ -33,38 +47,37 @@ pub fn save(
         MeetingLanguage::Russian => InterfaceLanguage::Russian,
     };
     let markdown = export.format == TranscriptExportFormat::Markdown;
+    let held = Held::new(started, seconds);
+    let transcript = |held| {
+        let transcript = slices.transcript.borrow().clone();
+        if transcript.segments.is_empty() && transcript.gaps.is_empty() {
+            return Err(TranscriptExportError::Unavailable);
+        }
+        Ok(format_transcript(&transcript, held, markdown, language))
+    };
+    let summary = |answer_id: &str| {
+        let answer = slices.answer.borrow();
+        let summary = answer
+            .written_summary
+            .as_ref()
+            .filter(|summary| summary.generation.raw_value().to_string() == answer_id)
+            .ok_or(TranscriptExportError::Unavailable)?;
+        Ok(format_summary(
+            summary.period,
+            &summary.text,
+            Some(held),
+            markdown,
+            language,
+        ))
+    };
     let text = match &export.document {
-        ExportDocument::Transcript => {
-            let transcript = slices.transcript.borrow().clone();
-            if transcript.segments.is_empty() && transcript.gaps.is_empty() {
-                return Err(TranscriptExportError::Unavailable);
-            }
-            format_transcript(&transcript, markdown, language)
+        ExportDocument::Transcript => transcript(Some(held))?,
+        ExportDocument::TranscriptWithSummary { answer_id } => {
+            format!("{}\n{}", summary(answer_id)?, transcript(None)?)
         }
-        ExportDocument::Summary { answer_id } => {
-            let answer = slices.answer.borrow();
-            let (period, text, _) = completed_summary(&answer)
-                .filter(|(_, _, id)| id.raw_value().to_string() == *answer_id)
-                .ok_or(TranscriptExportError::Unavailable)?;
-            format_summary(period, text, markdown, language)
-        }
+        ExportDocument::Summary { answer_id } => summary(answer_id)?,
     };
     destination.write_utf8(&text)
-}
-
-fn completed_summary(answer: &AnswerSlice) -> Option<(MeetingPeriod, &str, GenerationId)> {
-    let (period, text) = answer.completed_summary()?;
-    let generation = answer.presentation.displayed()?.identity.generation_id;
-    Some((period, text, generation))
-}
-
-pub(super) fn summary_target(answer: &AnswerSlice, session_id: &str) -> Option<SummaryExport> {
-    let (period, _, generation) = completed_summary(answer)?;
-    Some(SummaryExport {
-        session_id: session_id.to_string(),
-        answer_id: generation.raw_value().to_string(),
-        period_label: period.label(),
-    })
 }
 
 pub(super) fn panel_excerpt(
@@ -120,8 +133,8 @@ pub(super) fn panel_excerpt(
 mod tests {
     use super::*;
     use freely_core::{
-        AudioDiscontinuity, DiscontinuityCause, SegmentId, SessionId, SourceEpoch,
-        TranscriptSegment,
+        AudioDiscontinuity, DiscontinuityCause, GenerationId, MeetingPeriod, SegmentId, SessionId,
+        SourceEpoch, TranscriptSegment,
     };
     use std::time::Duration;
 
@@ -209,18 +222,20 @@ mod tests {
             context_limited: true,
             ..Default::default()
         };
-        let plain = format_transcript(&transcript, false, InterfaceLanguage::English);
+        let plain = format_transcript(&transcript, None, false, InterfaceLanguage::English);
         assert!(plain.contains(&first) && plain.contains("Speech 25"));
-        assert!(plain.contains("[00:00:00] Microphone · Interim"));
+        assert!(plain.contains("[00:00:00] You · Interim"));
         let gap = plain
-            .find("[00:00:01–00:00:02] Meeting audio · Audio gap (0.4 s)")
+            .find("[00:00:01–00:00:02] Others · Audio gap (0.4 s)")
             .unwrap();
         assert!(gap > plain.find(SPOKEN_MARKDOWN).unwrap());
         assert!(gap < plain.find("Speech 1").unwrap());
 
-        let markdown = format_transcript(&transcript, true, InterfaceLanguage::Russian);
-        assert!(markdown.starts_with("# Сохранённый фрагмент встречи\n"));
-        assert!(markdown.contains("Часть предыдущих реплик могла быть удалена."));
+        let markdown = format_transcript(&transcript, None, true, InterfaceLanguage::Russian);
+        assert!(markdown.starts_with("# Транскрипт встречи\n"));
+        assert!(markdown.contains("Начало могло не войти."));
+        assert!(markdown.contains("[00:00:00] Вы · Промежуточно"));
+        assert!(markdown.contains("[00:00:01–00:00:02] Собеседники · Пропуск аудио (0.4 с)"));
         for line in SPOKEN_MARKDOWN
             .split(['\r', '\n'])
             .filter(|line| !line.is_empty())
@@ -253,14 +268,14 @@ mod tests {
             destination: destination.to_str().unwrap().into(),
         };
         assert_eq!(
-            save(&slices, &export),
+            save(&slices, SystemTime::now(), &export),
             Err(TranscriptExportError::Unavailable)
         );
         assert!(!destination.exists());
         export.session_id = session_id.to_string();
         export.format = TranscriptExportFormat::Markdown;
         assert_eq!(
-            save(&slices, &export),
+            save(&slices, SystemTime::now(), &export),
             Err(TranscriptExportError::Destination)
         );
         assert!(!destination.exists());
@@ -268,9 +283,16 @@ mod tests {
         export.document = ExportDocument::Summary {
             answer_id: GenerationId::new().raw_value().to_string(),
         };
-        assert!(summary_target(&slices.answer.borrow(), &export.session_id).is_none());
         assert_eq!(
-            save(&slices, &export),
+            save(&slices, SystemTime::now(), &export),
+            Err(TranscriptExportError::Unavailable)
+        );
+        // A file never misses the summary it was said to hold.
+        export.document = ExportDocument::TranscriptWithSummary {
+            answer_id: GenerationId::new().raw_value().to_string(),
+        };
+        assert_eq!(
+            save(&slices, SystemTime::now(), &export),
             Err(TranscriptExportError::Unavailable)
         );
         assert!(!destination.exists());
@@ -281,11 +303,11 @@ mod tests {
             .unwrap()
             .into();
         assert_eq!(
-            save(&slices, &export),
+            save(&slices, SystemTime::now(), &export),
             Err(TranscriptExportError::WriteFailed)
         );
         export.destination = destination.to_str().unwrap().into();
-        assert_eq!(save(&slices, &export), Ok(()));
+        assert_eq!(save(&slices, SystemTime::now(), &export), Ok(()));
         assert!(std::fs::read_to_string(&destination)
             .unwrap()
             .contains("Привет"));
@@ -294,15 +316,63 @@ mod tests {
     }
 
     #[test]
+    fn a_written_summary_can_be_saved_after_a_newer_answer_took_its_place() {
+        let summary = WrittenSummary {
+            generation: GenerationId::new(),
+            period: MeetingPeriod::trailing(Duration::from_secs(90), Duration::from_secs(60)),
+            text: "The rollout starts in March.".into(),
+        };
+        let session_id = SessionId::new().raw_value();
+        let directory = std::env::temp_dir().join(format!("freely-summary-{session_id}"));
+        std::fs::create_dir(&directory).unwrap();
+        let destination = directory.join("Summary.txt");
+        let slices = AppStateSlices::new();
+        slices.session_status.send_modify(|status| {
+            status.phase = SessionPhase::Running;
+            status.session_id = Some(session_id);
+            status.elapsed_seconds = 125.;
+        });
+        // The page may show a newer answer by now.
+        slices.answer.send_modify(|answer| {
+            answer.written_summary = Some(std::sync::Arc::new(summary.clone()));
+        });
+        let mut export = TranscriptExport {
+            session_id: session_id.to_string(),
+            document: ExportDocument::Summary {
+                answer_id: summary_target(&summary, &session_id.to_string()).answer_id,
+            },
+            format: TranscriptExportFormat::Text,
+            language: MeetingLanguage::English,
+            destination: destination.to_str().unwrap().into(),
+        };
+        let started = SystemTime::now();
+        assert_eq!(save(&slices, started, &export), Ok(()));
+        let file = std::fs::read_to_string(&destination).unwrap();
+        assert!(file.starts_with("Meeting summary\n"));
+        assert!(file.contains(" · 2 min\n\nPeriod · 00:30–01:30\n\n"));
+        assert!(file.ends_with("The rollout starts in March.\n"));
+        // Another summary than the chosen one is never written.
+        export.document = ExportDocument::Summary {
+            answer_id: GenerationId::new().raw_value().to_string(),
+        };
+        assert_eq!(
+            save(&slices, started, &export),
+            Err(TranscriptExportError::Unavailable)
+        );
+        std::fs::remove_file(destination).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
     fn summary_marks_the_period_and_preserves_literal_utf8() {
         let period = MeetingPeriod::trailing(Duration::from_secs(90), Duration::from_secs(60));
         let summary = "Решение принято.\r![remote](https://example.com/fixture)\r\n<iframe>";
-        let plain = format_summary(period, summary, false, InterfaceLanguage::English);
+        let plain = format_summary(period, summary, None, false, InterfaceLanguage::English);
         assert_eq!(
             plain,
-            format!("Generated meeting summary\n\nPeriod · 00:30–01:30\n\n{summary}\n")
+            format!("Meeting summary\n\nPeriod · 00:30–01:30\n\n{summary}\n")
         );
-        let markdown = format_summary(period, summary, true, InterfaceLanguage::Russian);
-        assert_eq!(markdown, "# Сгенерированные итоги встречи\n\nПериод · 00:30–01:30\n\n    Решение принято.\n    ![remote](https://example.com/fixture)\n    <iframe>\n");
+        let markdown = format_summary(period, summary, None, true, InterfaceLanguage::Russian);
+        assert_eq!(markdown, "# Итоги встречи\n\nПериод · 00:30–01:30\n\n    Решение принято.\n    ![remote](https://example.com/fixture)\n    <iframe>\n");
     }
 }

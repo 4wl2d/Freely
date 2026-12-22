@@ -14,7 +14,9 @@ use freely_platform_win::{
 };
 #[cfg(feature = "whisper-local")]
 use freely_platform_win::{run_whisper_worker, WHISPER_WORKER_FLAG};
-use freely_storage::{DesktopSettingsStore, DisplayShareStore, PreferencesError};
+use freely_storage::{
+    DesktopSettingsStore, DisplayShareStore, InterfaceLanguage, PreferencesError,
+};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -102,7 +104,19 @@ fn run_whisper(mut args: impl Iterator<Item = OsString>) -> Result<()> {
 }
 
 pub(super) fn show_startup_error(error: &anyhow::Error) {
-    let message: Vec<u16> = format!("Freely could not open.\n\n{error:#}\0")
+    // Use the saved interface language when a committed profile exists. A
+    // missing or unreadable profile falls back to English.
+    let russian = DesktopSettingsStore::default_directory()
+        .ok()
+        .and_then(|directory| {
+            DesktopSettingsStore::new(directory)
+                .read_with_revision()
+                .ok()
+        })
+        .is_some_and(|(settings, revision)| {
+            revision.is_some() && settings.interface_language == InterfaceLanguage::Russian
+        });
+    let message: Vec<u16> = format!("{}\0", startup_error_text(russian, error))
         .encode_utf16()
         .collect();
     // MessageBoxW uses both null-terminated strings only for the duration of the call.
@@ -114,6 +128,24 @@ pub(super) fn show_startup_error(error: &anyhow::Error) {
             MB_OK | MB_ICONERROR,
         );
     }
+}
+
+/// What happened, what to do next, then the technical detail for support.
+fn startup_error_text(russian: bool, error: &anyhow::Error) -> String {
+    let (summary, next, details) = if russian {
+        (
+            "Не удалось открыть Freely.",
+            "Откройте Freely ещё раз. Если он снова не откроется, перезагрузите компьютер и попробуйте ещё раз.",
+            "Подробности",
+        )
+    } else {
+        (
+            "Freely could not open.",
+            "Open Freely again. If it still does not open, restart your PC and try once more.",
+            "Details",
+        )
+    };
+    format!("{summary}\n\n{next}\n\n{details}: {error:#}")
 }
 
 fn run_direct_smoke(output: PathBuf) -> Result<()> {
@@ -149,5 +181,25 @@ fn headless_privacy_command(
             display_share_owner::report_reply(reply)
         }
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::startup_error_text;
+
+    #[test]
+    fn startup_failure_says_what_to_do_and_keeps_the_detail() {
+        let error = anyhow::anyhow!("panel start timed out").context("starting the panel");
+        for russian in [false, true] {
+            let text = startup_error_text(russian, &error);
+            let mut paragraphs = text.split("\n\n");
+            let summary = paragraphs.next().unwrap();
+            assert!(summary.contains("Freely"));
+            assert!(paragraphs.next().is_some_and(|next| !next.is_empty()));
+            assert!(text.ends_with("starting the panel: panel start timed out"));
+        }
+        assert!(startup_error_text(true, &error).starts_with("Не удалось открыть Freely."));
+        assert!(startup_error_text(false, &error).starts_with("Freely could not open."));
     }
 }

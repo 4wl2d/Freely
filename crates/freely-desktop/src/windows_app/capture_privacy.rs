@@ -55,7 +55,12 @@ impl SetupWindow {
 
     pub(super) fn toggle_privacy(&mut self, cx: &mut Context<Self>) {
         if !self.display_ui_hidden() {
-            self.capture_privacy.request(!self.privacy_status().enabled);
+            let enabled = !self.privacy_status().enabled;
+            self.capture_privacy.request(enabled);
+            let desktop = self.desktop.as_mut().filter(|_| enabled);
+            if let Some(live) = desktop.and_then(|desktop| desktop.meeting.as_mut()) {
+                live.view.capture_note_read = false;
+            }
             cx.notify();
         }
     }

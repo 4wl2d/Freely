@@ -7,7 +7,8 @@ use crate::host::settings::{save_meeting_preparation, CONNECTION_SETTINGS_UNCONF
 use crate::host::{DisplayShare, Event, Helper, Host, PlanOwnerProcess, Role};
 use freely_mac_host::plan_owner::Scope as PlanScope;
 use freely_mac_host::protocol::{
-    MeetingLanguage, MeetingStart, MeetingStartId, SessionInitialization, SessionStatus,
+    MeetingLanguage, MeetingStart, MeetingStartId, SessionCommand, SessionInitialization,
+    SessionStatus,
 };
 use freely_storage::CloudSpeechSettings;
 use std::io;
@@ -21,6 +22,8 @@ const PLAN_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub(in crate::host) struct PendingStart {
     pub(super) request_id: Option<MeetingStartId>,
     pub(super) initialization: Box<SessionInitialization>,
+    /// The latest Ask or quick action made before the meeting had a process.
+    pub(super) waiting_request: Option<SessionCommand>,
 }
 
 impl Host {
@@ -135,6 +138,7 @@ impl Host {
                 context: start.context,
                 ..Default::default()
             }),
+            waiting_request: None,
         });
         if let Some(panel) = &mut self.panel {
             panel.ended_session_pid = None;
@@ -203,11 +207,7 @@ impl Host {
         match launched {
             Ok(Some(process)) => {
                 self.session_exit = None;
-                let pending = self.pending_start.take().expect("start checked above");
-                self.session_snapshot = empty_snapshot(SessionStatus::Preparing);
-                self.session_snapshot.transcription_only =
-                    pending.initialization.transcription_only;
-                self.session = Some(Session::new(process, pending));
+                self.adopt_session(process);
                 if uses_plan
                     && self
                         .plan_owner
@@ -232,10 +232,129 @@ impl Host {
         self.session_changed = true;
     }
 
+    /// The start now has its meeting process. A question asked before that
+    /// moves on with it, and the panel opens where the answer will be.
+    fn adopt_session(&mut self, process: Helper<SessionCommand>) {
+        let pending = self.pending_start.take().expect("a start is pending");
+        let transcription_only = pending.initialization.transcription_only;
+        let asked = match &pending.waiting_request {
+            Some(SessionCommand::Ask { question }) => Some(Some(question.clone())),
+            Some(_) => Some(None),
+            None => None,
+        };
+        self.session_snapshot = empty_snapshot(SessionStatus::Preparing);
+        self.session_snapshot.transcription_only = transcription_only;
+        self.session = Some(Session::new(process, pending));
+        if let Some(asked) = asked.filter(|_| !transcription_only) {
+            self.open_answer(asked);
+        }
+    }
+
     fn fail_start(&mut self, error: String) {
         self.pending_start = None;
         self.session_snapshot.status = SessionStatus::Failed;
         self.session_snapshot.error = Some(error);
         self.session_changed = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::test_support::fixture_host;
+    use crate::host::tests::visible_panel;
+    use freely_mac_host::protocol::{
+        MeetingQuickAction, PanelCommand, Route, SessionEvent, SessionSnapshot, ShellAction,
+    };
+
+    fn snapshot(status: SessionStatus) -> SessionEvent {
+        SessionEvent::Snapshot(Box::new(SessionSnapshot {
+            status,
+            ..Default::default()
+        }))
+    }
+
+    #[test]
+    fn a_question_asked_before_the_meeting_has_a_process_is_answered_by_that_meeting() {
+        let (mut host, _directory) = fixture_host();
+        let (_pid, panel) = visible_panel(&mut host);
+        host.pending_start = Some(PendingStart::default());
+        host.panel_snapshot.route = Route::Transcript;
+        panel.try_iter().for_each(drop);
+        // Another settings helper or a ChatGPT Plan check may hold the start
+        // for seconds. The page that shows its progress stays meanwhile.
+        host.action(ShellAction::QuickAction {
+            action: MeetingQuickAction::Hint,
+        });
+        host.action(ShellAction::Ask {
+            question: "What is the budget?".into(),
+        });
+        assert!(host.start_pending());
+        assert!(host.desired_visible);
+        assert_eq!(host.panel_snapshot.route, Route::Transcript);
+        assert!(!host.panel_actions.show_answer);
+
+        let (process, session) = Helper::fixture();
+        let pid = process.pid();
+        host.adopt_session(process);
+        assert_eq!(host.panel_snapshot.route, Route::Answer);
+        assert!(host.panel_actions.show_answer);
+        host.session_changed = true;
+        host.reconcile().unwrap();
+        assert!(panel.try_iter().any(|command| matches!(
+            command,
+            PanelCommand::ShowAnswer { asked: Some(question) } if question == "What is the budget?"
+        )));
+        assert!(matches!(
+            session.try_recv(),
+            Ok(SessionCommand::Initialize(_))
+        ));
+        assert!(session.try_recv().is_err());
+        host.session_event(pid, snapshot(SessionStatus::Running));
+        host.reconcile().unwrap();
+        assert!(matches!(
+            session.try_recv(),
+            Ok(SessionCommand::Ask { question }) if question == "What is the budget?"
+        ));
+        assert!(session.try_recv().is_err());
+        assert_eq!(host.session_snapshot.refusal_revision, 0);
+    }
+
+    #[test]
+    fn a_question_leaves_with_a_cancelled_start_and_a_transcription_refuses_it() {
+        let ask = || ShellAction::Ask {
+            question: "What is the budget?".into(),
+        };
+        let (mut host, _directory) = fixture_host();
+        let (_pid, _panel) = visible_panel(&mut host);
+        host.pending_start = Some(PendingStart::default());
+        host.action(ask());
+        host.end();
+        assert!(!host.start_pending());
+
+        // The next meeting only transcribes. It never opens an empty Answer,
+        // and it refuses a question instead of keeping it.
+        let mut start = PendingStart::default();
+        start.initialization.transcription_only = true;
+        assert!(start.waiting_request.is_none());
+        host.pending_start = Some(start);
+        host.panel_snapshot.route = Route::Transcript;
+        host.action(ask());
+        let (process, session) = Helper::fixture();
+        let pid = process.pid();
+        host.adopt_session(process);
+        assert_eq!(host.panel_snapshot.route, Route::Transcript);
+        assert!(!host.panel_actions.show_answer);
+        host.reconcile().unwrap();
+        let SessionEvent::Snapshot(mut running) = snapshot(SessionStatus::Running) else {
+            unreachable!()
+        };
+        running.transcription_only = true;
+        host.session_event(pid, SessionEvent::Snapshot(running));
+        host.reconcile().unwrap();
+        assert!(session
+            .try_iter()
+            .all(|command| !matches!(command, SessionCommand::Ask { .. })));
+        assert_eq!(host.session_snapshot.refusal_revision, 1);
     }
 }

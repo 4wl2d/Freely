@@ -1,18 +1,24 @@
 //! GPUI editor state. Offsets here are UTF-8 byte indices. `input` adapts
 //! keyboard and UTF-16 input, `layout` owns hit testing and paint, and only
 //! the meeting question attaches a native Text Services Framework document.
+mod history;
 mod input;
 mod layout;
 mod tsf;
 
 use super::contrast::Palette;
 use super::meeting_context::MAX_CONTEXT_FIELD_BYTES;
+use freely_core::AudioSource;
+use freely_desktop::backdrop::Backdrop;
+use freely_desktop::kit::BorderTint;
+use freely_desktop::theme::{radius, space, Theme};
 use freely_llm::AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES;
 use freely_storage::MeetingContextPreset;
 use gpui::{
     div, prelude::*, px, rgb, Context, CursorStyle, EventEmitter, FocusHandle, MouseButton, Pixels,
     ScrollWheelEvent, Subscription, Window, WindowAppearance,
 };
+use history::{difference, History};
 use input::utf8_range;
 use layout::{FieldLayout, FieldText};
 use std::ops::Range;
@@ -26,6 +32,7 @@ enum FieldKind {
     Question,
     Instructions,
     Profile,
+    ProfileName,
     MeetingNotes,
     PinnedFacts,
     Secret,
@@ -38,19 +45,39 @@ const MAX_SECRET_BYTES: usize = 5 * 512;
 pub(super) const MAX_QUESTION_BYTES: usize = 8 * 1024;
 
 impl FieldKind {
-    fn fits(self, text: &str, retained: usize) -> bool {
-        let limit: usize = match self {
+    /// The most the field keeps, in UTF-8 bytes.
+    fn limit(self) -> usize {
+        match self {
             Self::Endpoint => 1024,
             Self::SpeechEndpoint => 2048,
             Self::Question => MAX_QUESTION_BYTES,
             Self::Instructions => MeetingContextPreset::MAX_INSTRUCTIONS_BYTES,
             Self::Profile => freely_storage::MAXIMUM_IMPORT_BYTES,
+            Self::ProfileName => freely_desktop::profiles::Field::Name.limit(),
             Self::MeetingNotes | Self::PinnedFacts => MAX_CONTEXT_FIELD_BYTES,
             Self::Secret => MAX_SECRET_BYTES,
             Self::AwsIamCredentials => AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES,
-            Self::Answer => return false,
-        };
-        if text.len() > limit.saturating_sub(retained) {
+            Self::Answer => 0,
+        }
+    }
+
+    /// How many characters of `text` are too many beside `retained` bytes. A
+    /// person hears of it where they write, never for a key.
+    fn too_many(self, text: &str, retained: usize) -> Option<usize> {
+        let over = (retained + text.len()).checked_sub(self.limit())?;
+        let told = matches!(
+            self,
+            Self::Instructions
+                | Self::Profile
+                | Self::ProfileName
+                | Self::MeetingNotes
+                | Self::PinnedFacts
+        );
+        (told && over > 0).then(|| (over * text.chars().count()).div_ceil(text.len()))
+    }
+
+    fn fits(self, text: &str, retained: usize) -> bool {
+        if self == Self::Answer || text.len() > self.limit().saturating_sub(retained) {
             return false;
         }
         match self {
@@ -74,6 +101,12 @@ impl FieldKind {
                 | Self::PinnedFacts
                 | Self::Answer
         )
+    }
+
+    /// Only the words. The meeting's page draws the field around a question,
+    /// and an excerpt lies straight on the page.
+    fn bare(self) -> bool {
+        matches!(self, Self::Question | Self::Answer)
     }
 
     fn scrollable(self) -> bool {
@@ -130,15 +163,34 @@ pub(super) struct TextField {
     focus: FocusHandle,
     anchor: usize,
     caret: usize,
+    /// The caret stands at the start of a line and not at the end of the one
+    /// above, which is the same place in a text that wraps.
+    leads: Option<usize>,
     marked: Option<MarkedText>,
+    history: History,
+    /// The text and its selection before a Text Services composition.
+    composed_over: Option<(String, [usize; 2])>,
     layout: Option<Rc<FieldLayout>>,
     scroll: Pixels,
     dragging: bool,
     reveal_caret: bool,
+    /// The page moves until this field is in sight.
+    reveal_field: bool,
     tsf: Option<tsf::Document>,
     tsf_underline: Option<Range<usize>>,
     tsf_focus: Option<[Subscription; 3]>,
     tsf_unavailable: bool,
+    /// Takes the height its place gives it.
+    fills: bool,
+    /// The next frame gives this field the keyboard.
+    wants_focus: bool,
+    /// How much longer the last text was than the room for it. It was not
+    /// taken, and the page around the field says so.
+    refused: Option<usize>,
+    /// An excerpt shows its last lines.
+    at_end: bool,
+    /// The speakers in an excerpt of the transcript.
+    names: Vec<(Range<usize>, AudioSource)>,
 }
 
 impl EventEmitter<SubmitQuestion> for TextField {}
@@ -184,6 +236,14 @@ impl TextField {
         field
     }
 
+    pub(super) fn profile_name(value: &str, cx: &mut Context<Self>) -> Self {
+        let mut field = Self::new(FieldKind::ProfileName, String::new(), cx);
+        field.value = value.to_owned();
+        field.caret = field.value.len();
+        field.anchor = field.caret;
+        field
+    }
+
     pub(super) fn meeting_notes(cx: &mut Context<Self>) -> Self {
         Self::new(FieldKind::MeetingNotes, String::new(), cx)
     }
@@ -204,30 +264,21 @@ impl TextField {
         Self::new(FieldKind::AwsIamCredentials, String::new(), cx)
     }
 
-    pub(super) fn answer(value: &str, cx: &mut Context<Self>) -> Self {
-        let mut field = Self::new(FieldKind::Answer, String::new(), cx);
-        field.value = value.to_owned();
-        field
-    }
-
-    pub(super) fn update_answer(
-        &mut self,
-        value: &str,
-        same_identity: bool,
+    /// Words to select in, which opens with the byte `at` in sight. `names`
+    /// are the speakers in it.
+    pub(super) fn excerpt(
+        value: String,
+        at: usize,
+        names: Vec<(Range<usize>, AudioSource)>,
         cx: &mut Context<Self>,
-    ) {
-        if self.kind != FieldKind::Answer {
-            return;
-        }
-        if let Some(suffix) = answer_suffix(&self.value, value, same_identity) {
-            if !suffix.is_empty() {
-                self.value.push_str(suffix);
-                cx.notify();
-            }
-            return;
-        }
-        self.value = value.to_owned();
-        self.reset_view(cx);
+    ) -> Self {
+        let mut field = Self::new(FieldKind::Answer, String::new(), cx);
+        field.value = value;
+        field.names = names;
+        field.caret = at;
+        field.anchor = at;
+        field.reveal_caret = true;
+        field
     }
 
     fn new(kind: FieldKind, value: String, cx: &mut Context<Self>) -> Self {
@@ -242,16 +293,53 @@ impl TextField {
             anchor: value.len(),
             value,
             focus: cx.focus_handle().tab_stop(true),
+            leads: None,
             marked: None,
+            history: History::default(),
+            composed_over: None,
             layout: None,
             scroll: px(0.),
             dragging: false,
             reveal_caret: false,
+            reveal_field: false,
             tsf: None,
             tsf_underline: None,
             tsf_focus: None,
             tsf_unavailable: false,
+            fills: false,
+            wants_focus: false,
+            refused: None,
+            at_end: false,
+            names: Vec::new(),
         }
+    }
+
+    /// How many characters were too many in the last text that did not go
+    /// in, until the next one that does.
+    pub(super) fn refused(&self) -> Option<usize> {
+        self.refused
+    }
+
+    /// The same with everything in it selected, so typing replaces it.
+    pub(super) fn request_replacement(&mut self, cx: &mut Context<Self>) {
+        self.anchor = 0;
+        self.caret = self.value.len();
+        self.request_focus(cx);
+    }
+
+    /// Gives this field the keyboard as soon as it is drawn: the page opened
+    /// for it, or it is the one that can fix a problem.
+    pub(super) fn request_focus(&mut self, cx: &mut Context<Self>) {
+        self.wants_focus = true;
+        self.reveal_field = true;
+        cx.notify();
+    }
+
+    /// The field takes the height its place gives it, and never less than two
+    /// lines.
+    pub(super) fn filling(mut self) -> Self {
+        self.fills = true;
+        self
     }
 
     pub(super) fn value(&self) -> &str {
@@ -294,6 +382,15 @@ impl TextField {
         }
     }
 
+    /// Puts `text` in the place of everything here, as a step that can be
+    /// taken back: the person asked for it, and what they wrote is gone.
+    pub(super) fn write_over(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.edit(0..self.value.len(), text) {
+            [self.anchor, self.caret] = [0, 0];
+            self.changed(cx);
+        }
+    }
+
     fn reset_view(&mut self, cx: &mut Context<Self>) {
         self.caret = if self.kind.scrollable() {
             0
@@ -302,9 +399,12 @@ impl TextField {
         };
         self.anchor = self.caret;
         self.marked = None;
+        self.history = History::default();
+        self.composed_over = None;
         self.tsf_underline = None;
         self.layout = None;
         self.scroll = px(0.);
+        self.refused = None;
         self.dragging = false;
         self.reveal_caret = false;
         self.changed(cx);
@@ -327,11 +427,24 @@ impl TextField {
     }
 
     fn accept_tsf_snapshot(&mut self, snapshot: tsf::Snapshot, cx: &mut Context<Self>) {
-        self.value = snapshot.text;
+        let old = std::mem::replace(&mut self.value, snapshot.text);
+        let selection = [self.anchor, self.caret];
         self.anchor = snapshot.anchor;
         self.caret = snapshot.caret;
         self.tsf_underline = snapshot.underlined;
         self.layout = None;
+        match self.composing() {
+            true if self.composed_over.is_none() && old != self.value => {
+                self.composed_over = Some((old, selection));
+            }
+            true => {}
+            false if self.composed_over.is_some() => self.settle(),
+            // The touch keyboard, for one, writes without composing.
+            false => {
+                let (at, removed, added) = difference(&old, &self.value);
+                self.history.note(at, removed, added, selection);
+            }
+        }
         cx.notify();
     }
 
@@ -373,12 +486,11 @@ impl TextField {
     }
 }
 
-fn answer_suffix<'a>(current: &str, next: &'a str, same_identity: bool) -> Option<&'a str> {
-    same_identity.then(|| next.strip_prefix(current)).flatten()
-}
-
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.wants_focus) {
+            self.focus.focus(window);
+        }
         if self.kind == FieldKind::Question {
             if self.tsf_focus.is_none() {
                 self.tsf_focus = Some([
@@ -401,10 +513,15 @@ impl Render for TextField {
             }
         }
         let contrast = Palette::current(cx);
-        let border = match (contrast, window.appearance()) {
-            (Some(colors), _) => colors.text,
-            (None, WindowAppearance::Dark | WindowAppearance::VibrantDark) => 0x666d79,
-            _ => 0x667386,
+        let dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        // The accent edge every field has while it is written in. A contrast
+        // theme shows it with the system's own highlight.
+        let focus = match contrast {
+            Some(colors) => colors.theme_palette().focus,
+            None => freely_desktop::theme::Palette::for_appearance(dark, false).accent_fill,
         };
         div()
             .id(match self.kind {
@@ -413,6 +530,7 @@ impl Render for TextField {
                 FieldKind::Question => "meeting-question",
                 FieldKind::Instructions => "meeting-context-instructions",
                 FieldKind::Profile => "custom-profile-field",
+                FieldKind::ProfileName => "custom-profile-name",
                 FieldKind::MeetingNotes => "meeting-context-notes",
                 FieldKind::PinnedFacts => "meeting-context-pinned-facts",
                 FieldKind::Secret => "cloud-answer-key",
@@ -421,16 +539,48 @@ impl Render for TextField {
             })
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
-            .border_1()
-            .border_color(rgb(border))
-            .when_some(contrast, |field, colors| field.bg(rgb(colors.background)))
-            .focus(move |style| match contrast {
-                Some(_) => style.border_2(),
-                None => style.border_color(rgb(0x4585dc)),
+            .when(!self.kind.bare(), |field| {
+                // One line is a control like the buttons around it. A place
+                // for more is a sheet.
+                let corner = match self.kind.multiline() {
+                    true => radius::SHEET,
+                    false => radius::CONTROL,
+                };
+                let field = field.border_1().py_1();
+                let field = match contrast {
+                    Some(colors) => field
+                        .rounded_md()
+                        .px_2()
+                        .bg(rgb(colors.background))
+                        .border_tint(rgb(colors.text)),
+                    None => {
+                        let theme = Theme::new(dark, false, 1., false, false);
+                        // The waiting sun's glow is a see-through layer
+                        // already, and a second one over it would turn grey.
+                        // So a field is opaque.
+                        let paper = Theme {
+                            backdrop: Backdrop::new(theme.palette.canvas, 0.),
+                            ..theme
+                        };
+                        field
+                            .rounded(px(corner))
+                            .px(px(space::L))
+                            .bg(paper.field_fill())
+                            .border_tint(paper.field_edge())
+                    }
+                };
+                field.focus(move |style| match contrast {
+                    Some(_) => style.border_2().border_color(rgb(focus)),
+                    None => style.border_color(rgb(focus)),
+                })
             })
-            .rounded_md()
-            .px_2()
-            .py_1()
+            .when(self.kind == FieldKind::Answer, |field| {
+                field.flex_1().min_h_0().flex().flex_col()
+            })
+            // Words that scroll keep clear of the round corners.
+            .when(self.fills, |field| {
+                field.flex_1().min_h_0().flex().flex_col().py(px(space::S))
+            })
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(
                 MouseButton::Left,
@@ -440,10 +590,7 @@ impl Render for TextField {
                         field.close_tsf(cx);
                         return;
                     }
-                    field.caret = field.index_at(event.position);
-                    if !event.modifiers.shift {
-                        field.anchor = field.caret;
-                    }
+                    field.go_to_position(event.position, event.modifiers.shift);
                     field.dragging = true;
                     field.reveal_caret = field.kind.scrollable();
                     field.changed(cx);
@@ -451,7 +598,7 @@ impl Render for TextField {
             )
             .on_mouse_move(cx.listener(|field, event: &gpui::MouseMoveEvent, _, cx| {
                 if field.dragging && event.pressed_button == Some(MouseButton::Left) {
-                    field.caret = field.index_at(event.position);
+                    field.go_to_position(event.position, true);
                     field.reveal_caret = field.kind.scrollable();
                     field.changed(cx);
                 }
@@ -469,6 +616,7 @@ impl Render for TextField {
                     let offset = (field.scroll - dy).clamp(px(0.), layout.max_scroll());
                     if field.scroll != offset {
                         field.scroll = offset;
+                        field.at_end = false;
                         field.reveal_caret = false;
                         cx.stop_propagation();
                         cx.notify();
@@ -501,10 +649,26 @@ mod tests {
         );
         assert!(!FieldKind::Question.fits("No\0controls", 0));
         assert!(!FieldKind::Question.fits("12", 8191));
+        assert!(FieldKind::ProfileName.fits("Созвоны", 0));
+        assert!(!FieldKind::ProfileName.fits("Созвоны\n", 0));
+        assert!(!FieldKind::ProfileName.fits("я", 119));
         for field in [FieldKind::MeetingNotes, FieldKind::PinnedFacts] {
             assert!(field.fits("Первая строка\nВторая строка", 0));
             assert!(!field.fits("я", MAX_CONTEXT_FIELD_BYTES - 1));
         }
+    }
+
+    #[test]
+    fn a_text_that_does_not_fit_is_counted_where_people_write_but_never_a_key() {
+        let notes = FieldKind::MeetingNotes;
+        assert_eq!(notes.too_many("abc", 0), None);
+        assert_eq!(notes.too_many("abc", MAX_CONTEXT_FIELD_BYTES - 3), None);
+        assert_eq!(notes.too_many("abc", MAX_CONTEXT_FIELD_BYTES - 1), Some(2));
+        // Two bytes are one Cyrillic letter.
+        assert_eq!(notes.too_many("яяя", MAX_CONTEXT_FIELD_BYTES - 2), Some(2));
+        let key = "k".repeat(MAX_SECRET_BYTES + 1);
+        assert!(!FieldKind::Secret.fits(&key, 0));
+        assert_eq!(FieldKind::Secret.too_many(&key, 0), None);
     }
 
     #[test]
@@ -579,14 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn answer_updates_keep_selection_only_for_the_same_append_only_stream() {
-        assert_eq!(
-            answer_suffix("Ответ", "Ответ готов.", true),
-            Some(" готов.")
-        );
-        assert_eq!(answer_suffix("Ответ", "Ответ", false), None);
-        assert_eq!(answer_suffix("Ответ", "От", true), None);
-        assert_eq!(answer_suffix("Ответ", "Новый ответ", true), None);
+    fn an_excerpt_is_read_and_never_typed_into() {
         assert!(!FieldKind::Answer.fits("replacement", 0));
     }
 }

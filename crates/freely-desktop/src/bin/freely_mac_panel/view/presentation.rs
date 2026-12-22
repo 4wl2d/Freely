@@ -1,10 +1,18 @@
-use super::{sharing_control as control, sharing_text, AccessibilityFrame, PanelView, Target};
+//! Presentation has two parts. Its page chooses a window and opens only on
+//! request. The bar under the answer follows the shared output and stays
+//! after the page closes, so showing an answer and stopping never block the
+//! answer tools.
+mod bar;
+mod page;
+
+pub(super) use bar::{others, render as bar, transcript_note};
+pub(super) use page::render;
+
 use crate::view::text;
 use freely_mac_host::protocol::{
     MeetingLanguage, PresentationAction, PresentationData, PresentationFailure, PresentationPhase,
     PresentationReply, PresentationRequest, PresentationSource, PresentationStatus,
 };
-use gpui::{div, prelude::*, rgb, Context, Div, Stateful};
 
 #[derive(Clone, PartialEq)]
 pub enum Action {
@@ -12,6 +20,8 @@ pub enum Action {
     Close,
     Refresh,
     RequestPermission,
+    /// Opens Privacy & Security at Screen Recording. Handled by the runtime.
+    OpenPrivacySettings,
     Select(String),
     Start(String),
     Stop,
@@ -20,12 +30,16 @@ pub enum Action {
         answer_id: String,
     },
     ClearAnswer,
+    DismissError,
 }
 
 #[derive(Default)]
 pub(crate) struct PresentationPicker {
     next_request: u64,
+    /// The controller for this meeting's output. It outlives the sheet.
     state: Option<Picker>,
+    /// The page is showing.
+    open: bool,
 }
 
 struct Picker {
@@ -34,6 +48,8 @@ struct Picker {
     selected: Option<String>,
     pending: Option<(u64, Pending)>,
     error: Option<PresentationFailure>,
+    /// What failed, and what others saw then.
+    failed: Option<(Pending, PresentationStatus)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,6 +63,30 @@ enum Pending {
 }
 
 impl Picker {
+    fn new(session_id: String) -> Self {
+        Self {
+            session_id,
+            sources: Vec::new(),
+            selected: None,
+            pending: None,
+            error: None,
+            failed: None,
+        }
+    }
+
+    /// Whether an error speaks of something that is over: another answer is
+    /// on screen, or others see something else. A start that failed is news
+    /// until it is closed or a start succeeds.
+    fn outlived(&self, now: &PresentationStatus) -> bool {
+        self.failed.as_ref().is_some_and(|(what, then)| {
+            if *what == Pending::Start {
+                return now.phase == PresentationPhase::Live;
+            }
+            then.phase != now.phase
+                || (self.error == Some(PresentationFailure::Stale) && then != now)
+        })
+    }
+
     fn pending(&self) -> Option<Pending> {
         self.pending.map(|(_, pending)| pending)
     }
@@ -78,19 +118,55 @@ fn can_pick_source(status: &PresentationStatus) -> bool {
 
 impl PresentationPicker {
     pub(crate) fn is_open(&self) -> bool {
-        self.state.is_some()
+        self.open && self.state.is_some()
     }
 
+    /// Close the page. The window list and a pending permission request
+    /// belong to it; a live output keeps its controller.
     pub(crate) fn close(&mut self) {
-        self.state = None;
+        self.open = false;
+        if let Some(picker) = &mut self.state {
+            picker.sources.clear();
+            picker.selected = None;
+            picker.error = None;
+            if matches!(
+                picker.pending(),
+                Some(Pending::Sources | Pending::Permission)
+            ) {
+                picker.pending = None;
+            }
+        }
     }
 
     pub(crate) fn update_session(&mut self, status: Option<&PresentationStatus>) {
         if self.state.as_ref().is_some_and(|picker| {
             status.map(|status| status.session_id.as_str()) != Some(picker.session_id.as_str())
         }) {
-            self.close();
+            self.state = None;
+            self.open = false;
         }
+        if let (Some(picker), Some(status)) = (&mut self.state, status) {
+            if picker.outlived(status) {
+                picker.error = None;
+                picker.failed = None;
+            }
+        }
+    }
+
+    fn controller(&self, status: &PresentationStatus) -> Option<&Picker> {
+        self.state
+            .as_ref()
+            .filter(|picker| picker.session_id == status.session_id)
+    }
+
+    /// Stop is offered while an output exists, even with the sheet closed.
+    pub(crate) fn can_stop(&self, status: Option<&PresentationStatus>) -> bool {
+        status.is_some_and(|status| {
+            self.controller(status)
+                .map_or(status.phase != PresentationPhase::Idle, |picker| {
+                    picker.can_stop(status)
+                })
+        })
     }
 
     fn request(
@@ -119,35 +195,47 @@ impl PresentationPicker {
             self.close();
             return None;
         }
+        if matches!(action, Action::DismissError) {
+            if let Some(picker) = &mut self.state {
+                picker.error = None;
+            }
+            return None;
+        }
         let status = status?;
-        if matches!(action, Action::Open) && self.state.is_none() {
-            self.state = Some(Picker {
-                session_id: status.session_id.clone(),
-                sources: Vec::new(),
-                selected: None,
-                pending: None,
-                error: None,
-            });
+        if self.controller(status).is_none() {
+            self.state = Some(Picker::new(status.session_id.clone()));
+            self.open = false;
+        }
+        if matches!(action, Action::Open) {
+            if self.open {
+                return None;
+            }
+            self.open = true;
+            let picker = self.state.as_mut()?;
+            if picker.pending.is_some() {
+                return None;
+            }
             return self.request(PresentationAction::List, Pending::Sources);
         }
-        let picker = self
-            .state
-            .as_mut()
-            .filter(|picker| picker.session_id == status.session_id)?;
+        let open = self.open;
+        let picker = self.state.as_mut()?;
         let ready = picker.pending.is_none();
         match action {
-            Action::Refresh if ready => {
+            Action::Refresh if ready && open => {
                 picker.selected = None;
                 picker.sources.clear();
                 self.request(PresentationAction::List, Pending::Sources)
             }
             Action::RequestPermission
-                if ready && picker.error == Some(PresentationFailure::PermissionRequired) =>
+                if ready
+                    && open
+                    && picker.error == Some(PresentationFailure::PermissionRequired) =>
             {
                 self.request(PresentationAction::RequestPermission, Pending::Permission)
             }
             Action::Select(source_id)
                 if ready
+                    && open
                     && can_pick_source(status)
                     && picker
                         .sources
@@ -160,6 +248,7 @@ impl PresentationPicker {
             }
             Action::Start(source_id)
                 if ready
+                    && open
                     && can_pick_source(status)
                     && picker.selected.as_ref() == Some(&source_id) =>
             {
@@ -217,6 +306,7 @@ impl PresentationPicker {
                     picker.selected = None;
                 }
                 picker.error = Some(error);
+                picker.failed = status.map(|status| (pending, status.clone()));
             }
             (Pending::Sources, Ok(PresentationData::Sources(sources))) => {
                 picker.sources = sources
@@ -232,160 +322,112 @@ impl PresentationPicker {
             (
                 Pending::Start | Pending::Stop | Pending::Approve | Pending::Clear,
                 Ok(PresentationData::Accepted),
-            ) => {}
+            ) => {
+                // The sheet opened while this command was on its way, so it
+                // never listed the windows. List them now rather than say
+                // that none are open.
+                let list = self.open
+                    && picker.sources.is_empty()
+                    && picker.error.is_none()
+                    && status.is_some_and(can_pick_source);
+                if list {
+                    return self.request(PresentationAction::List, Pending::Sources);
+                }
+            }
             _ => picker.error = Some(PresentationFailure::Stale),
         }
         None
     }
 }
 
-pub(super) fn render(
-    presentation: &PresentationPicker,
-    status: &PresentationStatus,
-    capture_privacy: bool,
-    language: MeetingLanguage,
-    accessibility: Option<&AccessibilityFrame>,
-    cx: &Context<PanelView>,
-) -> Div {
-    let content = div().flex().flex_col().gap_2();
-    let Some(picker) = &presentation.state else {
-        return content;
-    };
+fn phase_label(phase: PresentationPhase, language: MeetingLanguage) -> &'static str {
     let tr = |english, russian| text(language, english, russian);
-    let pending = picker.pending();
-    let ready = pending.is_none();
-    let phase = match status.phase {
-        PresentationPhase::Idle => tr("Presentation is off", "Показ выключен"),
-        PresentationPhase::Starting => tr("Starting Presentation…", "Запускаем показ…"),
-        PresentationPhase::Live => tr("Presentation is live", "Показ работает"),
+    match phase {
+        PresentationPhase::Idle => tr("Presentation is off", "Презентация выключена"),
+        PresentationPhase::Starting => tr("Starting Presentation…", "Запускаем презентацию…"),
+        PresentationPhase::Live => tr("Presentation is on", "Презентация идёт"),
         PresentationPhase::Neutral => tr(
-            "Source unavailable · neutral screen",
-            "Источник недоступен · нейтральный экран",
+            "The window is gone. Others see an empty page.",
+            "Окно закрылось. Участники видят пустую страницу.",
         ),
-    };
+    }
+}
+
+/// What the output shows now, for VoiceOver.
+fn state_value(
+    picker: Option<&Picker>,
+    status: &PresentationStatus,
+    language: MeetingLanguage,
+) -> String {
+    let tr = |english, russian| text(language, english, russian);
     let selected = status.source.as_ref().or_else(|| {
+        let picker = picker?;
         picker
             .sources
             .iter()
             .find(|source| Some(&source.id) == picker.selected.as_ref())
     });
-    let mut source = selected.map_or_else(
+    let phase = phase_label(status.phase, language);
+    let mut value = selected.map_or_else(
         || phase.to_owned(),
-        |source| format!("{phase} · {} · {}", tr("Source", "Источник"), source.label),
+        |source| format!("{phase} · {} · {}", tr("Window", "Окно"), source.label),
     );
     if status.shows_answer {
-        source.push_str(tr(" · Answer layer is visible", " · Слой ответа виден"));
+        value.push_str(tr(" · Shows an answer", " · Показан ответ"));
     }
-    content
-        .child(sharing_text(accessibility, Target::PresentationState, "Freely Presentation", source))
-        .child(sharing_text(accessibility, Target::PresentationInstructions,
-            tr("Sharing instructions", "Как поделиться окном"), if capture_privacy {
-                tr("Privacy also applies to Freely Presentation. Participants may see a blank window. Check their view before presenting.",
-                   "Защита действует и на окно Freely Presentation. Участники могут видеть пустое окно. Проверьте показ перед началом.")
-            } else {
-                tr("Share only Freely Presentation in your meeting app. Your draft and settings stay in the main panel.",
-                   "В приложении для встречи делитесь только окном Freely Presentation. Черновик и настройки остаются в основной панели.")
-            }.to_owned()))
-        .child(
-            div().flex().flex_wrap().gap_2()
-                .when(picker.can_stop(status), |actions| actions.child(control(
-                    cx, accessibility, "presentation-stop", tr("Stop Presentation", "Остановить показ"), true, Action::Stop,
-                )))
-                .when(picker.can_clear(status), |actions| actions.child(control(
-                    cx, accessibility, "presentation-clear-answer", tr("Remove answer layer", "Убрать слой ответа"), false, Action::ClearAnswer,
-                )))
-                .when(ready && picker.error == Some(PresentationFailure::PermissionRequired), |actions| actions.child(control(
-                    cx, accessibility, "presentation-permission", tr("Request screen access", "Запросить доступ к экрану"), false, Action::RequestPermission,
-                )))
-                .when(ready && can_pick_source(status), |actions| actions.child(control(
-                    cx, accessibility, "presentation-refresh", tr("Refresh windows", "Обновить список окон"), false, Action::Refresh,
-                )))
-                .child(control(cx, accessibility, "presentation-close", tr("Close controls", "Закрыть настройки показа"), false, Action::Close)),
-        )
-        .when_some(pending, |content, pending| {
-            let message = match pending {
-                Pending::Sources => tr("Looking for windows…", "Ищем окна…"),
-                Pending::Permission => tr("Waiting for screen access…", "Ожидаем разрешение…"),
-                Pending::Start => tr("Starting…", "Запускаем…"),
-                Pending::Stop => tr("Stopping…", "Останавливаем…"),
-                Pending::Approve => tr("Adding the answer layer…", "Добавляем слой ответа…"),
-                Pending::Clear => tr("Removing the answer layer…", "Убираем слой ответа…"),
-            };
-            content.child(sharing_text(accessibility, Target::PresentationNotice,
-                "Freely Presentation", message.to_owned()))
-        })
-        .when_some(picker.error, |content, error| {
-            content.child(sharing_text(accessibility, Target::PresentationNotice,
-                "Freely Presentation", error_label(error, language).to_owned())
-                .text_color(rgb(crate::appearance::colors().danger)))
-        })
-        .when(ready && can_pick_source(status), |content| {
-            content
-                .child(tr("Choose an external window", "Выберите окно другого приложения"))
-                .when(picker.sources.is_empty() && picker.error.is_none(), |content| {
-                    content.child(sharing_text(accessibility, Target::PresentationNotice,
-                        "Freely Presentation", tr("No external windows available.", "Нет доступных окон других приложений.").to_owned()))
-                })
-                .children(picker.sources.iter().enumerate().map(|(index, source)| {
-                    let selected = picker.selected.as_ref() == Some(&source.id);
-                    div().flex().gap_2().child(control(
-                        cx, accessibility, format!("presentation-source-{index}"), source.label.clone(), selected,
-                        Action::Select(source.id.clone()),
-                    ).flex_1().min_w_0())
-                    .when(selected, |row| row.child(control(
-                        cx, accessibility, "presentation-start", tr("Start Presentation", "Начать показ"), true,
-                        Action::Start(source.id.clone()),
-                    ).flex_none()))
-                }))
-        })
+    value
 }
 
-pub(super) fn answer_control(
-    presentation: &PresentationPicker,
-    status: Option<&PresentationStatus>,
-    visible_answer_id: Option<&str>,
-    language: MeetingLanguage,
-    accessibility: Option<&AccessibilityFrame>,
-    cx: &Context<PanelView>,
-) -> Option<Stateful<Div>> {
-    let picker = presentation.state.as_ref()?;
-    let id = visible_answer_id.filter(|_| picker.pending.is_none())?;
-    Some(control(
-        cx,
-        accessibility,
-        "presentation-approve-answer",
-        text(
-            language,
-            "Show this answer in Presentation",
-            "Показать этот ответ в окне презентации",
-        ),
-        true,
-        Action::ApproveAnswer {
-            output_revision: status?.output_revision,
-            answer_id: id.to_owned(),
-        },
-    ))
+fn pending_label(pending: Pending, language: MeetingLanguage) -> &'static str {
+    let tr = |english, russian| text(language, english, russian);
+    match pending {
+        Pending::Sources => tr("Looking for windows…", "Ищем окна…"),
+        Pending::Permission => tr("Waiting for screen access…", "Ждём доступ к экрану…"),
+        Pending::Start => tr("Starting Presentation…", "Запускаем презентацию…"),
+        Pending::Stop => tr("Stopping Presentation…", "Останавливаем презентацию…"),
+        Pending::Approve => tr("Adding the answer…", "Добавляем ответ…"),
+        Pending::Clear => tr("Removing the answer…", "Убираем ответ…"),
+    }
+}
+
+/// The characters of one line of an answer beside a wide picture, and the
+/// room for it in quarters of a line, in the first size of the window that
+/// others see. Long answers are set in the smallest type.
+const OUTPUT_LINE_CHARS: usize = 40;
+const OUTPUT_QUARTERS: usize = 86;
+
+/// Whether others may see only the beginning of an answer. Errs toward
+/// saying so.
+fn overflows_output(answer: &str) -> bool {
+    let quarters = |line: &str| match line.trim().chars().count() {
+        0 => 2,
+        chars => 4 * chars.div_ceil(OUTPUT_LINE_CHARS) + 1,
+    };
+    answer.lines().map(quarters).sum::<usize>() > OUTPUT_QUARTERS
 }
 
 fn error_label(error: PresentationFailure, language: MeetingLanguage) -> &'static str {
     let tr = |english, russian| text(language, english, russian);
     match error {
-        PresentationFailure::Unavailable => tr("Presentation is unavailable.", "Показ недоступен."),
+        PresentationFailure::Unavailable => tr(
+            "Presentation didn't work this time. Try again.",
+            "Презентация не сработала. Попробуйте ещё раз.",
+        ),
         PresentationFailure::PermissionRequired => tr(
-            "Screen recording permission is required.",
-            "Требуется разрешение на запись экрана.",
+            "Freely needs access to your screen.",
+            "Freely нужен доступ к экрану.",
         ),
         PresentationFailure::SourceUnavailable => tr(
-            "The selected window is unavailable. Choose another window.",
-            "Выбранное окно недоступно. Выберите другое.",
+            "That window is gone. Choose another one.",
+            "Этого окна больше нет. Выберите другое.",
         ),
         PresentationFailure::Stale => tr(
-            "The window or answer changed. Review the current selection.",
-            "Окно или ответ изменились. Проверьте текущий выбор.",
+            "The window or the answer has changed. Check it and try again.",
+            "Окно или ответ изменились. Проверьте и повторите.",
         ),
         PresentationFailure::OutputFailed => tr(
-            "Could not open Freely Presentation.",
-            "Не удалось открыть Freely Presentation.",
+            "The Freely Presentation window didn't open. Try again.",
+            "Окно Freely Presentation не открылось. Попробуйте ещё раз.",
         ),
     }
 }
@@ -422,6 +464,77 @@ mod tests {
                 },
             ])),
         }
+    }
+
+    #[test]
+    fn a_start_that_fails_behind_a_closed_page_stays_until_it_is_seen() {
+        let idle = status(PresentationPhase::Idle);
+        let mut picker = PresentationPicker::default();
+        let list = picker.action(Action::Open, Some(&idle), None).unwrap();
+        picker.received(source_reply(&list), Some(&idle));
+        picker.action(Action::Select("window-3".into()), Some(&idle), None);
+        let start = picker
+            .action(Action::Start("window-3".into()), Some(&idle), None)
+            .unwrap();
+        picker.action(Action::Close, Some(&idle), None);
+        picker.received(
+            PresentationReply {
+                request_id: start.request_id,
+                session_id: start.session_id,
+                result: Err(PresentationFailure::OutputFailed),
+            },
+            Some(&status(PresentationPhase::Starting)),
+        );
+        let error = |picker: &PresentationPicker| picker.state.as_ref().unwrap().error;
+        picker.update_session(Some(&idle));
+        assert_eq!(error(&picker), Some(PresentationFailure::OutputFailed));
+        picker.action(Action::DismissError, Some(&idle), None);
+        assert_eq!(error(&picker), None);
+    }
+
+    #[test]
+    fn an_error_about_an_answer_ends_with_that_answer() {
+        let live = status(PresentationPhase::Live);
+        let mut picker = PresentationPicker::default();
+        let approve = Action::ApproveAnswer {
+            output_revision: 1,
+            answer_id: "reviewed".into(),
+        };
+        let fail = |picker: &mut PresentationPicker, failure| {
+            let request = picker
+                .action(approve.clone(), Some(&live), Some("reviewed"))
+                .unwrap();
+            let reply = PresentationReply {
+                request_id: request.request_id,
+                session_id: request.session_id,
+                result: Err(failure),
+            };
+            picker.received(reply, Some(&live));
+        };
+        let error = |picker: &PresentationPicker| picker.state.as_ref().unwrap().error;
+        fail(&mut picker, PresentationFailure::Stale);
+        picker.update_session(Some(&live));
+        assert_eq!(error(&picker), Some(PresentationFailure::Stale));
+        let next = PresentationStatus {
+            current_answer_id: Some("newer".into()),
+            ..live.clone()
+        };
+        picker.update_session(Some(&next));
+        assert_eq!(error(&picker), None);
+        // Any other error lasts as long as this output.
+        fail(&mut picker, PresentationFailure::Unavailable);
+        picker.update_session(Some(&next));
+        assert_eq!(error(&picker), Some(PresentationFailure::Unavailable));
+        picker.update_session(Some(&status(PresentationPhase::Idle)));
+        assert_eq!(error(&picker), None);
+    }
+
+    #[test]
+    fn long_answers_are_flagged_before_others_see_them() {
+        assert!(!overflows_output("Short answer."));
+        assert!(!overflows_output(&"word ".repeat(120)));
+        assert!(overflows_output(&"word ".repeat(200)));
+        assert!(overflows_output(&"a point\n".repeat(20)));
     }
 
     #[test]
@@ -513,5 +626,57 @@ mod tests {
         ));
         assert!(picker.action(Action::Close, Some(&status), None).is_none());
         assert!(!picker.is_open());
+    }
+
+    #[test]
+    fn closing_the_sheet_keeps_stop_and_the_answer_commands_for_a_live_output() {
+        let live = status(PresentationPhase::Live);
+        let mut picker = PresentationPicker::default();
+        // A panel that reopened during a live output can still stop it.
+        assert!(picker.can_stop(Some(&live)));
+        let request = picker.action(Action::Open, Some(&live), None).unwrap();
+        picker.received(source_reply(&request), Some(&live));
+        assert!(picker.action(Action::Close, Some(&live), None).is_none());
+        assert!(!picker.is_open());
+        // The window list belongs to the sheet.
+        picker.action(Action::Select("window-3".into()), Some(&live), None);
+        assert!(picker
+            .action(Action::Start("window-3".into()), Some(&live), None)
+            .is_none());
+        assert!(picker.action(Action::Refresh, Some(&live), None).is_none());
+        let approve = Action::ApproveAnswer {
+            output_revision: live.output_revision,
+            answer_id: "reviewed".into(),
+        };
+        assert!(matches!(
+            picker
+                .action(approve, Some(&live), Some("reviewed"))
+                .unwrap()
+                .action,
+            PresentationAction::ApproveAnswer { .. }
+        ));
+        assert!(!picker.can_stop(Some(&status(PresentationPhase::Idle))));
+        // Reopening lists the windows again once nothing is pending.
+        let mut fresh = PresentationPicker::default();
+        let stop = fresh.action(Action::Stop, Some(&live), None).unwrap();
+        assert!(matches!(stop.action, PresentationAction::Stop));
+        assert!(fresh.action(Action::Open, Some(&live), None).is_none());
+        assert!(fresh.is_open());
+        // Once the output stops, the open sheet lists the windows instead
+        // of saying that none are open.
+        let stopped = status(PresentationPhase::Idle);
+        let list = fresh
+            .received(
+                PresentationReply {
+                    request_id: stop.request_id,
+                    session_id: stop.session_id.clone(),
+                    result: Ok(PresentationData::Accepted),
+                },
+                Some(&stopped),
+            )
+            .expect("the open sheet lists the windows");
+        assert!(matches!(list.action, PresentationAction::List));
+        fresh.update_session(None);
+        assert!(!fresh.is_open() && !fresh.can_stop(None));
     }
 }

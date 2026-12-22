@@ -66,11 +66,11 @@ pub(super) async fn enable_privacy(
         &[
             "Privacy off",
             "Pause",
+            // The composer's one button. Ask takes its place for typed words.
             "Hint",
-            "Ask",
             "Actions · Ctrl+K",
             "Collapse",
-            "End…",
+            "End meeting…",
         ],
         cx,
     )
@@ -136,7 +136,7 @@ pub(super) async fn restore_and_exercise_panel(
             "Hint",
             "Actions · Ctrl+K",
             "Expand",
-            "End…",
+            "End meeting…",
         ],
         cx,
     )
@@ -144,9 +144,21 @@ pub(super) async fn restore_and_exercise_panel(
     keys(window, "ctrl-k c l a r i f y", cx)?;
     visible(panel, &["Clarify"], cx).await?;
     keys(window, "escape ctrl-k p r e f e r e n c e s enter", cx)?;
-    visible(panel, &["Close meeting preferences"], cx).await?;
-    keys(window, "escape ctrl-k e n d space m e e t i n g enter", cx)?;
-    visible(panel, &["Continue meeting"], cx).await?;
+    visible(panel, &["Back to the meeting"], cx).await?;
+    // The way back has the keyboard and leaves with the page. The panel
+    // takes it over, or Ctrl+K would reach nothing.
+    keys(
+        window,
+        "shift-tab escape ctrl-k e n d space m e e t i n g enter",
+        cx,
+    )?;
+    // The synthetic meeting has a transcript, so the primary keeps it, as on
+    // the Mac. Don't save turns the primary into End without saving.
+    visible(panel, &["Keep meeting running", "Save and end"], cx).await?;
+    panel.update(cx, |view, _, cx| {
+        view.choose_end_copy(crate::windows_app::meeting_layout::EndCopy::Nothing, cx)
+    })?;
+    visible(panel, &["Keep meeting running", "End without saving"], cx).await?;
     keys(window, "escape", cx)?;
     panel.update(cx, |view, _, cx| {
         view.desktop.as_mut().unwrap().settings.interface_language =

@@ -1,13 +1,17 @@
 //! Build a probe from the current editor values. Any key belongs only to
 //! this endpoint, project and provider. The probe can be reviewed before it runs.
-use super::{exact_locale, publication::publish_speech_selection, SpeechCheck, SpeechSetup};
+use super::{
+    exact_locale, publication::publish_speech_selection, Field, Problem, SpeechCheck, SpeechSetup,
+    SETTINGS_CHANGED,
+};
+use crate::windows_app::answer_setup::unused_key::UnusedKey;
 use crate::windows_app::SetupWindow;
 use freely_desktop::cloud_speech::{
     can_reuse_credential, cloud_speech_credential_store, normalize_aws_transcribe_credential,
     verify_azure_fast_credentials_with_key, verify_chunked_connection_with_synthetic_audio,
     verify_connection_with_credential,
 };
-use freely_llm::{validate_credential, CredentialStoreError};
+use freely_llm::validate_credential;
 use freely_storage::{
     valid_aws_transcribe_language, CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings,
     CompatibleSpeechEndpoint, DesktopSettings, DesktopSettingsStore, InterfaceLanguage,
@@ -49,7 +53,7 @@ impl SpeechProbe {
                 .compatible_endpoint
                 .as_ref()
                 .is_none_or(|endpoint| {
-                    editor.authentication == Some(endpoint.authentication)
+                    editor.authentication == endpoint.authentication
                         && CompatibleSpeechEndpoint::new(
                             editor.endpoint.read(cx).value(),
                             endpoint.authentication,
@@ -64,13 +68,18 @@ impl SpeechProbe {
         editor: &mut SpeechSetup,
         saved: &DesktopSettings,
         cx: &mut Context<SetupWindow>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Problem> {
         let settings = read_settings(editor, saved.interface_language, cx)?;
+        // What was just typed replaces the key of an attempt that failed.
         let key = editor
             .key
             .update(cx, |field, cx| field.take_secret(cx))
-            .map(Zeroizing::new);
+            .map(Zeroizing::new)
+            .or_else(|| editor.entered_key.take());
         let credential = read_credential(key, saved, &settings, &mut editor.allow_saved_key)?;
+        if let ProbeCredential::Entered(key) = &credential {
+            editor.entered_key = Some(key.clone());
+        }
         let rechecking_saved = saved.cloud_speech.as_ref().is_some_and(|previous| {
             freely_desktop::cloud_speech::rechecks_saved_route(
                 previous,
@@ -104,7 +113,7 @@ impl SpeechProbe {
             .is_none_or(|language| current.preferences.audio.speech_language == language);
         anyhow::ensure!(
             current.cloud_speech == self.previous && same_language,
-            "The saved speech settings changed. Reopen the speech settings before sending a test."
+            SETTINGS_CHANGED
         );
         Ok(())
     }
@@ -113,7 +122,7 @@ impl SpeechProbe {
         self,
         store: &DesktopSettingsStore,
         current: &mut DesktopSettings,
-    ) -> anyhow::Result<Option<CredentialStoreError>> {
+    ) -> anyhow::Result<Option<UnusedKey>> {
         let language = self.verified_language().map(str::to_owned);
         let key = match self.credential {
             ProbeCredential::Entered(key) => Some(key),
@@ -181,10 +190,14 @@ fn read_settings(
     editor: &mut SpeechSetup,
     language: InterfaceLanguage,
     cx: &mut Context<SetupWindow>,
-) -> Result<CloudSpeechSettings, String> {
-    let localize = |english: &str, russian: &str| match language {
-        InterfaceLanguage::English => english.to_owned(),
-        InterfaceLanguage::Russian => russian.to_owned(),
+) -> Result<CloudSpeechSettings, Problem> {
+    let problem = |field: Field, english: &str, russian: &str| Problem {
+        field: Some(field),
+        words: match language {
+            InterfaceLanguage::English => english,
+            InterfaceLanguage::Russian => russian,
+        }
+        .to_owned(),
     };
     let model = editor.model.read(cx).value().to_owned();
     if model.is_empty()
@@ -192,16 +205,33 @@ fn read_settings(
         || model.trim() != model
         || model.chars().any(char::is_control)
     {
-        return Err(localize(
-            "Enter an exact transcription model ID.",
-            "Введите точный идентификатор модели распознавания.",
+        return Err(problem(
+            Field::Model,
+            "Enter an exact model ID.",
+            "Введите точный ID модели.",
         ));
     }
-    let invalid = || {
-        localize(
-            "Check the exact model ID, speech locale, region, and project when required.",
-            "Проверьте точный идентификатор модели, код языка, регион и, если требуется, проект.",
-        )
+    let invalid = || match editor.provider {
+        CloudSpeechProvider::GoogleCloudSpeech => problem(
+            Field::Locale,
+            "Check the speech language, the Google Cloud project and the model.",
+            "Проверьте язык речи, проект Google Cloud и модель.",
+        ),
+        CloudSpeechProvider::AzureFast => problem(
+            Field::Locale,
+            "Enter a speech language Azure supports, such as en-US.",
+            "Введите язык речи, который поддерживает Azure, например en-US.",
+        ),
+        CloudSpeechProvider::YandexSpeechKit => problem(
+            Field::Locale,
+            "Enter a speech language such as ru-RU, or auto, and the exact model ID.",
+            "Введите язык речи, например ru-RU или auto, и точный ID модели.",
+        ),
+        _ => problem(
+            Field::Model,
+            "Enter an exact model ID.",
+            "Введите точный ID модели.",
+        ),
     };
     let settings = if editor.provider == CloudSpeechProvider::AwsTranscribe {
         let CloudSpeechRegion::AwsTranscribe(region) = editor.region else {
@@ -209,9 +239,10 @@ fn read_settings(
         };
         let language = editor.speech_locale.read(cx).value();
         if !valid_aws_transcribe_language(language) {
-            return Err(localize(
+            return Err(problem(
+                Field::Locale,
                 "Enter an AWS speech language code, such as en-US.",
-                "Введите код языка речи AWS, например ru-RU.",
+                "Введите код языка речи AWS, например en-US.",
             ));
         }
         CloudSpeechSettings::new_aws(region, language.into(), model)
@@ -220,12 +251,12 @@ fn read_settings(
         match editor.region {
             CloudSpeechRegion::GoogleCloudSpeech(region) => {
                 let project = editor.google_project.read(cx).value();
-                if editor.observed_google_project != project {
-                    editor.observed_google_project = project.to_owned();
-                    editor.key.update(cx, |key, cx| key.set(String::new(), cx));
-                    return Err(localize(
-                        "The Google project changed. Re-enter its OAuth access token.",
-                        "Проект Google изменился. Заново введите токен доступа OAuth для этого проекта.",
+                if editor.observed[Field::Project as usize] != project {
+                    editor.text_changed(Field::Project, cx);
+                    return Err(problem(
+                        Field::Key,
+                        "The project changed. Enter its token again.",
+                        "Проект изменился. Введите его токен заново.",
                     ));
                 }
                 CloudSpeechSettings::new_google(region, project.into(), locale, model)
@@ -239,20 +270,20 @@ fn read_settings(
             _ => return Err(invalid()),
         }
     } else if editor.provider == CloudSpeechProvider::OpenAiCompatibleTranscription {
-        let authentication = editor.authentication.ok_or_else(invalid)?;
         let endpoint = editor.endpoint.read(cx).value();
-        if editor.observed_endpoint != endpoint {
-            editor.observed_endpoint = endpoint.to_owned();
-            editor.key.update(cx, |key, cx| key.set(String::new(), cx));
-            return Err(localize(
-                "The endpoint changed. Re-enter its API key if required.",
+        if editor.observed[Field::Endpoint as usize] != endpoint {
+            editor.text_changed(Field::Endpoint, cx);
+            return Err(problem(
+                Field::Endpoint,
+                "The address changed. Enter its API key again if it needs one.",
                 "Адрес изменился. Заново введите ключ API, если он нужен.",
             ));
         }
-        let endpoint = CompatibleSpeechEndpoint::new(endpoint, authentication).ok_or_else(|| {
-            localize(
-                "Enter the full HTTPS transcription URL, or an HTTP loopback address, ending in /audio/transcriptions.",
-                "Введите полный HTTPS-адрес распознавания или HTTP-адрес loopback с окончанием /audio/transcriptions.",
+        let endpoint = CompatibleSpeechEndpoint::new(endpoint, editor.authentication).ok_or_else(|| {
+            problem(
+                Field::Endpoint,
+                "Enter the full address, up to /audio/transcriptions. It starts with https://. On this PC, http:// works too.",
+                "Введите полный адрес до /audio/transcriptions. Он начинается с https://. На этом компьютере подойдёт и http://.",
             )
         })?;
         CloudSpeechSettings::new_openai_compatible(endpoint, model)
@@ -270,38 +301,47 @@ fn read_credential(
     saved: &DesktopSettings,
     settings: &CloudSpeechSettings,
     allow_saved_key: &mut bool,
-) -> Result<ProbeCredential, String> {
+) -> Result<ProbeCredential, Problem> {
     if !settings.requires_credential() {
         return Ok(ProbeCredential::NoAuth);
     }
-    let localize = |english: &str, russian: &str| match saved.interface_language {
-        InterfaceLanguage::English => english.to_owned(),
-        InterfaceLanguage::Russian => russian.to_owned(),
-    };
     let problem = || {
-        match settings.provider {
-            CloudSpeechProvider::AwsTranscribe => localize(
-                "Enter an IAM JSON object with accessKeyId and secretAccessKey. Include sessionToken for temporary credentials.",
-                "Введите объект IAM в JSON с полями accessKeyId и secretAccessKey. Для временных данных добавьте sessionToken.",
+        let (english, russian) = match settings.provider {
+            CloudSpeechProvider::AwsTranscribe => (
+                "Enter the access key JSON with accessKeyId and secretAccessKey. Include sessionToken for temporary credentials.",
+                "Введите JSON с полями accessKeyId и secretAccessKey. Для временных данных добавьте sessionToken.",
             ),
-            CloudSpeechProvider::GoogleCloudSpeech => localize(
-                "Enter the OAuth access token for this Google Cloud project.",
-                "Введите токен доступа OAuth для этого проекта Google Cloud.",
+            CloudSpeechProvider::GoogleCloudSpeech => (
+                "Enter a valid Google Cloud OAuth access token for the selected project.",
+                "Введите действующий токен OAuth Google Cloud для выбранного проекта.",
             ),
-            _ => localize(
-                "Enter the speech API key.",
-                "Введите ключ API распознавания.",
+            CloudSpeechProvider::AzureFast => (
+                "Enter the Speech resource key for the selected Azure region.",
+                "Введите ключ ресурса Speech для выбранного региона Azure.",
             ),
-    }
+            CloudSpeechProvider::YandexSpeechKit => (
+                "Enter the API key of a service account in the selected Yandex Cloud region.",
+                "Введите ключ API сервисного аккаунта выбранного региона Yandex Cloud.",
+            ),
+            _ => ("Enter the service's API key.", "Введите ключ API сервиса."),
+        };
+        Problem {
+            field: Some(Field::Key),
+            words: match saved.interface_language {
+                InterfaceLanguage::English => english,
+                InterfaceLanguage::Russian => russian,
+            }
+            .to_owned(),
+        }
     };
     if let Some(key) = key {
-        // take_secret emptied the field. The replacement belongs to this
-        // attempt only, even if validation, review or the request fails.
+        // take_secret emptied the field. The replacement stays the intent,
+        // even if validation, review or the request fails.
         *allow_saved_key = false;
         let value = if settings.provider == CloudSpeechProvider::AwsTranscribe {
             normalize_aws_transcribe_credential(&key).map_err(|_| problem())?
         } else {
-            let value = validate_credential(&key).map_err(|error| error.to_string())?;
+            let value = validate_credential(&key).map_err(|_| problem())?;
             Zeroizing::new(value.to_owned())
         };
         return Ok(ProbeCredential::Entered(value));
@@ -318,9 +358,10 @@ fn read_credential(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::windows_app::speech_setup::{ChunkedTestReview, Verification};
+    use crate::windows_app::speech_setup::{ChunkedTestReview, TestFile, Verification};
     use freely_desktop::cloud_speech::chunked_speech_details;
     use freely_storage::AzureSpeechRegion;
+    use uuid::Uuid;
 
     #[test]
     fn a_consumed_replacement_cannot_fall_back_to_the_saved_credential() {
@@ -337,7 +378,7 @@ mod tests {
             Ok(ProbeCredential::Saved(_))
         ));
         for replacement in ["first-replacement", "second-replacement"] {
-            // The failed request drops the one-shot key and leaves an empty editor.
+            // A refused key is dropped and leaves an empty editor.
             let key = Some(Zeroizing::new(replacement.to_owned()));
             assert!(matches!(
                 read_credential(key, &saved, &settings, &mut allow_saved),
@@ -430,54 +471,45 @@ mod tests {
         assert!(read_credential(None, &saved, &route(), &mut allow_saved).is_err());
     }
 
-    #[test]
-    fn cancel_at_either_azure_review_requires_the_replacement_again() {
-        let mut saved = DesktopSettings::default();
-        saved.cloud_speech = Some(azure_probe().settings);
-        for check in [SpeechCheck::AzureCredentials, SpeechCheck::Connection] {
-            let mut probe = azure_probe();
-            let mut allow_saved = true;
-            probe.credential = read_credential(
-                Some(Zeroizing::new("new-key".to_owned())),
-                &saved,
-                &probe.settings,
-                &mut allow_saved,
-            )
-            .unwrap();
-            let settings = probe.settings.clone();
-            let details = chunked_speech_details(&settings).unwrap();
-            let mut state = Verification::Review(Box::new(ChunkedTestReview {
-                details,
-                check,
-                probe,
-            }));
-            state.cancel_review();
-            assert!(matches!(state, Verification::Editing));
-            assert!(read_credential(None, &saved, &settings, &mut allow_saved).is_err());
-        }
+    fn review(probe: SpeechProbe) -> (Uuid, Verification) {
+        let id = Uuid::new_v4();
+        let test = TestFile {
+            id,
+            details: chunked_speech_details(&probe.settings).unwrap(),
+            settings: probe.settings.clone(),
+            language: None,
+        };
+        let review = Verification::Review(Box::new(ChunkedTestReview { test, probe }));
+        (id, review)
     }
 
     #[test]
-    fn reviewing_a_key_check_cannot_send_audio_and_an_audio_confirmation_is_single_use() {
-        let probe = azure_probe();
-        let details = chunked_speech_details(&probe.settings).unwrap();
-        let mut state = Verification::Review(Box::new(ChunkedTestReview {
-            details,
-            probe,
-            check: SpeechCheck::AzureCredentials,
-        }));
-        assert!(state.take_review(SpeechCheck::Connection).is_none());
-        let probe = state.take_review(SpeechCheck::AzureCredentials).unwrap();
-        assert!(state.take_review(SpeechCheck::AzureCredentials).is_none());
-        let details = chunked_speech_details(&probe.settings).unwrap();
-        state = Verification::Review(Box::new(ChunkedTestReview {
-            details,
-            probe,
-            check: SpeechCheck::Connection,
-        }));
-        assert!(state.take_review(SpeechCheck::AzureCredentials).is_none());
-        assert!(state.take_review(SpeechCheck::Connection).is_some());
-        assert!(state.take_review(SpeechCheck::Connection).is_none());
+    fn leaving_the_test_question_requires_the_replacement_again() {
+        let mut saved = DesktopSettings::default();
+        let mut probe = azure_probe();
+        saved.cloud_speech = Some(probe.settings.clone());
+        let mut allow_saved = true;
+        probe.credential = read_credential(
+            Some(Zeroizing::new("new-key".to_owned())),
+            &saved,
+            &probe.settings,
+            &mut allow_saved,
+        )
+        .unwrap();
+        let settings = probe.settings.clone();
+        drop(review(probe));
+        assert!(read_credential(None, &saved, &settings, &mut allow_saved).is_err());
+    }
+
+    #[test]
+    fn a_test_file_is_sent_once_and_only_by_the_page_that_described_it() {
+        let (shown, mut state) = review(azure_probe());
+        let (other, _) = review(azure_probe());
+        assert!(state.take_review(other).is_none());
+        assert!(matches!(state, Verification::Review(_)));
+        assert!(state.take_review(shown).is_some());
+        assert!(matches!(state, Verification::Editing));
+        assert!(state.take_review(shown).is_none());
     }
 
     #[test]

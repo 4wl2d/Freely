@@ -2,12 +2,13 @@
 //! its document or Settings surface, so validate ownership again on return.
 use super::{publish, PanelRuntime};
 use crate::settings_window::SettingsWindow;
-use crate::view::{DiagnosticsOrigin, EndChoice, EndChoiceEffect};
+use crate::view::{AnswerRequest, DiagnosticsOrigin, EndChoice, EndChoiceEffect};
 use crate::Message;
 use freely_desktop::macos_diagnostics;
 use freely_diag::DiagnosticValue;
 use freely_mac_host::protocol::{
-    DiagnosticsReply, PanelEvent, TranscriptExport, TranscriptExportError,
+    DiagnosticsReply, MeetingQuickAction, PanelEvent, ShellAction, TranscriptExport,
+    TranscriptExportError,
 };
 use gpui::AsyncApp;
 use objc2_app_kit::NSWindow;
@@ -15,7 +16,7 @@ use uuid::Uuid;
 
 impl PanelRuntime {
     pub(super) fn end_choice(
-        &self,
+        &mut self,
         cx: &mut AsyncApp,
         revision: Uuid,
         choice: EndChoice,
@@ -46,8 +47,30 @@ impl PanelRuntime {
                 }
             }
             Some(EndChoiceEffect::End) => self.publish_end(cx)?,
-            Some(EndChoiceEffect::Cancelled) => self.panel.set_editor_visible(true),
-            None => {}
+            Some(EndChoiceEffect::Cancelled) => {
+                // The page grew out of the strip, so it goes back to it.
+                if self
+                    .window
+                    .read_with(cx, |view, _| view.end_came_from_strip())?
+                {
+                    self.set_compact(cx, true)?;
+                }
+                if !self.window.read_with(cx, |view, _| view.compact_meeting)? {
+                    self.panel.uncover_question();
+                }
+            }
+            Some(EndChoiceEffect::GenerateSummary) => {
+                // The End page checked that the meeting accepts questions. It
+                // stays open and shows the summary being written.
+                let action = MeetingQuickAction::Summary;
+                publish(&PanelEvent::Action(ShellAction::QuickAction { action }))?;
+                self.window.update(cx, |view, _, cx| {
+                    view.note_answer_request(Some(AnswerRequest::Quick(action)));
+                    cx.notify();
+                })?;
+            }
+            Some(EndChoiceEffect::Reveal(path)) => reveal_in_finder(&path),
+            Some(EndChoiceEffect::Updated) | None => {}
         }
         Ok(())
     }
@@ -208,4 +231,14 @@ fn diagnostics_window<'a>(
             .map(SettingsWindow::native_window),
         DiagnosticsOrigin::Primary => None,
     }
+}
+
+/// Select the saved file in a Finder window. A moved or deleted file opens
+/// nothing; the receipt keeps the original path for its message.
+fn reveal_in_finder(path: &str) {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSArray, NSString, NSURL};
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+    NSWorkspace::sharedWorkspace()
+        .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
 }

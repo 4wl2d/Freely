@@ -1,12 +1,13 @@
 use super::accessibility::{Choice, Frame, Target};
 use super::capture_privacy::Status as PrivacyStatus;
 use super::settings_window::Section;
-use super::view::Style;
-use super::{presentation, screen_context, LiveMeeting, SetupWindow, SourceAction};
+use super::view::{retry_privacy, Style};
+use super::{hotkey, presentation, screen_context, LiveMeeting, SetupWindow, SourceAction};
 use freely_app::{AnswerRetry, QuickAction};
 use freely_core::{AudioSource, GenerationId, SessionPhase};
 use freely_desktop::action_menu::{Effect, Group, Input, Menu, Row};
 use freely_desktop::answer_actions::AnswerAction;
+use freely_desktop::icons::Icon;
 use freely_storage::InterfaceLanguage;
 use gpui::{prelude::*, Context, Div, FocusHandle, KeyDownEvent, KeyUpEvent, Window};
 use uuid::Uuid;
@@ -16,6 +17,7 @@ mod tests;
 
 #[derive(Clone, Copy)]
 enum Command {
+    Start,
     Answer(AnswerAction, GenerationId),
     Stop(GenerationId),
     Retry(AnswerRetry),
@@ -28,6 +30,7 @@ enum Command {
     Select,
     SaveTranscript,
     Presentation,
+    ClosePresentation(Uuid),
     StopPresentation(gpui::WindowId),
     Screen,
     CloseScreen,
@@ -57,101 +60,277 @@ pub(super) struct Actions {
     scope: Scope,
     restore: Option<FocusHandle>,
     enter_down: bool,
+    /// The list made the strip larger, and gives it back.
+    from_strip: bool,
 }
 
-fn rows(
-    live: Option<&LiveMeeting>,
+impl Command {
+    /// Whether the command shows what it did in the strip as well. Everything
+    /// else has a page, a question or a message in the panel.
+    fn fits_the_strip(&self) -> bool {
+        matches!(
+            self,
+            Self::Answer(..)
+                | Self::Stop(_)
+                | Self::Retry(AnswerRetry::Text(_))
+                | Self::Quick(_)
+                | Self::Audio(..)
+                | Self::Source(..)
+                | Self::ClosePresentation(_)
+                | Self::StopPresentation(_)
+                | Self::CloseScreen
+                | Self::Privacy(_)
+                | Self::RetryPrivacy(_)
+                | Self::Position(_)
+        )
+    }
+}
+
+/// What the rows need to know besides the meeting itself.
+#[derive(Clone, Copy)]
+struct Facts {
     privacy: PrivacyStatus,
     can_hide: bool,
+    /// `None` while the panel's position cannot be locked.
     position_locked: Option<bool>,
-    presentation_window: Option<gpui::WindowId>,
-) -> Vec<Row<Command>> {
-    let sharing = || {
-        let mut rows = vec![Row::capture_privacy(
-            privacy.enabled,
-            Command::Privacy(privacy),
-        )];
-        if privacy.failed {
-            rows.push(
-                Row::new(
-                    "Retry privacy",
-                    "Повторить попытку защиты",
-                    "capture sharing захват",
-                    Command::RetryPrivacy(privacy),
-                )
-                .group(Group::Sharing),
-            );
-        }
-        if can_hide {
-            rows.push(
-                Row::new(
-                    "Hide Freely for full-display sharing…",
-                    "Скрыть Freely для показа всего экрана…",
-                    "lock hide display скрыть заблокировать",
-                    Command::Hide,
-                )
-                .group(Group::Sharing),
-            );
-        }
-        rows
-    };
-    let position = position_locked.map(|locked| Row::position(locked, Command::Position(!locked)));
-    let Some(live) = live else {
-        use Section::*;
-        return Row::settings(
-            [Audio, Answers, Context, Interface, Privacy, Diagnostics].map(Command::Settings),
+    /// Whether Start meeting would start one, before a meeting.
+    can_start: bool,
+    /// The Presentation window that others see now.
+    presentation: Option<gpui::WindowId>,
+}
+
+/// Before a meeting: start one, and the pages of Settings.
+fn setup_rows(facts: Facts) -> Vec<Row<Command>> {
+    let start = Row::new(
+        "Start meeting",
+        "Начать встречу",
+        "begin record начать запись",
+        Command::Start,
+    )
+    .group(Group::Session)
+    .icon(Icon::Play);
+    let mut rows = vec![if facts.can_start {
+        start
+    } else {
+        start.unavailable(
+            "Finish the checks on this page first",
+            "Сначала завершите проверки на этой странице",
         )
-        .chain(position)
-        .chain(sharing())
-        .collect();
-    };
+    }];
+    rows.extend(privacy_rows(facts));
+    rows.extend(hide_row(facts));
+    // General opens Settings itself, so it carries Ctrl+, and the words
+    // people search for Settings.
+    rows.extend(
+        Row::settings(Section::NAVIGATION.map(Command::Settings)).map(|row| {
+            if matches!(row.action(), Some(Command::Settings(Section::Interface))) {
+                row.alias("settings preferences настройки параметры")
+                    .shortcut("Ctrl+,")
+            } else {
+                row
+            }
+        }),
+    );
+    rows.extend(position_row(facts));
+    rows
+}
+
+fn meeting_rows(live: &LiveMeeting, facts: Facts) -> Vec<Row<Command>> {
     let mut rows = Vec::new();
     if live.has_answers {
-        let controls = live.answer_controls();
-        if let Some(generation) = controls.stop {
-            rows.push(Row::stop_answer(Command::Stop(generation)));
-        }
-        if let Some(retry) = controls.retry {
-            rows.push(Row::retry_answer(Command::Retry(retry)));
-        }
-        if live.can_request_answer() {
-            rows.extend(Row::quick(Command::Quick));
-            if live.question.is_some() {
-                rows.push(
-                    Row::new(
-                        "Focus question",
-                        "Перейти к вопросу",
-                        "ask draft ввод спросить",
-                        Command::FocusQuestion,
-                    )
-                    .group(Group::AI),
-                );
-            }
-        }
-        rows.extend(Row::answer_commands(|action| {
-            live.answer_action(action)
-                .map(|id| Command::Answer(action, id))
-        }));
+        rows.extend(answer_rows(live));
     }
+    rows.extend(session_rows(live));
+    rows.extend(audio_rows(live));
+    rows.extend(privacy_rows(facts));
+    rows.extend(presentation_rows(live, facts));
+    rows.extend(screen_row(live));
+    rows.extend(hide_row(facts));
+    rows.extend(interface_rows(live, facts));
+    rows.push(Row::end_meeting(Command::End));
+    rows
+}
+
+fn privacy_rows(facts: Facts) -> Vec<Row<Command>> {
+    let privacy = facts.privacy;
+    let mut rows = vec![Row::capture_privacy(
+        privacy.enabled,
+        Command::Privacy(privacy),
+    )];
+    if privacy.failed {
+        let (en, ru) = retry_privacy(privacy.enabled);
+        rows.push(
+            Row::new(
+                en,
+                ru,
+                "capture sharing захват повторить",
+                Command::RetryPrivacy(privacy),
+            )
+            .group(Group::Sharing)
+            .icon(Icon::Retry),
+        );
+    }
+    rows
+}
+
+fn hide_row(facts: Facts) -> Option<Row<Command>> {
+    facts.can_hide.then(|| {
+        Row::new(
+            "Hide Freely for full-display sharing…",
+            "Скрыть Freely для показа всего экрана…",
+            "lock hide display скрыть заблокировать",
+            Command::Hide,
+        )
+        .group(Group::Sharing)
+        .icon(Icon::Hide)
+    })
+}
+
+fn position_row(facts: Facts) -> Option<Row<Command>> {
+    facts
+        .position_locked
+        .map(|locked| Row::position(locked, Command::Position(!locked)))
+}
+
+/// Why nothing else can start while a picture of the screen is chosen.
+const SCREEN_FIRST: (&str, &str) = (
+    "Finish with the picture of the screen first",
+    "Сначала закончите с кадром экрана",
+);
+
+/// What has to happen before a new request, for a meeting that takes none.
+fn request_blocker(live: &LiveMeeting) -> (&'static str, &'static str) {
+    if live.waits_for_resume() {
+        ("Resume the meeting first", "Сначала продолжите встречу")
+    } else if live.screen_blocks() {
+        SCREEN_FIRST
+    } else {
+        (
+            "Available while the meeting is listening",
+            "Доступно, пока идёт встреча",
+        )
+    }
+}
+
+/// Why a command for the answer on screen has to wait, when the answer
+/// itself is there.
+fn answer_blocker(
+    live: &LiveMeeting,
+    action: AnswerAction,
+) -> Option<(&'static str, &'static str)> {
+    let shown = live.answer.presentation.displayed()?;
+    if shown.text.is_empty() {
+        return None;
+    }
+    let paused = live.waits_for_resume() && action != AnswerAction::Copy;
+    if paused || live.screen_blocks() {
+        return Some(request_blocker(live));
+    }
+    (action == AnswerAction::Clear
+        && live.answer.controls.stop.is_some()
+        && !live.answer.presentation.is_pinned())
+    .then_some(("Stop the answer first", "Сначала остановите ответ"))
+}
+
+fn answer_rows(live: &LiveMeeting) -> Vec<Row<Command>> {
+    let mut rows = Vec::new();
+    // Ask about screen and Presentation take the place of the answer, and
+    // nobody stops or clears an answer that is not in sight.
+    let shown = !live.setup_sheet_open();
+    if shown {
+        let controls = live.answer_controls();
+        rows.extend(controls.stop.map(|id| Row::stop_answer(Command::Stop(id))));
+        rows.extend(
+            controls
+                .retry
+                .map(|id| Row::retry_answer(Command::Retry(id))),
+        );
+    }
+    // A quick ask that has to wait stays in its place and says why.
+    let blocker = (!live.can_request_answer()).then(|| request_blocker(live));
+    let hint_keys = live
+        .hotkey
+        .as_ref()
+        .and(live.hotkey_chord)
+        .and_then(hotkey::label);
+    rows.extend(Row::quick(Command::Quick).map(|row| {
+        let hint = matches!(row.action(), Some(Command::Quick(QuickAction::Hint)));
+        match (blocker, hint_keys.clone().filter(|_| hint)) {
+            (Some((en, ru)), _) => row.unavailable(en, ru),
+            (None, Some(keys)) => row.shortcut(keys),
+            (None, None) => row,
+        }
+    }));
+    if blocker.is_none() && live.question.is_some() {
+        rows.push(
+            Row::new(
+                "Focus question",
+                "Перейти к вопросу",
+                "ask draft ввод спросить",
+                Command::FocusQuestion,
+            )
+            .group(Group::AI)
+            .icon(Icon::Keyboard),
+        );
+    }
+    if !shown {
+        return rows;
+    }
+    let frozen = live.answer_action(AnswerAction::Unfreeze).is_some();
+    let actions = AnswerAction::ALL.into_iter().filter(|action| {
+        *action
+            != if frozen {
+                AnswerAction::Freeze
+            } else {
+                AnswerAction::Unfreeze
+            }
+    });
+    let commands = Row::answer_commands(|action| {
+        live.answer_action(action)
+            .map(|id| Command::Answer(action, id))
+    });
+    rows.extend(commands.into_iter().zip(actions).map(|(row, action)| {
+        let row = match answer_blocker(live, action).filter(|_| row.action().is_none()) {
+            Some((en, ru)) => row.unavailable(en, ru),
+            None => row,
+        };
+        match action {
+            AnswerAction::Copy if row.action().is_some() => row.shortcut("Ctrl+Shift+C"),
+            AnswerAction::Clear => row
+                .detail("It can't be brought back", "Вернуть его не получится")
+                .confirm(
+                    ("Clear this answer?", "Очистить этот ответ?"),
+                    ("Clear", "Очистить"),
+                ),
+            _ => row,
+        }
+    }));
+    rows
+}
+
+fn session_rows(live: &LiveMeeting) -> Vec<Row<Command>> {
+    let mut rows = Vec::new();
     if live.can_jump_to_latest() {
         rows.push(
             Row::new(
                 "Jump to latest",
                 "К последней реплике",
-                "transcript транскрипт",
+                "transcript scroll транскрипт прокрутка",
                 Command::Jump,
             )
-            .group(Group::Session),
+            .group(Group::Session)
+            .icon(Icon::ArrowDown),
         );
         if live.transcript_selection.is_none() {
             rows.push(
                 Row::new(
-                    "Select retained text",
-                    "Выделить сохранённый текст",
-                    "transcript транскрипт",
+                    "Select transcript text",
+                    "Выделить текст транскрипта",
+                    "retained copy сохранённый скопировать",
                     Command::Select,
                 )
-                .group(Group::Session),
+                .group(Group::Session)
+                .icon(Icon::Transcript),
             );
         }
     }
@@ -163,23 +342,43 @@ fn rows(
                 "export txt markdown экспорт",
                 Command::SaveTranscript,
             )
-            .group(Group::Session),
+            .group(Group::Session)
+            .icon(Icon::Export),
         );
     }
     if let Some(phase) = live.pause_control_phase() {
-        let (en, ru) = if phase == SessionPhase::Paused {
-            ("Resume meeting", "Возобновить встречу")
+        let (en, ru, glyph) = if phase == SessionPhase::Paused {
+            ("Resume meeting", "Продолжить встречу", Icon::Play)
         } else {
-            ("Pause meeting", "Приостановить встречу")
+            ("Pause meeting", "Пауза встречи", Icon::Pause)
         };
         rows.push(
             Row::new(
                 en,
                 ru,
-                "audio звук",
+                "audio звук приостановить возобновить",
                 Command::Audio(phase, live.status.interruption_revision),
             )
-            .group(Group::Session),
+            .group(Group::Session)
+            .icon(glyph),
+        );
+    }
+    rows
+}
+
+fn audio_rows(live: &LiveMeeting) -> Vec<Row<Command>> {
+    let mut rows = Vec::new();
+    // Stopping cannot be undone for the meeting, so the panel asks.
+    if live.can_revoke_cloud_speech() {
+        rows.push(
+            Row::new(
+                "Stop sending audio…",
+                "Остановить отправку звука…",
+                "audio cloud transcription звук облако расшифровка",
+                Command::Revoke,
+            )
+            .group(Group::Audio)
+            .icon(Icon::Cloud),
         );
     }
     if let Some(session) = live.status.session_id {
@@ -193,93 +392,141 @@ fn rows(
             }
         }
     }
-    if live.can_revoke_cloud_speech() {
-        rows.push(
-            Row::new(
-                "Stop sending audio",
-                "Остановить передачу аудио",
-                "cloud облако",
-                Command::Revoke,
-            )
-            .group(Group::Audio),
-        );
+    rows
+}
+
+fn screen_row(live: &LiveMeeting) -> Option<Row<Command>> {
+    if !screen_context::active(live.status.phase) || live.meeting.screen.recipient().is_none() {
+        return None;
     }
-    rows.extend(sharing());
-    if presentation::can_present(&live.status) {
-        rows.push(
+    let aliases = "screen context image automatic контекст экрана снимок автоматический";
+    let row = if live.screen_control.automatic() {
+        Row::new(
+            "Turn automatic screen context off",
+            "Отключить автоматический контекст экрана",
+            aliases,
+            Command::CloseScreen,
+        )
+        .icon(Icon::Screen)
+    } else if live.screen_blocks() {
+        Row::new(
+            "Close the screen question",
+            "Закрыть вопрос про экран",
+            "context revoke image cancel контекст экрана отозвать снимок отмена",
+            Command::CloseScreen,
+        )
+        .icon(Icon::Close)
+        .detail("The picture won't be sent", "Кадр не будет отправлен")
+    } else {
+        Row::new(
+            "Ask about screen…",
+            "Спросить про экран…",
+            aliases,
+            Command::Screen,
+        )
+        .icon(Icon::Screen)
+    };
+    Some(row.group(Group::Sharing))
+}
+
+fn presentation_rows(live: &LiveMeeting, facts: Facts) -> Vec<Row<Command>> {
+    let mut rows = Vec::new();
+    if !presentation::can_present(&live.status) {
+        return rows;
+    }
+    rows.push(
+        if let Some(picker) = &live.presentation.picker {
             Row::new(
-                "Presentation",
-                "Презентация",
+                "Close Presentation settings",
+                "Закрыть настройки презентации",
+                "share показ presentation презентация",
+                Command::ClosePresentation(picker.revision),
+            )
+            .icon(Icon::Close)
+        } else {
+            Row::new(
+                "Presentation…",
+                "Презентация…",
                 "share показ",
                 Command::Presentation,
             )
-            .group(Group::Sharing),
-        );
-        if let Some(output) = presentation_window {
-            rows.push(
-                Row::new(
-                    "Stop presenting",
-                    "Завершить показ",
-                    "presentation sharing презентация",
-                    Command::StopPresentation(output),
-                )
-                .group(Group::Sharing),
-            );
+            .icon(Icon::Present)
         }
-    }
-    if screen_context::active(live.status.phase) && live.meeting.screen.recipient().is_some() {
-        let (en, ru, command) = if live.screen_control.automatic() {
-            (
-                "Turn automatic screen context off",
-                "Отключить автоматический контекст экрана",
-                Command::CloseScreen,
-            )
-        } else if live.screen_control.blocks_questions() {
-            (
-                "Close and revoke screen context",
-                "Закрыть и отозвать контекст экрана",
-                Command::CloseScreen,
-            )
-        } else {
-            ("Screen context", "Контекст экрана", Command::Screen)
-        };
-        rows.push(Row::new(en, ru, "image снимок", command).group(Group::Sharing));
-    }
-    let (en, ru) = if live.preferences_open {
-        ("Close meeting preferences", "Закрыть параметры встречи")
-    } else {
-        ("Meeting preferences", "Параметры встречи")
-    };
-    rows.push(
-        Row::new(
-            en,
-            ru,
-            "language next meeting whisper answers язык распознавание ответы",
-            Command::Preferences(!live.preferences_open),
-        )
-        .group(Group::Interface),
+        .group(Group::Sharing),
     );
+    if live.screen_blocks() {
+        let (en, ru) = SCREEN_FIRST;
+        rows = rows
+            .into_iter()
+            .map(|row| row.unavailable(en, ru))
+            .collect();
+    }
+    if let Some(output) = facts.presentation {
+        rows.push(
+            Row::new(
+                "Stop Presentation",
+                "Остановить презентацию",
+                "presenting share end завершить показ",
+                Command::StopPresentation(output),
+            )
+            .group(Group::Sharing)
+            .icon(Icon::Stop),
+        );
+    }
+    rows
+}
+
+fn interface_rows(live: &LiveMeeting, facts: Facts) -> Vec<Row<Command>> {
+    let mut rows = Vec::new();
+    // The look of this panel comes first: it is what the words "interface"
+    // and "view" ask for, as they do for General before a meeting.
+    if live.has_answers && !live.screen_blocks() {
+        rows.push(
+            Row::new(
+                "Shortcuts and panel…",
+                "Клавиши и фон панели…",
+                "settings background opacity hint настройки прозрачность подсказка",
+                Command::Shortcuts,
+            )
+            .group(Group::Interface)
+            .icon(Icon::Opacity),
+        );
+    }
+    let preferences = if live.preferences_open {
+        Row::new(
+            "Close meeting preferences",
+            "Закрыть параметры встречи",
+            PREFERENCES_ALIASES,
+            Command::Preferences(false),
+        )
+        .icon(Icon::Close)
+    } else {
+        Row::new(
+            "Meeting preferences…",
+            "Параметры встречи…",
+            PREFERENCES_ALIASES,
+            Command::Preferences(true),
+        )
+        .icon(Icon::Language)
+    }
+    .group(Group::Interface);
+    rows.push(if live.screen_blocks() {
+        let (en, ru) = SCREEN_FIRST;
+        preferences.unavailable(en, ru)
+    } else {
+        preferences
+    });
     rows.push(
         Row::new(
-            "Context and instructions",
-            "Контекст и инструкции",
+            "Context and instructions…",
+            "Контекст и инструкции…",
             "next meeting profile профиль",
             Command::Context,
         )
-        .group(Group::Interface),
+        .group(Group::Interface)
+        .icon(Icon::Document),
     );
-    if live.has_answers && !live.screen_control.blocks_questions() {
-        rows.push(
-            Row::new(
-                "Interface and shortcuts",
-                "Интерфейс и клавиши",
-                "settings настройки",
-                Command::Shortcuts,
-            )
-            .group(Group::Interface),
-        );
-    }
-    rows.extend(position);
+    rows.extend(position_row(facts));
     rows.push(
         Row::new(
             "Collapse",
@@ -287,10 +534,22 @@ fn rows(
             "compact компактный",
             Command::Collapse,
         )
-        .group(Group::Interface),
+        .group(Group::Interface)
+        .icon(Icon::Collapse),
     );
-    rows.push(Row::end_meeting(Command::End));
     rows
+}
+
+const PREFERENCES_ALIASES: &str =
+    "language next meeting whisper answers язык расшифровки расшифровка распознавание ответы";
+
+/// The accessible name of an Actions row: its name and the words at its end,
+/// which are why it cannot run now or what it changes.
+fn row_name(label: &str, aside: Option<&str>) -> String {
+    match aside {
+        Some(aside) => format!("{} · {aside}", label.trim_end_matches('…')),
+        None => label.to_owned(),
+    }
 }
 
 impl SetupWindow {
@@ -367,8 +626,9 @@ impl SetupWindow {
         if self.composing(cx) || !self.primary_window(window) {
             return;
         }
-        if self.actions_meeting().is_some_and(LiveMeeting::is_compact) && !self.native_dialog_open()
-        {
+        let from_strip = self.actions_meeting().is_some_and(LiveMeeting::is_compact)
+            && !self.native_dialog_open();
+        if from_strip {
             self.expand_meeting(window, cx);
         }
         let Some(scope) = self.action_scope(false) else {
@@ -384,20 +644,26 @@ impl SetupWindow {
             .filter(|owner| owner.has_guard())
             .and(self.desktop.as_ref())
             .map(|desktop| desktop.settings.preferences.panel.position_locked);
-        let choices = rows(
-            self.actions_meeting(),
-            self.privacy_status(),
-            self.primary_privacy_control_visible(),
+        let facts = Facts {
+            privacy: self.privacy_status(),
+            can_hide: self.primary_privacy_control_visible(),
             position_locked,
-            self.actions_meeting()
+            can_start: self.ready_to_start(cx),
+            presentation: self
+                .actions_meeting()
                 .and_then(|live| live.presentation.status(cx))
                 .map(|status| status.id),
-        );
+        };
+        let choices = match self.actions_meeting() {
+            Some(live) => meeting_rows(live, facts),
+            None => setup_rows(facts),
+        };
         self.actions = Some(Actions {
             menu: Menu::new(choices, russian),
             scope,
             restore: window.focused(cx),
             enter_down: false,
+            from_strip,
         });
         window.focus(&self.action_focus);
         cx.notify();
@@ -424,9 +690,20 @@ impl SetupWindow {
         if let Some(restore) = state.restore {
             window.focus(&restore);
         }
-        let Effect::Invoke(command) = action else {
-            return;
+        let command = match action {
+            Effect::Invoke(command) => Some(command),
+            _ => None,
         };
+        let back = state.from_strip && command.as_ref().is_none_or(Command::fits_the_strip);
+        if let Some(command) = command {
+            self.run(command, window, cx);
+        }
+        if back {
+            self.return_to_strip(window, cx);
+        }
+    }
+
+    fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         // Bring the requested editor or answer into view when invoking Actions
         // from the bottom of a long transcript.
         if matches!(
@@ -448,6 +725,7 @@ impl SetupWindow {
             }
         }
         match command {
+            Command::Start => self.start_meeting(window, cx),
             Command::Answer(action, id) => self.perform_answer_action(action, id, cx),
             Command::Stop(generation) => self.stop_answer(generation, cx),
             Command::Retry(retry) => self.repeat_answer(retry, window, cx),
@@ -457,16 +735,17 @@ impl SetupWindow {
             Command::Source(session, source, action, revision) => {
                 self.control_source(session, source, action, revision)
             }
-            Command::Revoke => self.revoke_cloud_speech(cx),
+            Command::Revoke => self.ask_to_stop_cloud_speech(true, cx),
             Command::Jump => self.jump_to_latest(cx),
             Command::Select => self.select_transcript(cx),
             Command::SaveTranscript => self.save_transcript(cx),
-            Command::Presentation => self.open_presentation_picker(cx),
+            Command::Presentation => presentation::Action::Open.invoke(self, cx),
+            Command::ClosePresentation(revision) => self.leave_presentation_page(revision, cx),
             Command::StopPresentation(output) => {
                 presentation::Action::Stop(output).invoke(self, cx)
             }
-            Command::Screen => self.open_screen_context(cx),
-            Command::CloseScreen => self.close_screen_context(window, cx),
+            Command::Screen => screen_context::Action::Open.invoke(self, window, cx),
+            Command::CloseScreen => self.end_screen_context(window, cx),
             Command::Privacy(status) => Choice::Privacy(status).invoke(self, window, cx),
             Command::RetryPrivacy(status) => Choice::RetryPrivacy(status).invoke(self, window, cx),
             Command::Hide => self.confirm_display_privacy(cx),
@@ -474,40 +753,43 @@ impl SetupWindow {
             Command::Context => self.open_context_settings(cx),
             Command::Shortcuts => self.open_hint_shortcuts(window, cx),
             Command::Settings(section) => self.open_settings_at(section, cx),
-            Command::Position(locked) => {
-                let Some(owner) = self
-                    .display_share
-                    .as_ref()
-                    .filter(|owner| owner.has_guard())
-                else {
-                    return;
-                };
-                if let Some(desktop) = &mut self.desktop {
-                    if desktop
-                        .settings_store
-                        .save_panel_position_lock(locked)
-                        .is_ok()
-                    {
-                        desktop.settings.preferences.panel.position_locked = locked;
-                        owner.set_position_locked(locked);
-                    } else {
-                        desktop.error = Some(
-                            match desktop.settings.interface_language {
-                                InterfaceLanguage::English => {
-                                    "Could not save the position lock. Try again."
-                                }
-                                InterfaceLanguage::Russian => {
-                                    "Не удалось сохранить блокировку положения. Повторите попытку."
-                                }
-                            }
-                            .into(),
-                        );
-                    }
-                }
-            }
+            Command::Position(locked) => self.set_position_lock(locked, cx),
             Command::Collapse => self.collapse_meeting(window, cx),
             Command::End => self.offer_end(window, cx),
         }
+    }
+
+    /// Locks the panel where it is, or lets it move again.
+    pub(super) fn set_position_lock(&mut self, locked: bool, cx: &mut Context<Self>) {
+        let Some(owner) = self
+            .display_share
+            .as_ref()
+            .filter(|owner| owner.has_guard())
+        else {
+            return;
+        };
+        let Some(desktop) = &mut self.desktop else {
+            return;
+        };
+        if desktop
+            .settings_store
+            .save_panel_position_lock(locked)
+            .is_ok()
+        {
+            desktop.settings.preferences.panel.position_locked = locked;
+            owner.set_position_locked(locked);
+        } else {
+            desktop.error = Some(
+                match desktop.settings.interface_language {
+                    InterfaceLanguage::English => "Could not save the position lock. Try again.",
+                    InterfaceLanguage::Russian => {
+                        "Не удалось сохранить блокировку положения. Повторите попытку."
+                    }
+                }
+                .into(),
+            );
+        }
+        cx.notify();
     }
 
     pub(super) fn actions_key_down(
@@ -606,16 +888,34 @@ impl SetupWindow {
     ) -> Option<Div> {
         let menu = &self.actions.as_ref()?.menu;
         let owner = cx.entity().downgrade();
-        let overlay = menu.render_with_rows(
+        let overlay = menu.render_with_marks(
             window,
             style.action_colors(),
             move |input, window, cx| {
                 let _ = owner.update(cx, |view, cx| view.handle_actions(input, window, cx));
             },
-            |menu, index, label, enabled| {
+            |id, index, label, enabled| {
+                frame.map(|frame| {
+                    // An unavailable row stays a disabled button. The name
+                    // carries the words at the end of the row, as on the Mac.
+                    let name = row_name(label, menu.row_aside(index));
+                    let choice = Choice::Menu(id, index);
+                    if enabled {
+                        frame.choice_marker(name, Some(choice)).into_any_element()
+                    } else {
+                        frame
+                            .disabled_choice_marker(name, choice)
+                            .into_any_element()
+                    }
+                })
+            },
+            || {
                 frame.map(|frame| {
                     frame
-                        .choice_marker(label.into(), enabled.then_some(Choice::Menu(menu, index)))
+                        .choice_marker(
+                            style.t("Close Actions", "Закрыть действия").into(),
+                            Some(Choice::CloseActions),
+                        )
                         .into_any_element()
                 })
             },

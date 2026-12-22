@@ -94,7 +94,7 @@ impl LocalSpeech {
             ResolvedLocalSpeech::Whisper { model, .. } => {
                 let _ = language;
                 anyhow::bail!(
-                    "Whisper model {} needs a Freely build with Whisper support. Use that build or select Parakeet in Speech settings.",
+                    "Whisper model {} needs a Freely build with Whisper support. Use that build or select Parakeet in the transcription settings.",
                     model.manifest().id
                 )
             }
@@ -126,7 +126,7 @@ impl LocalSpeech {
             engine.ensure_loaded_with_cancel(&self.cancelled).map_err(|error| match error {
                 SttError::Cancelled => anyhow::Error::from(error),
                 _ => anyhow::anyhow!(
-                    "Could not load the selected Whisper model. Check or reinstall it in Speech settings."
+                    "Could not load the selected Whisper model. Check or reinstall it in the transcription settings."
                 ),
             })?;
         }

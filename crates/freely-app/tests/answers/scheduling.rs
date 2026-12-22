@@ -79,9 +79,10 @@ async fn supersession_keeps_latest_manual_intent_and_waits_for_provider_cleanup(
 #[tokio::test]
 async fn manual_stream_finishes_before_latest_automatic_question() {
     let (provider, mut requests) = ControlledProvider::new();
-    let (coordinator, _, _) = generation_fixture(provider, Arc::new(MockScreen::default()));
+    let (coordinator, slices, _) = generation_fixture(provider, Arc::new(MockScreen::default()));
     coordinator.request(QuestionState::manual("Manual question"), true, false, false);
     let (_, manual) = next_request(&mut requests).await;
+    assert!(!slices.answer.borrow().controls.automatic);
     coordinator.request(
         QuestionState::manual("Older automatic question"),
         false,
@@ -102,6 +103,7 @@ async fn manual_stream_finishes_before_latest_automatic_question() {
     assert!(request
         .selected_context
         .contains("Latest automatic question"));
+    assert!(slices.answer.borrow().controls.automatic);
     automatic.send(Ok(LlmEvent::Completed)).await.unwrap();
     coordinator.stop().await;
 }

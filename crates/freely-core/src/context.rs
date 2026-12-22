@@ -133,6 +133,20 @@ impl AnswerStyle {
     }
 }
 
+/// How a context uses words that are still being recognized. A recognizer
+/// often rewords them before they are final.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LiveSpeech {
+    /// Include them until their final wording says anything else.
+    #[default]
+    UntilFinal,
+    /// Include them, and allow the speaker to go on. Only words that were
+    /// reworded or withdrawn retire the context, not words added after them.
+    MayContinue,
+    /// Leave them out. The context rests on finalized words alone.
+    Omit,
+}
+
 #[derive(Debug, Clone)]
 pub struct ContextConfiguration {
     pub selected_profile: String,
@@ -144,6 +158,7 @@ pub struct ContextConfiguration {
     pub model_context_limit: usize,
     pub output_reserve: usize,
     pub task: ContextTask,
+    pub live_speech: LiveSpeech,
 }
 
 impl Default for ContextConfiguration {
@@ -158,6 +173,7 @@ impl Default for ContextConfiguration {
             model_context_limit: 128_000,
             output_reserve: 4_096,
             task: ContextTask::Answer,
+            live_speech: LiveSpeech::default(),
         }
     }
 }
@@ -232,6 +248,10 @@ impl MeetingPeriod {
     }
 }
 
+/// People read an answer aloud while the rest of it is still being written.
+const FIRST_LINE: &str = "Put what to say first: begin with one short line that answers \
+    the question and stands on its own, then an empty line, then any support.";
+
 impl ContextTask {
     fn period(self) -> Option<MeetingPeriod> {
         match self {
@@ -242,11 +262,11 @@ impl ContextTask {
 
     fn directions(self) -> String {
         match self {
-            Self::Answer => "Address the current question immediately, \
-                preserve technical terminology, and state material uncertainty.".into(),
-            Self::Hint => "Answer the current conversation question directly and concisely. \
+            Self::Answer => format!("Address the current question immediately, \
+                preserve technical terminology, and state material uncertainty. {FIRST_LINE}"),
+            Self::Hint => format!("Answer the current conversation question directly and concisely. \
                 If it cannot be identified or answered from the available conversation, \
-                say so briefly. Preserve technical terminology and state material uncertainty.".into(),
+                say so briefly. Preserve technical terminology and state material uncertainty. {FIRST_LINE}"),
             Self::Say => "Suggest one short, natural reply the user can say in the first person, \
                 grounded in the observed conversation. Output the reply itself. \
                 Preserve technical terminology and state material uncertainty.".into(),
@@ -264,6 +284,13 @@ impl ContextTask {
         }
     }
 }
+
+/// The request does not fit the model. Clients localize these words.
+pub const QUESTION_TOO_LONG: &str = "The question is too long. Shorten it and ask again.";
+pub const NO_ROOM_FOR_QUESTION: &str =
+    "The limits of this connection leave no room for the question. Shorten it and ask again.";
+pub const NO_ROOM_FOR_CONTEXT: &str =
+    "The notes and the conversation do not fit this model. Shorten the meeting notes and ask again.";
 
 pub fn insufficient_conversation_context() -> AppError {
     AppError::new(
@@ -367,7 +394,7 @@ impl ContextBuilder {
             return Err(AppError::new(
                 AppErrorDomain::Context,
                 AppErrorCategory::Capacity,
-                "Shorten the question or explicitly choose its essential context; the question was not truncated.",
+                QUESTION_TOO_LONG,
                 "question_budget_exceeded",
             ));
         }
@@ -381,7 +408,7 @@ impl ContextBuilder {
             return Err(AppError::new(
                 AppErrorDomain::Context,
                 AppErrorCategory::Capacity,
-                "Increase the input budget or reduce the question and output reserve.",
+                NO_ROOM_FOR_QUESTION,
                 "minimum_context_budget_exceeded",
             ));
         }
@@ -403,7 +430,7 @@ impl ContextBuilder {
             return Err(AppError::new(
                 AppErrorDomain::Context,
                 AppErrorCategory::Capacity,
-                "Reduce selected context or output allocation.",
+                NO_ROOM_FOR_CONTEXT,
                 "context_budget_exceeded",
             ));
         }

@@ -4,41 +4,50 @@
 mod answers;
 mod appearance;
 mod audio;
+mod controls;
+mod feedback;
+mod landscape;
 mod languages;
 mod meeting;
 mod meeting_answer;
 mod onboarding;
+pub(super) mod page;
 mod privacy;
 mod settings;
-mod setup;
+pub(super) mod setup;
+pub(super) mod sheet;
 mod speech;
 mod style;
+mod tools;
 
 use crate::windows_app::accessibility::{
-    Frame as AccessibilityFrame, Target as AccessibilityTarget,
+    invoke_setup, Frame as AccessibilityFrame, Target as AccessibilityTarget,
 };
 use crate::windows_app::settings_window::Section;
 use crate::windows_app::{
-    chatgpt_settings, context_settings, diagnostics, grok_build_settings, Desktop, LiveMeeting,
-    SetupWindow, UpdateCheck,
+    chatgpt_settings, context_settings, grok_build_settings, Desktop, LiveMeeting, SetupWindow,
 };
 use answers::{render_answer_setup, selected_answer};
 use appearance::render_hint_shortcut_editor;
 use freely_desktop::onboarding::Step;
-use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
+use freely_desktop::theme::{space, Tone};
 use freely_desktop::windows_onboarding::Action as GuideAction;
 use freely_storage::InterfaceLanguage;
-use gpui::{div, prelude::*, rgb, Context, Div, FontWeight, KeyDownEvent, Window};
+use gpui::{div, prelude::*, px, rgb, AnyElement, Context, KeyDownEvent, MouseDownEvent, Window};
 use meeting::{render_compact_meeting, render_meeting};
+use page::{Screen, Tools};
+pub(super) use privacy::retry_privacy;
 use settings::{display_privacy_notice, render_display_share_confirmation, render_settings_window};
-use setup::render_setup;
+use setup::{
+    parts::{Next, Press, Ui},
+    render_setup,
+};
 use speech::{render_speech_consent, render_speech_setup};
 pub(super) use style::Style;
 
 impl Render for SetupWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         super::text_scale::apply(window, cx);
-        let guide = self.desktop.as_ref().and_then(Desktop::guide);
         let language = self
             .desktop
             .as_ref()
@@ -57,17 +66,52 @@ impl Render for SetupWindow {
             .as_ref()
             .filter(|_| translucent && !hidden)
             .map_or(1., |desktop| desktop.settings.panel_opacity());
-        let style = Style::new(window, language, opacity, cx);
+        let mut style = Style::new(window, language, opacity, cx);
+        style.voices = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.meeting.as_ref())
+            .is_some_and(|live| live.is_compact() || landscape::fits(window));
+        page::draw_with(style.theme);
         if primary {
             self.prepare_actions(window, cx);
         }
         let accessibility = self.accessibility_frame(window, cx);
         if !primary {
+            let window_id = window.window_handle().window_id();
+            if let Some(settings) = self
+                .settings_window
+                .as_mut()
+                .filter(|settings| settings.handle.window_id() == window_id)
+            {
+                if std::mem::take(&mut settings.reveal_page) {
+                    settings.page_anchor.scroll_to(window, cx);
+                    window.request_animation_frame();
+                }
+            }
             return self
                 .settings_for_window(window)
                 .map_or_else(div, |settings| {
                     render_settings_window(self, settings, accessibility.as_ref(), style, cx)
                 });
+        }
+        // An answer that stands on the panel has been seen. Elsewhere it marks
+        // its tab, and the panel never moves for it. Under Actions it is not.
+        let panel_shown = !hidden
+            && self.actions.is_none()
+            && self.settings_window.is_none()
+            && self.hint_shortcut_editor.is_none()
+            && !self
+                .display_share
+                .as_ref()
+                .is_some_and(|owner| owner.confirming);
+        if let Some(live) = self
+            .desktop
+            .as_mut()
+            .and_then(|desktop| desktop.meeting.as_mut())
+            .filter(|live| panel_shown && live.expanded && live.answer_on_screen())
+        {
+            live.view.unseen_answer = None;
         }
         let action_frame = accessibility.as_ref().filter(|_| self.actions.is_some());
         let accessibility = accessibility.as_ref().filter(|_| self.actions.is_none());
@@ -76,176 +120,52 @@ impl Render for SetupWindow {
             .as_ref()
             .and_then(|desktop| desktop.meeting.as_ref());
         let compact = live.is_some_and(LiveMeeting::is_compact);
-        let confirming_end = live.is_some_and(|live| live.confirm_end);
 
-        let backdrop = style.backdrop;
         let confirmation = self.display_share.as_ref().filter(|owner| owner.confirming);
-        let screen = match (hidden, confirmation, self.desktop.as_ref(), live) {
-            (true, _, _, _) => div(),
-            (_, _, _, _) if self.settings_window.is_some() => style.card().child(style.t(
-                "Close Freely Settings to continue meeting preparation.",
-                "Закройте настройки Freely, чтобы продолжить подготовку к встрече.",
-            )),
-            (_, Some(owner), _, _) => {
-                render_display_share_confirmation(owner, accessibility, style, cx)
+        let covered = self.settings_window.is_some() || confirmation.is_some();
+        let mut enter = None;
+        let mut scroll = Default::default();
+        let page: AnyElement = match (self.desktop.as_ref(), live) {
+            _ if hidden => div().into_any_element(),
+            (_, Some(_)) if compact && !covered => {
+                render_strip(self, accessibility, style, cx).into_any_element()
             }
-            (_, _, _, Some(live)) if compact => {
-                render_compact_meeting(live, accessibility, style, cx)
+            (desktop, _) => {
+                let mut screen = match (confirmation, desktop) {
+                    _ if self.settings_window.is_some() => {
+                        render_settings_elsewhere(self, accessibility, style, cx)
+                    }
+                    (Some(owner), _) => {
+                        render_display_share_confirmation(owner, accessibility, style, cx)
+                    }
+                    (None, Some(desktop)) => {
+                        render_desktop(desktop, self, accessibility, style, window, cx)
+                    }
+                    (None, None) => render_loading(style),
+                };
+                enter = screen.take_enter();
+                scroll = screen.scrolled(&self.page_scroll);
+                let tools = self.header_tools(accessibility, style, cx);
+                self.with_notices(screen, &tools, accessibility, style, cx)
+                    .draw(tools, style)
+                    .into_any_element()
             }
-            (_, _, Some(desktop), _) => render_desktop(desktop, self, accessibility, style, cx),
-            _ => div()
-                .child(
-                    div()
-                        .text_xl()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Prepare a meeting"),
-                )
-                .child(style.muted("Speech is local by default. Capture is off.")),
         };
-        let meeting = live.filter(|live| {
-            !hidden
-                && self.settings_window.is_none()
-                && confirmation.is_none()
-                && !live.confirm_end
-                && self.hint_shortcut_editor.is_none()
-        });
-        let toolbar = meeting.map(|live| meeting::toolbar(live, self, accessibility, style, cx));
-        // Leave room for the reading pane. When enlarged text or a very small
-        // window needs extra rows, scroll all controls with the content.
-        let size = window.viewport_size();
-        let pin_toolbar = !compact
-            && size.width >= window.rem_size() * 27.
-            && size.height >= window.rem_size() * 17.;
-        let (pinned, scrolling) = if pin_toolbar {
-            (toolbar, None)
-        } else {
-            (None, toolbar)
-        };
-        let privacy_control = (!hidden
-            && self.settings_window.is_none()
-            && confirmation.is_none()
-            && !confirming_end
-            && meeting.is_none()
-            && self
-                .desktop
-                .as_ref()
-                .is_some_and(|desktop| !desktop.stopping))
-        .then(|| {
-            let status = self.privacy_status();
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(style.privacy_toggle(status, accessibility, cx))
-                        .when(self.primary_privacy_control_visible(), |row| {
-                            row.child(style.setup_control(
-                                cx,
-                                accessibility,
-                                AccessibilityTarget::PrepareDisplayPrivacy,
-                                "display-privacy-confirm",
-                                style.t(
-                                    "Hide Freely for full-display sharing",
-                                    "Скрыть Freely для показа всего экрана",
-                                ),
-                                false,
-                            ))
-                        }),
-                )
-                .children(style.privacy_notice(status, false, accessibility, cx))
-                .when_some(
-                    self.display_share.as_ref().and_then(|owner| owner.notice),
-                    |control, notice| {
-                        control.child(style.muted(display_privacy_notice(style, notice)))
-                    },
-                )
-        });
-        let (above_screen, below_screen) = if guide.is_some() {
-            (None, privacy_control.map(|control| control.mt_4()))
-        } else {
-            (privacy_control.map(|control| control.mb_3()), None)
-        };
+        self.on_enter = enter;
+        self.turn_to(scroll.0, window, cx);
+        self.page_scroll = scroll;
 
         div()
             .relative()
             .size_full()
-            .bg(backdrop.fill)
+            .child(self.render_horizon(compact, hidden, style, window))
             .track_focus(&self.action_focus)
+            .capture_any_mouse_down(cx.listener(Self::pointer_down))
             .capture_key_down(cx.listener(Self::actions_key_down))
             .capture_key_up(cx.listener(Self::actions_key_up))
             .on_key_down(cx.listener(Self::panel_navigation))
-            .when(backdrop.content_tint.is_some(), |root| {
-                if compact {
-                    root.p_1()
-                } else {
-                    root.p_2()
-                }
-            })
             .text_color(rgb(style.ink))
-            .child(
-                div()
-                    .id("primary-column")
-                    .tab_group()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .when_some(backdrop.content_tint, |panel, tint| panel.bg(tint))
-                    .when_some(pinned, |panel, toolbar| {
-                        panel.child(
-                            toolbar
-                                .flex_none()
-                                .px_3()
-                                .py_2()
-                                .border_b_1()
-                                .border_color(rgb(style.outline)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(if compact {
-                                "meeting-bar"
-                            } else if confirming_end {
-                                "end-confirmation"
-                            } else if self.speech_consent.is_some() {
-                                "cloud-speech-consent"
-                            } else if self.speech_setup.is_some() {
-                                "cloud-speech-setup"
-                            } else if let Some(guide) =
-                                guide.filter(|_| self.settings_chrome_visible())
-                            {
-                                // Each page owns scroll and focus state. A long provider form
-                                // must not reopen a later step scrolled past its heading.
-                                match guide.step {
-                                    Step::Welcome => "welcome",
-                                    Step::Audio => "guide-audio",
-                                    Step::Speech => "guide-speech",
-                                    Step::Answers => "guide-answers",
-                                    Step::Ready => "guide-ready",
-                                }
-                            } else {
-                                "meeting-panel"
-                            })
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_y_scroll()
-                            .when(compact, |panel| panel.px_2().py_1())
-                            .when(!compact && meeting.is_some(), |panel| panel.p_3())
-                            .when(!compact && meeting.is_none(), |panel| panel.p_6())
-                            .when_some(meeting.filter(|_| !compact), |panel, live| {
-                                panel.track_scroll(&live.panel_scroll)
-                            })
-                            .when_some(scrolling, |panel, toolbar| panel.child(toolbar.mb_1()))
-                            .children(above_screen)
-                            .child(screen)
-                            .children(below_screen),
-                    ),
-            )
+            .child(page)
             .children(self.render_actions(window, action_frame, style, cx))
             .when_some(accessibility.or(action_frame), |root, frame| {
                 root.child(frame.flush_marker())
@@ -264,17 +184,123 @@ impl Render for SetupWindow {
     }
 }
 
+/// The meeting in one strip: its controls, then the most important line.
+fn render_strip(
+    view: &SetupWindow,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> impl IntoElement {
+    let controls = view
+        .hint_shortcut_editor
+        .is_none()
+        .then(|| meeting::compact(accessibility, style, cx).mb_1());
+    div()
+        .id("primary-column")
+        .relative()
+        .tab_group()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id("meeting-bar")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .px_2()
+                .py_1()
+                .children(controls)
+                .child(render_compact_meeting(accessibility, style, cx)),
+        )
+}
+
 impl SetupWindow {
+    /// The running meeting while its own page is on the panel, and not one of
+    /// the pages that open over it.
+    pub(super) fn meeting_page(&self) -> Option<&LiveMeeting> {
+        let live = self.desktop.as_ref()?.meeting.as_ref()?;
+        let covered = live.confirm_end
+            || self.hint_shortcut_editor.is_some()
+            || (self.context_settings.is_some() && !live.saving);
+        (!covered).then_some(live)
+    }
+
+    pub(super) fn asks_to_end(&self) -> bool {
+        self.desktop
+            .as_ref()
+            .and_then(|desktop| desktop.meeting.as_ref())
+            .is_some_and(|live| live.confirm_end)
+    }
+
+    /// Adds what the window itself has to say to a page: privacy that Windows
+    /// refused, and what came of hiding the panel. The meeting's page says
+    /// both itself, and a page without the window's tools says neither. Nor
+    /// does End, which asks one question.
+    fn with_notices(
+        &self,
+        screen: Screen,
+        tools: &Tools,
+        accessibility: Option<&AccessibilityFrame>,
+        style: Style,
+        cx: &Context<Self>,
+    ) -> Screen {
+        if tools.privacy.is_none() || self.asks_to_end() || self.meeting_page().is_some() {
+            return screen;
+        }
+        let hiding = self
+            .display_share
+            .as_ref()
+            .and_then(|owner| owner.notice)
+            .map(|notice| page::status(Tone::Accent, display_privacy_notice(style, notice)));
+        screen
+            .held(style.privacy_failure(self.privacy_status(), accessibility, cx))
+            .held(hiding)
+    }
+
+    /// The control that had the keyboard can leave with its page. The window
+    /// takes over then, or Tab, Enter and Escape would reach nothing.
+    pub(super) fn keep_keyboard(window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_focus_lost(window, |view, window, _| {
+            let focus = view
+                .settings_for_window(window)
+                .map_or(&view.action_focus, |settings| &settings.focus);
+            window.focus(focus);
+        })
+        .detach();
+    }
+
+    /// The control under the pointer gets the keyboard, but Enter stays with
+    /// the page.
+    fn pointer_down(&mut self, _: &MouseDownEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.pointed = true;
+    }
+
+    /// What scrolls in this window.
+    fn scroll_in(&self, window: &Window) -> &gpui::ScrollHandle {
+        if let Some(settings) = self.settings_for_window(window) {
+            return &settings.scroll;
+        }
+        // The answer and the transcript scroll by themselves in their page.
+        self.meeting_page()
+            .filter(|_| self.page_scroll.0 == meeting::PAGE)
+            .map_or(&self.page_scroll.1, LiveMeeting::scroll)
+    }
+
     fn panel_navigation(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // While Settings owns input, the panel keeps Tab so the keyboard can
+        // reach Return to Settings, and nothing else.
+        let settings_elsewhere = self.primary_window(window) && self.settings_window.is_some();
         if self.actions.is_some()
             || self.display_ui_hidden()
             || self.native_dialog_open()
-            || !self.settings_accepts_control(window)
+            || (!settings_elsewhere && !self.settings_accepts_control(window))
         {
             return;
         }
@@ -284,18 +310,35 @@ impl SetupWindow {
             return;
         }
         if key == "tab" && !mods.control {
+            self.pointed = false;
             if mods.shift {
                 window.focus_prev();
             } else {
                 window.focus_next();
             }
-        } else if !mods.shift
+            self.follow_keyboard(window, cx);
+        } else if !settings_elsewhere
+            && !mods.shift
             && ((!mods.control && key == "escape")
                 || (mods.control && super::keyboard::command_key(key) == "["))
         {
             if !event.is_held {
                 self.back_from_panel(window, cx);
             }
+        } else if key == "enter" && !mods.modified() {
+            // A control that Tab went to runs itself on Enter, and a field
+            // knows what Enter means in it. A click leaves Enter to the page.
+            let (resting, step) = match self.settings_for_window(window) {
+                Some(settings) => (&settings.focus, settings.on_enter.borrow().clone()),
+                None => (&self.action_focus, self.on_enter.clone()),
+            };
+            let free = resting.is_focused(window) || self.pointed;
+            let Some(step) = step.filter(|_| free && !event.is_held) else {
+                return;
+            };
+            // Letting go of Enter would press the control that was clicked.
+            window.focus(resting);
+            step(self, window, cx);
         } else {
             return;
         }
@@ -322,26 +365,29 @@ impl SetupWindow {
             self.cancel_speech_consent(cx);
         } else if self.pending_plan_start.is_some() {
             self.cancel_pending_plan_start(cx);
-        } else if let Some(editor) = &self.speech_setup {
-            if editor.review().is_some() {
-                self.cancel_chunked_test(cx);
-            } else {
-                self.close_speech_setup(cx);
-            }
+        } else if self.speech_setup.is_some() {
+            self.back_in_speech_setup(cx);
         } else if self.chatgpt_settings.is_some() {
             self.close_chatgpt_settings(cx);
         } else if self.grok_build_settings.is_some() {
-            self.close_grok_build_settings(cx);
+            self.grok_build_step(super::grok_build_settings::Step::Back, cx);
         } else if self.answer_setup.is_some() {
-            self.close_answers(cx);
+            // Esc goes one step back, as the way back in the water does.
+            self.leave_answer_page(cx);
         } else if let Some(context) = &self.context_settings {
+            // Esc closes the innermost question first and never discards
+            // unsaved instructions without asking.
             if context.confirming_delete() {
                 self.profile_action(freely_desktop::profiles::Action::CancelDelete, window, cx);
+            } else if context.confirming_discard() {
+                self.keep_editing_context(cx);
             } else {
-                self.close_context_settings(cx);
+                self.leave_context_settings(cx);
             }
         } else if let Some(meeting) = live {
-            if meeting.screen_control.blocks_questions() {
+            if meeting.view.confirm_stop_cloud {
+                self.ask_to_stop_cloud_speech(false, cx);
+            } else if meeting.screen_blocks() {
                 self.close_screen_context(window, cx);
             } else if meeting.presentation.picker.is_some() {
                 self.close_presentation_picker(cx);
@@ -349,9 +395,9 @@ impl SetupWindow {
                 self.set_meeting_preferences(false, cx);
             } else if meeting.transcript_selection.is_some() {
                 self.jump_to_latest(cx);
-            } else if meeting.expanded {
-                self.collapse_meeting(window, cx);
             }
+            // Esc closes what is open inside the panel and never resizes the
+            // window. Collapse is an explicit command.
         } else if self
             .settings_for_window(window)
             .is_some_and(|settings| settings.section != Section::Audio)
@@ -364,10 +410,76 @@ impl SetupWindow {
             cx.notify();
         } else if !self.primary_window(window) {
             self.close_settings(cx);
+        } else if self.prepare_part.is_some() {
+            self.close_part(cx);
         } else {
             self.guide_action(GuideAction::Back, cx);
         }
     }
+}
+
+/// The panel while Settings is open in its own window. Settings owns input
+/// until it closes; this page says so and brings that window back.
+fn render_settings_elsewhere(
+    view: &SetupWindow,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Screen {
+    let label = style.t("Return to Settings", "Вернуться в настройки");
+    let enabled = !view.native_dialog_open();
+    let button = page::primary("return-to-settings", label)
+        .disabled(!enabled)
+        .build(style.theme)
+        .when(enabled, |button| {
+            // The usual control guard refuses input here because Settings
+            // owns it, so this one action checks the panel itself.
+            button.on_click(cx.listener(|view, _, window, cx| {
+                if view.actions.is_none() && view.primary_window(window) {
+                    invoke_setup(AccessibilityTarget::ReturnToSettings, view, window, cx);
+                }
+            }))
+        })
+        .when_some(accessibility, |button, frame| {
+            button.relative().child(frame.marker(
+                AccessibilityTarget::ReturnToSettings,
+                label.to_owned(),
+                None,
+            ))
+        });
+    let ui = Ui {
+        style,
+        frame: accessibility,
+        cx,
+    };
+    let body = page::stack().child(ui.sentence(style.t(
+        "Close Freely Settings to continue meeting preparation.",
+        "Закройте настройки Freely, чтобы продолжить подготовку к встрече.",
+    )));
+    ui.screen(
+        "settings-elsewhere",
+        style.t("Freely Settings is open", "Открыты настройки Freely"),
+        body,
+    )
+    .primary(label, button)
+    .enter(enabled.then_some(
+        |view: &mut SetupWindow, window: &mut Window, cx: &mut Context<SetupWindow>| {
+            invoke_setup(AccessibilityTarget::ReturnToSettings, view, window, cx);
+        },
+    ))
+}
+
+/// The panel before the saved settings are read.
+fn render_loading(style: Style) -> Screen {
+    let body = page::stack().child(page::working_note(
+        "loading-settings",
+        style.t(
+            "Loading your settings. Nothing is heard yet.",
+            "Загружаем настройки. Freely пока ничего не слышит.",
+        ),
+    ));
+    let headline = style.t("Prepare a meeting", "Подготовка к встрече");
+    Screen::new("meeting-panel", headline, body)
 }
 
 fn render_desktop(
@@ -375,11 +487,16 @@ fn render_desktop(
     view: &SetupWindow,
     accessibility: Option<&AccessibilityFrame>,
     style: Style,
+    window: &mut Window,
     cx: &Context<SetupWindow>,
-) -> Div {
-    if let Some(settings) = view.context_settings.as_ref().filter(|_| desktop.is_idle()) {
-        return context_settings::render(settings, style, cx);
-    }
+) -> Screen {
+    let context_settings = view.context_settings.as_ref().filter(|_| {
+        desktop.is_idle()
+            || desktop
+                .meeting
+                .as_ref()
+                .is_some_and(|live| !live.confirm_end && !live.saving)
+    });
     let shortcut_editor = view.hint_shortcut_editor.as_ref().filter(|_| {
         !desktop.stopping
             && desktop
@@ -387,7 +504,10 @@ fn render_desktop(
                 .as_ref()
                 .is_none_or(|live| !live.confirm_end)
     });
-    let content = if let Some(editor) = shortcut_editor {
+    let mut kind = Kind::Other;
+    let screen = if let Some(settings) = context_settings {
+        context_settings::render(settings, accessibility, style, cx)
+    } else if let Some(editor) = shortcut_editor {
         render_hint_shortcut_editor(
             desktop,
             editor,
@@ -398,132 +518,145 @@ fn render_desktop(
         )
     } else {
         match desktop.meeting.as_ref() {
-            Some(live) => render_meeting(live, view, accessibility, style, cx),
-            None if desktop.stopping => {
-                div().child(style.t("Ending meeting…", "Завершаем встречу…"))
+            Some(live) => render_meeting(live, view, accessibility, style, window, cx),
+            None if desktop.stopping => render_ending(accessibility, style, cx),
+            None if view.pending_plan_start.is_some() => {
+                render_plan_check(desktop, accessibility, style, cx)
             }
-            None if view.pending_plan_start.is_some() => style
-                .card()
-                .child(
-                    style.muted(if desktop.settings.grok_build_answer.is_some() {
-                        style.t(
-                            "Checking the selected Grok Build model…",
-                            "Проверяем выбранную модель Grok Build…",
-                        )
-                    } else {
-                        style.t(
-                            "Checking the selected ChatGPT account and model…",
-                            "Проверяем выбранный аккаунт ChatGPT и модель…",
-                        )
-                    }),
-                )
-                .when_some(selected_answer(desktop, style), |panel, model| {
-                    panel.child(style.muted(model))
-                })
-                .child(style.control(
-                    cx,
-                    "cancel-plan-start",
-                    style.t("Cancel start", "Отменить запуск"),
-                    false,
-                    SetupWindow::cancel_pending_plan_start,
-                )),
-            None => render_preparation(desktop, view, accessibility, style, cx),
+            None => {
+                let (screen, shown) = render_preparation(desktop, view, accessibility, style, cx);
+                let start_failed = desktop.start_failure().is_some();
+                if shown == Kind::Prepare || (shown == Kind::Guide(Step::Ready) && start_failed) {
+                    // It says what failed in its own headline or list.
+                    return screen;
+                }
+                kind = shown;
+                screen
+            }
         }
     };
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(content)
-        .when(view.can_open_settings(), |column| {
-            column.child(style.actions_button(cx, accessibility, false))
-        })
-        .when(
-            desktop.guide().is_none() && view.diagnostics_visible(),
-            |column| column.child(diagnostics::render(view, None, style, cx)),
-        )
-        .when(
-            desktop.onboarding.is_none()
-                && desktop.is_idle()
-                && view.speech_consent.is_none()
-                && view.pending_plan_start.is_none(),
-            |element| element.child(render_updates(&desktop.update_check, style, cx)),
-        )
-        .when_some(desktop.error.as_ref(), |element, error| {
-            let meeting_accessibility = accessibility.filter(|_| {
-                desktop.guide().is_some()
-                    || view.answer_setup.is_some()
-                    || view.next_answer_language().is_some()
-                    || desktop
-                        .meeting
-                        .as_ref()
-                        .is_some_and(|live| live.confirm_end && !live.saving)
-            });
-            element.child(style.window_feedback(error.clone(), meeting_accessibility))
-        })
+    screen.held(desktop.failure().map(|error| {
+        let failure = feedback::describe(error, style.russian());
+        // A source list on screen reports its own failure as the window
+        // feedback status. The banner is read as text there instead of
+        // painting that target twice.
+        if sources_report_feedback(kind, desktop.sources.error.is_some()) {
+            let label = failure.label();
+            return controls::readable(
+                accessibility,
+                feedback::failure_banner(style, &failure, None),
+                label,
+            );
+        }
+        // These pages publish the banner as the window feedback status.
+        let feedback_accessibility = accessibility.filter(|_| {
+            kind == Kind::PlanEditor
+                || desktop.guide().is_some()
+                || view.answer_setup.is_some()
+                || view.next_answer_language().is_some()
+                || desktop
+                    .meeting
+                    .as_ref()
+                    .is_some_and(|live| live.confirm_end && !live.saving)
+        });
+        feedback::failure_banner(style, &failure, feedback_accessibility)
+    }))
 }
 
-fn render_updates(state: &UpdateCheck, style: Style, cx: &Context<SetupWindow>) -> Div {
-    let status = match state {
-        UpdateCheck::Idle => None,
-        UpdateCheck::Checking => Some(
-            style
-                .t("Checking for updates…", "Проверяем обновления…")
-                .into(),
-        ),
-        UpdateCheck::Checked(UpdateStatus::Current) => Some(
-            style
-                .t(
-                    "Freely is up to date.",
-                    "Установлена актуальная версия Freely.",
-                )
-                .into(),
-        ),
-        UpdateCheck::Checked(UpdateStatus::Available(tag)) => Some(format!(
-            "{} {tag}",
-            style.t("Available version", "Доступная версия"),
-        )),
-        UpdateCheck::Checked(UpdateStatus::Unpublished) => Some(
-            style
-                .t("Stable release pending.", "Ожидается стабильный выпуск.")
-                .into(),
-        ),
-        UpdateCheck::Failed => Some(
-            style
-                .t("Update check failed.", "Не удалось проверить обновления.")
-                .into(),
-        ),
+/// The previous meeting is still closing. The page says so once, and a
+/// screen reader also hears why Start waits.
+fn render_ending(
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Screen {
+    let ui = Ui {
+        style,
+        frame: accessibility,
+        cx,
     };
-    style
-        .card()
-        .when_some(status, |card, status| card.child(style.muted(status)))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .when(!matches!(state, UpdateCheck::Checking), |actions| {
-                    actions.child(style.control(
-                        cx,
-                        "check-for-updates",
-                        style.t("Check for updates", "Проверить обновления"),
-                        false,
-                        SetupWindow::check_updates,
-                    ))
-                })
-                .when(
-                    matches!(state, UpdateCheck::Checked(UpdateStatus::Available(_))),
-                    |actions| {
-                        actions.child(style.control(
-                            cx,
-                            "open-freely-release",
-                            style.t("Open release page", "Открыть страницу выпуска"),
-                            true,
-                            |_, cx| cx.open_url(RELEASES_URL),
-                        ))
-                    },
-                ),
+    let closing = style.t(
+        "Freely is closing the audio of the last meeting.",
+        "Freely закрывает звук прошлой встречи.",
+    );
+    let body = page::stack().child(
+        page::working_note("ending-meeting", closing)
+            .relative()
+            .children(ui.announces(AccessibilityTarget::WindowFeedback, closing)),
+    );
+    let headline = style.t("Ending the meeting…", "Завершаем встречу…");
+    let screen = ui.screen("meeting-panel", headline, body);
+    let label = style.t("Start meeting", "Начать встречу");
+    let start = Next {
+        id: "start",
+        label,
+        press: Press::from(AccessibilityTarget::StartMeeting).held(true),
+    };
+    let reason = setup::Requirement::PreviousMeeting.copy(style);
+    ui.primary_named(screen, start, format!("{label} · {reason}"))
+        .keycap()
+}
+
+/// The saved AI plan is checked before a meeting that will use it.
+fn render_plan_check(
+    desktop: &Desktop,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Screen {
+    let ui = Ui {
+        style,
+        frame: accessibility,
+        cx,
+    };
+    let checking = if desktop.settings.grok_build_answer.is_some() {
+        style.t(
+            "Checking the selected Grok Build model…",
+            "Проверяем выбранную модель Grok Build…",
         )
+    } else {
+        style.t(
+            "Checking the selected ChatGPT account and model…",
+            "Проверяем выбранный аккаунт ChatGPT и модель…",
+        )
+    };
+    let body = page::stack()
+        .gap(px(space::S))
+        .child(
+            page::working_note("checking-plan", checking)
+                .relative()
+                .children(ui.announces(AccessibilityTarget::WindowFeedback, checking)),
+        )
+        .children(selected_answer(desktop, style).map(|answer| ui.sentence(answer)));
+    // Where every page has its way back, and away from the place of Start,
+    // so that a double click there cannot take the start back.
+    let cancel = ui.way_back(
+        "cancel-plan-start",
+        style.t("Cancel start", "Отменить запуск"),
+        AccessibilityTarget::CancelStart,
+    );
+    ui.screen("meeting-panel", style.t("Starting…", "Запуск…"), body)
+        .back(Some(cancel))
+}
+
+/// What stands on the panel before a meeting, so a failure is said once and
+/// where it belongs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// The returning person's Prepare page, or one of its parts.
+    Prepare,
+    /// A first-run guide step.
+    Guide(Step),
+    /// The ChatGPT plan or Grok Build editor.
+    PlanEditor,
+    /// Another editor, a question or a meeting.
+    Other,
+}
+
+/// Whether the page's own source list paints the window feedback status for
+/// a source failure. Prepare's Audio page says it by itself.
+fn sources_report_feedback(kind: Kind, sources_failed: bool) -> bool {
+    sources_failed && kind == Kind::Guide(Step::Audio)
 }
 
 fn render_preparation(
@@ -532,28 +665,52 @@ fn render_preparation(
     accessibility: Option<&AccessibilityFrame>,
     style: Style,
     cx: &Context<SetupWindow>,
-) -> Div {
+) -> (Screen, Kind) {
     if let Some(settings) = &view.chatgpt_settings {
-        chatgpt_settings::render(settings, style, cx)
+        let rejected = desktop.answers_rejected();
+        let screen = chatgpt_settings::render_marked(settings, rejected, accessibility, style, cx);
+        (screen, Kind::PlanEditor)
     } else if let Some(settings) = &view.grok_build_settings {
-        grok_build_settings::render(desktop, settings, style, cx)
+        let screen =
+            grok_build_settings::render_marked(desktop, settings, accessibility, style, cx);
+        (screen, Kind::PlanEditor)
     } else if let Some(start) = &view.speech_consent {
-        render_speech_consent(desktop, start, accessibility, style, cx)
+        let screen = render_speech_consent(desktop, start, accessibility, style, cx);
+        (screen, Kind::Other)
     } else if let Some(editor) = &view.speech_setup {
-        render_speech_setup(desktop, editor, false, style, cx)
+        let screen = render_speech_setup(desktop, editor, accessibility, style, cx);
+        (screen, Kind::Other)
     } else if let Some(editor) = &view.answer_setup {
-        render_answer_setup(desktop, editor, accessibility, false, style, cx)
+        let screen = render_answer_setup(desktop, editor, accessibility, style, cx);
+        (screen, Kind::Other)
     } else if let Some(guide) = desktop.guide() {
-        onboarding::render(guide, desktop, view, accessibility, style, cx)
+        let screen = onboarding::render(guide, desktop, view, accessibility, style, cx);
+        (screen, Kind::Guide(guide.step))
     } else {
-        render_setup(
-            desktop,
-            view.transcription_only,
-            view.local_model_options_open,
-            view.meeting_context_draft.as_ref(),
-            accessibility,
-            style,
-            cx,
-        )
+        let screen = render_setup(desktop, view, accessibility, style, cx);
+        (screen, Kind::Prepare)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_failure_is_the_window_feedback_only_where_its_list_is_shown() {
+        let audio = Kind::Guide(Step::Audio);
+        assert!(sources_report_feedback(audio, true));
+        assert!(!sources_report_feedback(audio, false));
+        for kind in [
+            Kind::Prepare,
+            Kind::Guide(Step::Welcome),
+            Kind::Guide(Step::Speech),
+            Kind::Guide(Step::Answers),
+            Kind::Guide(Step::Ready),
+            Kind::PlanEditor,
+            Kind::Other,
+        ] {
+            assert!(!sources_report_feedback(kind, true));
+        }
     }
 }

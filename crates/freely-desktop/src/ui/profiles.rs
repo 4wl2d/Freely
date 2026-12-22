@@ -2,7 +2,7 @@
 //! pickers return a copy of the text, never a path stored in Desktop settings.
 use freely_storage::{
     AppPreferences, DesktopSettings, DesktopSettingsStore, MeetingContextPreset, PreferencesError,
-    UserProfile, MAXIMUM_CUSTOM_PROFILES,
+    UserProfile, MAXIMUM_CUSTOM_PROFILES, MAXIMUM_IMPORT_BYTES,
 };
 use uuid::Uuid;
 
@@ -46,7 +46,7 @@ impl Action {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Field {
     Name,
     Role,
@@ -60,7 +60,8 @@ pub enum Field {
 }
 
 impl Field {
-    const ALL: [Self; 9] = [
+    /// The fields in the order the editor lists them.
+    pub const ALL: [Self; 9] = [
         Self::Name,
         Self::Role,
         Self::Background,
@@ -89,6 +90,26 @@ impl Field {
         } else {
             en
         }
+    }
+
+    /// The most a custom profile keeps in this field, in UTF-8 bytes. It
+    /// matches the check in [`UserProfile::validate`].
+    pub fn limit(self) -> usize {
+        match self {
+            Self::Name => 120,
+            Self::Role => 2_048,
+            Self::Preferences => 4_096,
+            Self::Background | Self::Project => 16_384,
+            Self::Stack | Self::Vocabulary | Self::Instructions => 8_192,
+            Self::Imported => MAXIMUM_IMPORT_BYTES,
+        }
+    }
+
+    /// How much room is left for `text` in this field, in UTF-8 bytes.
+    /// Cyrillic letters take two bytes each, so the room shrinks faster.
+    /// A negative value is the amount to remove before the profile saves.
+    pub fn remaining(self, text: &str) -> isize {
+        self.limit() as isize - text.len() as isize
     }
 
     fn value(self, profile: &mut UserProfile) -> &mut String {
@@ -182,6 +203,43 @@ impl Editor {
         self.profiles.iter().position(|profile| profile.id == id)
     }
 
+    /// The custom profiles as a list shows them: id, name and role.
+    pub fn entries(&self) -> impl Iterator<Item = (Uuid, &str, &str)> {
+        self.profiles
+            .iter()
+            .map(|profile| (profile.id, profile.name.as_str(), profile.role.as_str()))
+    }
+
+    /// The profile or preset the next meeting would use.
+    pub fn selected(&self) -> Option<Uuid> {
+        self.selected
+    }
+
+    /// The preset that was in use when the editor opened. It stays a choice
+    /// beside the custom profiles.
+    pub fn saved_preset(&self) -> Option<MeetingContextPreset> {
+        MeetingContextPreset::ALL
+            .into_iter()
+            .find(|preset| Some(preset.id()) == self.expected_selection)
+    }
+
+    /// The name of the profile a delete is asking about.
+    pub fn deleting(&self) -> Option<&str> {
+        self.index()
+            .filter(|_| self.mode == Mode::ConfirmDelete)
+            .map(|index| self.profiles[index].name.as_str())
+    }
+
+    /// Whether `field` of the chosen profile holds anything.
+    pub fn filled(&self, field: Field) -> bool {
+        self.index().is_some_and(|index| {
+            !field
+                .value(&mut self.profiles[index].clone())
+                .trim()
+                .is_empty()
+        })
+    }
+
     pub fn field(&self) -> Option<Field> {
         self.index()
             .filter(|_| self.mode == Mode::Editing)
@@ -194,37 +252,20 @@ impl Editor {
         Some(field.value(&mut self.profiles[index]))
     }
 
-    pub fn title(&self, russian: bool) -> String {
-        if let Some(index) = self.index() {
-            let profile = &self.profiles[index];
-            format!("{}/{} · {}", index + 1, self.profiles.len(), profile.name)
-        } else if self.selected.is_some() {
-            if russian {
-                "Выбран пресет"
-            } else {
-                "Using a preset"
-            }
-            .into()
-        } else {
-            Action::None.label(russian).into()
+    /// Whether closing now would drop work: a profile or the chosen profile
+    /// differs from what was read, or `text`, the open field as typed,
+    /// differs from its value. Unknown text (still composing) counts.
+    pub fn has_unsaved_changes(&self, text: Option<&str>) -> bool {
+        let saved = self.expected.iter().filter(|profile| custom(profile));
+        if !saved.eq(self.profiles.iter()) || self.selected != self.expected_selection {
+            return true;
         }
-    }
-
-    pub fn message(&self, russian: bool) -> &'static str {
-        let (en, ru) = match self.notice {
-            Some(Notice::Composing) => ("Finish composing the text first.", "Сначала завершите ввод текста."),
-            Some(Notice::Invalid) => ("Enter a profile name and check the field length.", "Введите название профиля и проверьте длину поля."),
-            Some(Notice::ImportFailed) => ("Choose a nonempty UTF-8 .txt, .md or .markdown file up to 128 KiB.", "Выберите непустой файл UTF-8 .txt, .md или .markdown до 128 КиБ."),
-            Some(Notice::SaveFailed) => ("Could not save the profiles. Your draft is still here.", "Не удалось сохранить профили. Черновик остался здесь."),
-            Some(Notice::Changed) => ("Profiles changed. Cancel and reopen to review.", "Профили изменились. Отмените изменения и откройте заново."),
-            None if self.mode == Mode::ConfirmDelete => ("Delete this profile when you save? The source file will stay intact.", "Удалить этот профиль при сохранении? Исходный файл останется без изменений."),
-            None if self.importing() => ("Importing a copy…", "Импорт копии…"),
-            None => ("Saved locally as plain text. Only the selected profile can be sent to your answer model. Import replaces the draft’s imported text.", "Хранится локально в открытом виде. Модель может получить только выбранный профиль. Импорт заменит импортированный текст в черновике."),
-        };
-        if russian {
-            ru
-        } else {
-            en
+        match (self.index(), self.field()) {
+            (Some(index), Some(field)) => text.is_none_or(|text| {
+                let mut profile = self.profiles[index].clone();
+                field.value(&mut profile).as_str() != text
+            }),
+            _ => false,
         }
     }
 
@@ -271,21 +312,9 @@ impl Editor {
         if action == Action::Close {
             return Effect::Close;
         }
-        if let (Some(index), Some(field)) = (self.index(), self.field()) {
-            let Some(text) = text else {
-                self.notice = Some(Notice::Composing);
-                return Effect::Keep;
-            };
-            let profile = &mut self.profiles[index];
-            let previous = std::mem::replace(field.value(profile), text);
-            if profile.validate().is_err() {
-                *field.value(profile) = previous;
-                self.notice = Some(Notice::Invalid);
-                return Effect::Keep;
-            }
+        if !self.keep_text(text) {
+            return Effect::Keep;
         }
-        self.notice = None;
-        self.revision = Uuid::new_v4();
         match action {
             Action::New => {
                 let profile = UserProfile::default();
@@ -339,6 +368,72 @@ impl Editor {
         }
         self.field = Field::Name;
         Effect::Refresh
+    }
+
+    /// [`Action::New`], with a name in the language of the interface. It is
+    /// there to be typed over.
+    pub fn add(&mut self, revision: Uuid, text: Option<String>, russian: bool) -> Effect {
+        let effect = self.act(revision, Action::New, text);
+        if effect == Effect::Refresh {
+            if let Some(profile) = self.profiles.last_mut() {
+                profile.name = Action::New.label(russian).into();
+            }
+        }
+        effect
+    }
+
+    /// Checks the text of the open field and keeps it in the draft. What was
+    /// drawn before then no longer acts.
+    fn keep_text(&mut self, text: Option<String>) -> bool {
+        if let (Some(index), Some(field)) = (self.index(), self.field()) {
+            let Some(text) = text else {
+                self.notice = Some(Notice::Composing);
+                return false;
+            };
+            let profile = &mut self.profiles[index];
+            let previous = std::mem::replace(field.value(profile), text);
+            if profile.validate().is_err() {
+                *field.value(profile) = previous;
+                self.notice = Some(Notice::Invalid);
+                return false;
+            }
+        }
+        self.notice = None;
+        self.revision = Uuid::new_v4();
+        true
+    }
+
+    /// Choose a profile from the list, or the preset that was in use. The
+    /// open field is checked and kept first.
+    pub fn select(&mut self, revision: Uuid, id: Uuid, text: Option<String>) -> Effect {
+        let listed = self.profiles.iter().any(|profile| profile.id == id)
+            || self.saved_preset().is_some_and(|preset| preset.id() == id);
+        if self.revision != revision
+            || self.mode != Mode::Editing
+            || self.selected == Some(id)
+            || !listed
+            || !self.keep_text(text)
+        {
+            return Effect::Keep;
+        }
+        self.selected = Some(id);
+        self.field = Field::Name;
+        Effect::Refresh
+    }
+
+    /// Open `field` directly, as a field list row does. The current text is
+    /// checked and kept exactly as Next field would keep it.
+    pub fn select_field(&mut self, revision: Uuid, field: Field, text: Option<String>) -> Effect {
+        if self.field() == Some(field) && self.revision == revision {
+            return Effect::Keep;
+        }
+        match self.act(revision, Action::NextField, text) {
+            Effect::Refresh => {
+                self.field = field;
+                Effect::Refresh
+            }
+            other => other,
+        }
     }
 
     pub fn imported(

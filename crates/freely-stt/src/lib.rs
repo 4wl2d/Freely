@@ -43,37 +43,60 @@ pub struct SpeechHypothesis {
     pub processing_ms: f64,
 }
 
+/// A cloud transcription failure. Its text reaches the user when a source
+/// stops, so it names the service as the panels do and says what to try.
+/// The panels translate it with `cloud_speech::failure_copy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Error)]
 #[serde(rename_all = "camelCase")]
 pub enum CloudSpeechError {
-    #[error("The cloud speech configuration is invalid. Check the region, model and language.")]
-    Configuration,
     #[error(
-        "Cloud speech authentication failed. Verify the saved credentials in speech settings."
+        "The cloud transcription settings are not valid. Check the region, model and language."
     )]
+    Configuration,
+    #[error("The cloud transcription service refused the credentials. Check them in the cloud transcription settings.")]
     Authentication,
     #[error(
-        "The cloud speech provider limited this connection. Wait before resuming this source."
+        "The cloud transcription service limited this connection. Wait a moment, then try again."
     )]
     RateLimited,
-    #[error(
-        "The cloud speech provider rejected the request. Check the model, language and account."
-    )]
+    #[error("The cloud transcription service rejected the request. Check the model, language and account.")]
     Rejected,
-    #[error("The cloud speech endpoint attempted a redirect. Check the connection settings.")]
-    RedirectDenied,
-    #[error("The cloud speech provider is unavailable. Resume this source to retry.")]
-    Unavailable,
-    #[error("The cloud speech connection timed out. Resume this source to retry.")]
-    TimedOut,
-    #[error("The cloud speech connection closed. Resume this source to reconnect.")]
-    Disconnected,
-    #[error("The cloud speech provider could not read the audio. Resume this source to retry.")]
-    InvalidAudio,
     #[error(
-        "The cloud speech provider returned an invalid response. Resume this source to retry."
+        "The cloud transcription service redirected the connection. Check the server address."
     )]
+    RedirectDenied,
+    #[error("The cloud transcription service is unavailable. Wait a moment, then try again.")]
+    Unavailable,
+    #[error("The cloud transcription service did not answer in time. Check your internet connection, then try again.")]
+    TimedOut,
+    #[error("The connection to the cloud transcription service closed. Check your internet connection, then try again.")]
+    Disconnected,
+    #[error("The cloud transcription service could not read the audio. Try again.")]
+    InvalidAudio,
+    #[error("The cloud transcription service sent an unexpected response. Try again.")]
     Protocol,
+}
+
+impl CloudSpeechError {
+    pub const ALL: [Self; 10] = [
+        Self::Configuration,
+        Self::Authentication,
+        Self::RateLimited,
+        Self::Rejected,
+        Self::RedirectDenied,
+        Self::Unavailable,
+        Self::TimedOut,
+        Self::Disconnected,
+        Self::InvalidAudio,
+        Self::Protocol,
+    ];
+
+    /// The failure a session reported as text.
+    pub fn from_message(message: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|error| error.to_string() == message)
+    }
 }
 
 #[derive(Debug, Error)]

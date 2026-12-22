@@ -41,6 +41,13 @@ pub(super) struct PendingPlanStart {
     admission: freely_desktop::windows_session::CaptureAdmission,
 }
 
+impl PendingPlanStart {
+    /// Tells this start from every other one.
+    pub(super) fn token(&self) -> &Arc<()> {
+        &self.token
+    }
+}
+
 impl Drop for PendingPlanStart {
     fn drop(&mut self) {
         self.abort.abort();
@@ -73,14 +80,11 @@ impl SetupWindow {
         ) else {
             if let Some(desktop) = self.desktop.as_mut() {
                 let message = match desktop.settings.interface_language {
-                    InterfaceLanguage::English => {
-                        "Finish entering the meeting context before starting."
-                    }
-                    InterfaceLanguage::Russian => {
-                        "Завершите ввод контекста встречи перед запуском."
-                    }
+                    // The same words as the reason beside Start meeting.
+                    InterfaceLanguage::English => "Finish the text in Meeting notes first",
+                    InterfaceLanguage::Russian => "Сначала завершите ввод в заметках встречи",
                 };
-                desktop.error = Some(message.into());
+                desktop.fail_start(message.into());
                 cx.notify();
             }
             return;
@@ -162,7 +166,7 @@ impl SetupWindow {
             Ok(StartStep::Started(meeting)) => self.attach_meeting(meeting, window, cx),
             Err(error) => {
                 desktop.note_start_failure(&error);
-                desktop.error = Some(error.to_string());
+                desktop.fail_start(error.to_string());
             }
         }
         cx.notify();
@@ -180,11 +184,12 @@ impl SetupWindow {
         };
         let expected = desktop.settings.clone();
         let recipient = expected.answer_recipient_id();
+        let language = expected.interface_language;
 
         let admission = match freely_desktop::windows_session::Meeting::prepare_capture() {
             Ok(admission) => admission,
             Err(error) => {
-                desktop.error = Some(error.to_string());
+                desktop.fail_start(error.to_string());
                 cx.notify();
                 return;
             }
@@ -211,7 +216,11 @@ impl SetupWindow {
         cx.spawn(async move |this, cx| {
             let result = job
                 .await
-                .context("The answer connection check stopped unexpectedly.")
+                .context(localized(
+                    language,
+                    "The AI connection check stopped unexpectedly. Start the meeting again.",
+                    "Проверка подключения ИИ неожиданно прервалась. Начните встречу снова.",
+                ))
                 .and_then(|result| result);
             let _ = window.update(cx, |_, window, cx| {
                 this.update(cx, |this, cx| {
@@ -240,7 +249,7 @@ impl SetupWindow {
                                 {
                                     desktop.reject_answers();
                                 }
-                                desktop.error = Some(error.to_string());
+                                desktop.fail_start(error.to_string());
                             }
                         }
                     }
@@ -250,6 +259,18 @@ impl SetupWindow {
         })
         .detach();
         cx.notify();
+    }
+}
+
+/// Start failures are shown to the user, so each one carries both languages.
+fn localized(
+    language: InterfaceLanguage,
+    english: &'static str,
+    russian: &'static str,
+) -> &'static str {
+    match language {
+        InterfaceLanguage::English => english,
+        InterfaceLanguage::Russian => russian,
     }
 }
 
@@ -282,10 +303,11 @@ async fn verify_plan(
             budget,
         }
     } else {
-        let selection = expected
-            .chatgpt_answer
-            .as_ref()
-            .context("Missing ChatGPT plan selection")?;
+        let selection = expected.chatgpt_answer.as_ref().context(localized(
+            expected.interface_language,
+            "The selected ChatGPT account is missing. Choose it again in AI answers.",
+            "Выбранный аккаунт ChatGPT не найден. Выберите его снова в разделе «Ответы ИИ».",
+        ))?;
         let store = DesktopSettingsStore::new(directory.clone());
         let vault = Arc::new(move |account| {
             WindowsChatGptPlanVault::open(&directory, account)
@@ -338,7 +360,14 @@ impl Desktop {
         if self.settings.cloud_speech.is_none()
             && self.local_model.selection != self.settings.local_speech
         {
-            self.error = Some("The local speech model changed. Verify it and start again.".into());
+            self.error = Some(
+                localized(
+                    self.settings.interface_language,
+                    "The speech model changed. Freely is checking it. Start the meeting again when it is ready.",
+                    "Модель речи изменилась. Freely проверяет её. Начните встречу снова, когда она будет готова.",
+                )
+                .into(),
+            );
             return Ok(StartStep::RecheckModel);
         }
         selection?;
@@ -354,7 +383,12 @@ impl Desktop {
         );
         ensure!(
             self.can_start(transcription_only),
-            "Audio sources are not ready. Review the sources before starting."
+            "{}",
+            localized(
+                self.settings.interface_language,
+                "Freely is not ready to start. Review audio and transcription, then try again.",
+                "Freely не готов к запуску. Проверьте звук и расшифровку и повторите попытку.",
+            )
         );
         self.error = None;
         self.chooser = None;
@@ -387,8 +421,8 @@ impl Desktop {
         let settings = self.settings.clone().for_meeting(transcription_only);
         let isolated = session::isolated::requested();
         ensure!(!isolated || session::isolated::eligible(&settings),"{}",match self.settings.interface_language {
-            InterfaceLanguage::English=>"The saved meeting configuration is unavailable. Review the audio and answer settings.",
-            InterfaceLanguage::Russian=>"Сохранённая конфигурация встречи недоступна. Проверьте настройки звука и ответов.",
+            InterfaceLanguage::English=>"Freely can't use the saved settings for this meeting. Check Audio and AI answers.",
+            InterfaceLanguage::Russian=>"Не удалось применить настройки к этой встрече. Проверьте звук и ответы ИИ.",
         });
         // ChatGPT is authenticated by the panel. The isolated child verifies
         // Grok itself, so the panel only verifies Grok for a direct QA session.
@@ -399,7 +433,11 @@ impl Desktop {
                 .settings_store
                 .file_path()
                 .parent()
-                .context("The answer connection settings location is unavailable.")?
+                .context(localized(
+                    self.settings.interface_language,
+                    "Freely could not find its settings folder. Restart Freely and try again.",
+                    "Freely не удалось найти папку настроек. Перезапустите Freely и повторите попытку.",
+                ))?
                 .to_owned();
             return Ok(StartStep::VerifyPlan {
                 directory,
@@ -419,7 +457,14 @@ impl Desktop {
                     Some(session)
                 }
                 (false, None) => None,
-                _ => bail!("The selected ChatGPT plan is not ready for this meeting."),
+                _ => bail!(
+                    "{}",
+                    localized(
+                        self.settings.interface_language,
+                        "The ChatGPT connection is not ready for this meeting. Start the meeting again.",
+                        "Подключение ChatGPT не готово для этой встречи. Начните встречу снова.",
+                    )
+                ),
             };
             // The child takes the same lock to verify the revision before capture.
             drop(lock);
@@ -490,7 +535,14 @@ impl Desktop {
                     &self.runtime,
                 )
             }
-            _ => bail!("Speech settings changed. Review the sources and start again."),
+            _ => bail!(
+                "{}",
+                localized(
+                    self.settings.interface_language,
+                    selection::SPEECH_CHANGED.0,
+                    selection::SPEECH_CHANGED.1,
+                )
+            ),
         }
     }
 }

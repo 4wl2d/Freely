@@ -52,7 +52,7 @@ async fn pausing_the_last_healthy_input_is_independent_of_when_the_other_failed(
 }
 
 #[tokio::test]
-async fn pausing_retires_partial_speech_and_the_queued_text_retry_that_selected_it() {
+async fn pausing_keeps_the_words_on_screen_and_the_retry_that_rests_on_them() {
     let (provider, mut requests) = ControlledProvider::new();
     let coordinator = session_fixture(
         MockCapture::new(false, false),
@@ -85,22 +85,32 @@ async fn pausing_retires_partial_speech_and_the_queued_text_retry_that_selected_
     let generation = GenerationId::from_uuid(first.diagnostic_request_id);
     coordinator.pause_for_system_event().await;
     eventually(|| events.is_closed()).await;
+    // The recognizer finishes the sentence too late to be heard.
     partial.finality = TranscriptFinality::Final;
-    partial.revision += 1;
+    partial.revision += 2;
+    partial.text = "Late wording".into();
     coordinator.receive_event(TranscriptEvent::Finalize(partial), source, epoch, stream);
     {
         let transcript = coordinator.slices.transcript.borrow();
-        assert_eq!(transcript.segments.len(), 1);
+        assert_eq!(transcript.segments.len(), 2);
+        assert!(transcript
+            .segments
+            .iter()
+            .all(|segment| segment.finality == TranscriptFinality::Final));
         assert_eq!(transcript.turns.len(), 1);
-        assert_eq!(transcript.turns[0].text, "Committed text");
+        assert_eq!(
+            transcript.turns[0].text,
+            "Committed text Unconfirmed wording"
+        );
     }
-    assert!(coordinator.slices.answer.borrow().controls.retry.is_none());
+    assert_eq!(
+        coordinator.slices.answer.borrow().controls.retry,
+        Some(AnswerRetry::Text(generation))
+    );
     coordinator.pause_or_resume_if(true);
-    assert!(!coordinator.retry_answer(generation, None));
-    coordinator.answer_now("Current exchange", false, false);
-    let (new, _) = next_request(&mut requests).await;
-    assert!(new.selected_context.contains("Committed text"));
-    assert!(!new.selected_context.contains("Unconfirmed wording"));
+    assert!(coordinator.retry_answer(generation, None));
+    let (again, _) = next_request(&mut requests).await;
+    assert_eq!(again.selected_context, first.selected_context);
     coordinator.stop().await;
 }
 

@@ -50,6 +50,12 @@ pub(super) struct Session {
     pub(super) screen_revoke_pending: bool,
     pub(super) presentation_revoke: Option<(u64, PresentationRequest)>,
     pub(super) revoke_cloud_speech: bool,
+    /// Answer requests this host refused before the meeting saw them. They
+    /// add to the meeting's own count so the panel retires them as well.
+    refused_requests: u64,
+    /// The latest Ask or quick action made while the meeting was starting.
+    /// It is sent once the meeting listens, or refused if it never does.
+    waiting_request: Option<SessionCommand>,
     pub(super) uses_plan: bool,
     plan_drained: bool,
     plan_failure: Option<&'static str>,
@@ -72,6 +78,8 @@ impl Session {
             screen_revoke_pending: false,
             presentation_revoke: None,
             revoke_cloud_speech: false,
+            refused_requests: 0,
+            waiting_request: start.waiting_request,
             uses_plan: start.initialization.plan.is_some(),
             plan_drained: false,
             plan_failure: None,
@@ -83,6 +91,10 @@ impl Session {
 
     pub(super) fn ending(&self) -> bool {
         matches!(self.phase, Phase::Ending(_))
+    }
+
+    fn initializing(&self) -> bool {
+        matches!(self.phase, Phase::Initializing(_))
     }
 
     fn request_end(&mut self) -> &mut EndRequest {
@@ -199,38 +211,106 @@ impl Host {
     }
 
     pub(super) fn quick_action(&mut self, action: MeetingQuickAction) {
-        if self.session_snapshot.transcription_only {
+        if !self.show_requested_answer(None) {
+            // Never sent to the meeting, so counted here like the requests
+            // the queue drops, and the panel stops waiting for an answer.
+            self.refuse_request();
             return;
         }
-        if self.session.as_ref().is_none_or(|session| session.ending()) || !self.show(false) {
+        self.request_answer(SessionCommand::QuickAction { action });
+    }
+
+    /// A question asked from the panel, the launcher or Shortcuts. It is as
+    /// deliberate as Hint, so the panel opens on the Answer where it can.
+    /// The meeting still receives the question when the panel cannot show,
+    /// and explains a refusal itself.
+    pub(super) fn ask(&mut self, question: String) {
+        self.show_requested_answer(Some(question.clone()));
+        self.request_answer(SessionCommand::Ask { question });
+    }
+
+    /// The meeting cannot take a question until it listens, and drops one
+    /// sent while it prepares. A request from Shortcuts, the launcher or the
+    /// hotkey made before then waits here instead, and only the latest one
+    /// is kept. It waits with the start itself while there is no meeting
+    /// process, for example during a ChatGPT Plan check.
+    fn request_answer(&mut self, command: SessionCommand) {
+        let preparing = self.session_snapshot.status == SessionStatus::Preparing;
+        match (self.session.as_mut(), self.pending_start.as_mut()) {
+            (Some(session), _) if !session.ending() && (preparing || session.initializing()) => {
+                session.waiting_request = Some(command);
+            }
+            (None, Some(start)) => start.waiting_request = Some(command),
+            _ => self.session_command(command),
+        }
+    }
+
+    /// Send the waiting request once the meeting has started. A meeting that
+    /// was paused by then explains itself why it cannot answer. One that ends
+    /// or fails first refuses the request, so nothing waits forever.
+    fn deliver_waiting_request(&mut self) {
+        let preparing = self.session_snapshot.status == SessionStatus::Preparing;
+        let started = self.session_snapshot.status.is_active();
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let ending = session.ending();
+        if !ending && (preparing || session.initializing()) {
             return;
         }
+        match session.waiting_request.take() {
+            Some(command) if started && !ending => self.session_command(command),
+            Some(_) => self.refuse_request(),
+            None => {}
+        }
+    }
+
+    /// Open the expanded panel on the Answer for a deliberate request, so
+    /// its progress, answer or refusal is on screen. False when the meeting
+    /// has no answers, is ending, or the panel cannot be shown.
+    fn show_requested_answer(&mut self, asked: Option<String>) -> bool {
+        let answers = match (&self.session, &self.pending_start) {
+            (Some(session), _) => !session.ending() && !self.session_snapshot.transcription_only,
+            (None, Some(start)) => !start.initialization.transcription_only,
+            (None, None) => false,
+        };
+        if !answers || !self.show(false) {
+            return false;
+        }
+        if self.session.is_some() {
+            self.open_answer(asked);
+        }
+        // Until there is a meeting, the panel shows how the start is going.
+        true
+    }
+
+    fn open_answer(&mut self, asked: Option<String>) {
         self.panel_snapshot.route = Route::Answer;
         self.panel_snapshot.compact = false;
         self.panel_actions.show_answer = true;
-        self.session_command(SessionCommand::QuickAction { action });
+        self.panel_actions.asked = asked;
     }
 
     pub(super) fn session_command(&mut self, command: SessionCommand) {
+        let asks_for_answer = matches!(
+            &command,
+            SessionCommand::Ask { .. }
+                | SessionCommand::QuickAction { .. }
+                | SessionCommand::RetryAnswer { .. }
+                | SessionCommand::EditAnswer {
+                    edit: AnswerEdit::Detailed,
+                    ..
+                }
+        );
         if let Some(session) = self
             .session
             .as_ref()
             .filter(|session| matches!(session.phase, Phase::Initialized { .. }))
         {
-            let asks_for_answer = matches!(
-                &command,
-                SessionCommand::Ask { .. }
-                    | SessionCommand::QuickAction { .. }
-                    | SessionCommand::RetryAnswer { .. }
-                    | SessionCommand::EditAnswer {
-                        edit: AnswerEdit::Detailed,
-                        ..
-                    }
-            );
-            if asks_for_answer && self.session_snapshot.transcription_only {
-                return;
-            }
-            if asks_for_answer
+            let delivered = if asks_for_answer && self.session_snapshot.transcription_only {
+                // A meeting that only transcribes has no answers to give.
+                false
+            } else if asks_for_answer
                 && (session.screen_revoke_pending
                     || session.screen_owner.is_some_and(|owner| {
                         self.shell.display_share() != DisplayShare::Inactive
@@ -241,13 +321,37 @@ impl Host {
             {
                 self.error =
                     Some("Freely is revoking screen context. Try the question again.".into());
-                return;
+                false
+            } else {
+                match session.process.try_send(command) {
+                    Delivery::Queued => true,
+                    Delivery::Full => {
+                        self.error = Some("Freely session is busy".into());
+                        false
+                    }
+                    Delivery::Closed => {
+                        self.error = Some("Freely session IPC: broken pipe".into());
+                        false
+                    }
+                }
+            };
+            if asks_for_answer && !delivered {
+                self.refuse_request();
             }
-            match session.process.try_send(command) {
-                Delivery::Queued => {}
-                Delivery::Full => self.error = Some("Freely session is busy".into()),
-                Delivery::Closed => self.error = Some("Freely session IPC: broken pipe".into()),
-            }
+        } else if asks_for_answer {
+            // A meeting that is not running yet, or is ending, never sees it.
+            self.refuse_request();
+        }
+    }
+
+    /// Count a request the meeting never received, as the meeting counts
+    /// its own refusals, so the panel stops waiting for its answer.
+    pub(in crate::host) fn refuse_request(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            session.refused_requests = session.refused_requests.wrapping_add(1);
+            self.session_snapshot.refusal_revision =
+                self.session_snapshot.refusal_revision.wrapping_add(1);
+            self.session_changed = true;
         }
     }
 
@@ -263,6 +367,10 @@ impl Host {
         if session.sync_control(self.ui_revision, active, self.capture_privacy, plan_begun) {
             self.plan_startup_until = None;
         }
+        self.deliver_waiting_request();
+        let Some(session) = &mut self.session else {
+            return;
+        };
         if session.revoke_cloud_speech
             && (session.ending()
                 || session.process.try_send(SessionCommand::RevokeCloudSpeech) != Delivery::Full)

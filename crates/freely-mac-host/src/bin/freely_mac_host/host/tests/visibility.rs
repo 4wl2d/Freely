@@ -1,6 +1,6 @@
 use super::*;
 use freely_mac_host::protocol::{
-    LanguageSaveError, MeetingAudioAction, MeetingLanguage, WhisperLanguage,
+    AnswerEdit, LanguageSaveError, MeetingAudioAction, MeetingLanguage, WhisperLanguage,
 };
 
 fn hidden(revision: u64) -> PanelEvent {
@@ -192,6 +192,41 @@ fn hiding_cannot_swallow_end_or_an_audio_revocation_already_sent_by_the_panel() 
     );
     host.reconcile().unwrap();
     assert!(session.try_recv().is_err());
+    // Every answer request the hidden panel sent counts as refused, so the
+    // panel stops waiting for answers that will not come.
+    assert_eq!(host.session_snapshot.refusal_revision, 1);
+    host.panel_event(
+        pid,
+        PanelEvent::Action(ShellAction::QuickAction {
+            action: freely_mac_host::protocol::MeetingQuickAction::Hint,
+        }),
+    );
+    host.panel_event(
+        pid,
+        PanelEvent::Action(ShellAction::RetryAnswer {
+            generation: [7; 16],
+        }),
+    );
+    host.panel_event(
+        pid,
+        PanelEvent::EditAnswer {
+            revision,
+            generation: [7; 16],
+            edit: AnswerEdit::Detailed,
+        },
+    );
+    // Other edits ask for no answer and are not counted.
+    host.panel_event(
+        pid,
+        PanelEvent::EditAnswer {
+            revision,
+            generation: [7; 16],
+            edit: AnswerEdit::Freeze,
+        },
+    );
+    host.reconcile().unwrap();
+    assert!(session.try_recv().is_err());
+    assert_eq!(host.session_snapshot.refusal_revision, 4);
     host.panel_event(pid, audio("meeting", MeetingAudioAction::RevokeCloudSpeech));
     host.reconcile().unwrap();
     assert!(matches!(

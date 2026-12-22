@@ -4,6 +4,7 @@
 
 use super::failure::RunError;
 use super::{GenerationCoordinator, GenerationState, PendingIntent};
+use crate::slices::WrittenSummary;
 use freely_audio::monotonic_uptime_seconds;
 use freely_core::{AnswerLifecycle, ContextTask, ConversationEngine, GenerationIdentity};
 use freely_diag::{DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticValue};
@@ -12,6 +13,7 @@ use freely_llm::{
 };
 use parking_lot::MutexGuard;
 use std::future::poll_fn;
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -25,18 +27,23 @@ struct Attempt<'a> {
 }
 
 impl GenerationCoordinator {
-    pub(super) async fn run_attempt(&self, intent: PendingIntent, identity: GenerationIdentity) {
-        if let Err(error) = self.generate(&intent, identity).await {
+    pub(super) async fn run_attempt(
+        &self,
+        mut intent: PendingIntent,
+        identity: GenerationIdentity,
+    ) {
+        if let Err(error) = self.generate(&mut intent, identity).await {
             self.finish_error(identity, error);
         }
     }
 
     async fn generate(
         &self,
-        intent: &PendingIntent,
+        intent: &mut PendingIntent,
         identity: GenerationIdentity,
     ) -> Result<(), RunError> {
         let (snapshot, context_id) = self.prepare_context(intent, identity)?;
+        let intent = &*intent;
         let capture = self
             .capture_screen(identity, intent.visual, intent.manual)
             .await?;
@@ -118,7 +125,9 @@ impl GenerationCoordinator {
                 if st.diagnostics.uses_visual {
                     st.visual_answers.push(identity);
                 }
-                st.diagnostics.status = "Waiting for response".to_string();
+                if attempt.intent.renews.is_none() {
+                    st.diagnostics.status = "Waiting for response".to_string();
+                }
                 let now = monotonic_uptime_seconds();
                 st.diagnostics.submitted_at = Some(now);
                 self.trace(
@@ -275,7 +284,18 @@ impl GenerationCoordinator {
                 None,
             );
             if let ContextTask::Summary(period) = attempt.intent.task {
-                st.completed_summary = Some((identity, period));
+                st.written_summary = st
+                    .presentation
+                    .latest_replacement()
+                    .or_else(|| st.presentation.displayed())
+                    .filter(|answer| answer.identity == identity)
+                    .map(|answer| {
+                        Arc::new(WrittenSummary {
+                            generation: answer.id(),
+                            period,
+                            text: answer.text.clone(),
+                        })
+                    });
             }
             st.diagnostics.status = "Completed".into();
             if !attempt.intent.visual.is_requested() {

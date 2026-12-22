@@ -53,6 +53,12 @@ impl GenerationFence {
         identity
     }
 
+    /// Accept an invalidated generation again. Its owner must have finished
+    /// the earlier attempt first, so no late output can pass for the new one.
+    pub fn resume(&mut self, identity: GenerationIdentity) {
+        self.active = Some(identity);
+    }
+
     pub fn invalidate(&mut self) {
         self.active = None;
     }

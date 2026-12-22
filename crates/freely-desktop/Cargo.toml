@@ -47,6 +47,7 @@ freely-diag = { path = "../freely-diag" }
 freely-audio = { path = "../freely-audio" }
 freely-stt = { path = "../freely-stt" }
 anyhow.workspace = true
+chrono.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -8,7 +8,9 @@ use objc2::rc::Retained;
 use objc2_app_kit::{
     NSModalResponse, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSWindow,
 };
-use objc2_foundation::{MainThreadMarker, NSArray, NSString};
+use objc2_foundation::{
+    ns_string, MainThreadMarker, NSArray, NSDate, NSDateFormatter, NSLocale, NSString,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tokio::sync::mpsc::UnboundedSender;
@@ -37,16 +39,24 @@ impl ExportDialog {
                 text(export.language, "Freely transcript", "Транскрипт Freely"),
                 text(
                     export.language,
-                    "Save the retained transcript before ending the meeting.",
-                    "Сохраните доступный транскрипт перед завершением встречи.",
+                    "Save the transcript. The meeting ends once it is saved.",
+                    "Сохраните транскрипт. Встреча завершится после сохранения.",
+                ),
+            ),
+            ExportDocument::TranscriptWithSummary { .. } => (
+                text(export.language, "Freely transcript", "Транскрипт Freely"),
+                text(
+                    export.language,
+                    "Save the transcript and the summary. The meeting ends once they are saved.",
+                    "Сохраните транскрипт и итоги. Встреча завершится после сохранения.",
                 ),
             ),
             ExportDocument::Summary { .. } => (
                 text(export.language, "Freely summary", "Итоги Freely"),
                 text(
                     export.language,
-                    "Save the generated summary before ending the meeting.",
-                    "Сохраните сгенерированные итоги перед завершением встречи.",
+                    "Save the summary. The meeting ends once it is saved.",
+                    "Сохраните итоги. Встреча завершится после сохранения.",
                 ),
             ),
         };
@@ -117,7 +127,7 @@ impl ExportDialog {
         panel.setAllowedFileTypes(Some(&types));
         panel.setAllowsOtherFileTypes(false);
         panel.setExtensionHidden(false);
-        panel.setNameFieldStringValue(&NSString::from_str(&format!("{stem}.{suffix}")));
+        panel.setNameFieldStringValue(&NSString::from_str(&file_name(stem, &timestamp(), suffix)));
         panel.setMessage(Some(&NSString::from_str(prompt)));
         self.present(window, panel, respond)
     }
@@ -145,8 +155,8 @@ impl ExportDialog {
         panel.setAllowsOtherFileTypes(false);
         panel.setMessage(Some(&NSString::from_str(text(
             language,
-            "Import a copy into this profile. Choose a UTF-8 text or Markdown file up to 128 KiB.",
-            "Импорт копии в профиль. Выберите файл UTF-8 в формате TXT или Markdown до 128 КиБ.",
+            "Import a copy into this profile. Choose a UTF-8 text or Markdown file up to 128 KB.",
+            "Импорт копии в профиль. Выберите файл UTF-8 в формате TXT или Markdown до 128 КБ.",
         ))));
         self.present(window, panel.into_super(), respond)
     }
@@ -205,5 +215,38 @@ impl ExportDialog {
             return !panel.isVisible();
         }
         true
+    }
+}
+
+/// Local date and time for a default file name. Finder shows a colon as a
+/// slash, so the time uses a hyphen, as on Windows. Digits stay Western in
+/// every locale.
+fn timestamp() -> String {
+    let formatter = NSDateFormatter::new();
+    formatter.setLocale(Some(&NSLocale::localeWithLocaleIdentifier(ns_string!(
+        "en_US_POSIX"
+    ))));
+    formatter.setDateFormat(Some(ns_string!("yyyy-MM-dd HH-mm")));
+    formatter.stringFromDate(&NSDate::now()).to_string()
+}
+
+fn file_name(stem: &str, timestamp: &str, suffix: &str) -> String {
+    format!("{stem} {timestamp}.{suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_names_carry_the_local_date_and_time_without_colons() {
+        let stamp = timestamp();
+        assert_eq!(stamp.len(), "2026-12-21 14-05".len());
+        assert!(!stamp.contains(':') && !stamp.contains('/') && !stamp.contains('.'));
+        assert_eq!(&stamp[13..14], "-");
+        assert_eq!(
+            file_name("Freely transcript", "2026-12-21 14-05", "md"),
+            "Freely transcript 2026-12-21 14-05.md"
+        );
     }
 }

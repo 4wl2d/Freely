@@ -48,7 +48,7 @@ optional AI step without opening devices or provider connections.
 On disposable hosted Windows runners, [UI Automation](HostedWelcomeProbe.cpp)
 checks English and Russian in the installed app. The [meeting smoke test](HostedOwnedMeetingSmoke.ps1)
 reopens setup at Audio with a synthetic loopback speech profile, selects
-**Transcription only** and observes **Start meeting** without pressing it.
+**Not now** and observes **Start meeting** without pressing it.
 The panel closes before the test replaces the source with an unavailable app.
 Only that separate launch attempts a meeting. This verifies navigation,
 consent and recovery without recording audio or validating a live provider.

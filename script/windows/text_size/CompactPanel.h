@@ -118,12 +118,12 @@ struct ScaleSample {
 };
 
 inline bool same_panel_extent(const PanelGeometry& first, const PanelGeometry& next) {
-    return first.monitor == next.monitor && first.dpi == next.dpi && first.width == next.width;
+    return first.monitor == next.monitor && first.dpi == next.dpi;
 }
 
 inline bool expected_compact_size(const PanelGeometry& value, double factor) {
-    // Freely's compact layout uses a 108-DIP baseline and scales only client height.
-    return value.height == std::lround(108.0 * factor * value.dpi / 96.0);
+    // Freely's compact layout is 480 by 108 DIP at 100% and grows with the text on both sides.
+    return value.width == std::lround(480.0 * factor * value.dpi / 96.0) && value.height == std::lround(108.0 * factor * value.dpi / 96.0);
 }
 
 } // namespace freely::text_size

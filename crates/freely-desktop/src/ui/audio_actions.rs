@@ -36,24 +36,16 @@ impl SourceAction {
 
     pub fn name(self, source: PanelSource) -> (&'static str, &'static str) {
         if source == PanelSource::SystemAudio {
-            // Use the same source name as each platform's audio picker.
-            #[cfg(target_os = "macos")]
             return match self {
                 Self::Pause => ("Pause meeting audio", "Приостановить звук встречи"),
                 Self::Resume => ("Resume meeting audio", "Возобновить звук встречи"),
-                Self::Retry => ("Retry meeting audio", "Подключить звук встречи снова"),
-            };
-            #[cfg(target_os = "windows")]
-            return match self {
-                Self::Pause => ("Pause computer audio", "Приостановить звук компьютера"),
-                Self::Resume => ("Resume computer audio", "Возобновить звук компьютера"),
-                Self::Retry => ("Retry computer audio", "Подключить звук компьютера снова"),
+                Self::Retry => ("Try meeting audio again", "Подключить звук встречи снова"),
             };
         }
         match self {
             Self::Pause => ("Pause microphone", "Приостановить микрофон"),
             Self::Resume => ("Resume microphone", "Возобновить микрофон"),
-            Self::Retry => ("Retry microphone", "Подключить микрофон снова"),
+            Self::Retry => ("Try microphone again", "Подключить микрофон снова"),
         }
     }
 }

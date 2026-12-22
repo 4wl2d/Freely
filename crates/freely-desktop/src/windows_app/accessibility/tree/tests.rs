@@ -10,7 +10,9 @@ use uuid::Uuid;
 mod audio;
 mod meeting;
 mod privacy;
+mod reading;
 mod settings;
+mod state;
 
 fn expanded_meeting() -> MeetingScope {
     MeetingScope {
@@ -21,6 +23,10 @@ fn expanded_meeting() -> MeetingScope {
         interruption_revision: 0,
         pause_phase: None,
         cloud_revoke_phase: None,
+        confirm_stop_cloud: false,
+        can_send: false,
+        notice: None,
+        saved_file: false,
         prepare_display_privacy: false,
         preferences_open: false,
         microphone: None,
@@ -38,6 +44,7 @@ fn one_sample(target: Target, label: &str, bounds: Rect) -> [Option<Sample>; NOD
         bounds,
         label: label.to_owned(),
         value: None,
+        state: State::default(),
     });
     samples
 }
@@ -121,6 +128,7 @@ fn identical_uia_labels_cannot_retarget_a_screen_or_presentation_approval() {
                     bounds: Rect::new(20., 40., 120., 80.),
                     label: "Approve".to_owned(),
                     value: None,
+                    state: State::default(),
                 },
             )]
         };
@@ -160,6 +168,7 @@ fn remembered_uia_action_cannot_invoke_after_hide_or_session_change() {
             bounds: Rect::new(1., 2., 8., 9.),
             label: "Hint".to_owned(),
             value: None,
+            state: State::default(),
         });
         samples
     };

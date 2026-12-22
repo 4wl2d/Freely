@@ -58,20 +58,22 @@ pub(crate) fn run() -> anyhow::Result<()> {
     let (send, messages) = mpsc::unbounded_channel();
     read_host_commands(input, send.clone())?;
 
-    Application::new().run(move |cx: &mut App| {
-        cx.spawn(async move |cx| {
-            let result = match PanelRuntime::open(cx, *launch, send, probe) {
-                Ok(runtime) => runtime.serve(cx, messages).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = result {
-                eprintln!("Freely panel failed: {error:#}");
-                std::process::exit(1);
-            }
-            let _ = cx.update(|cx| cx.quit());
-        })
-        .detach();
-    });
+    Application::new()
+        .with_assets(freely_desktop::icons::Assets)
+        .run(move |cx: &mut App| {
+            cx.spawn(async move |cx| {
+                let result = match PanelRuntime::open(cx, *launch, send, probe) {
+                    Ok(runtime) => runtime.serve(cx, messages).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    eprintln!("Freely panel failed: {error:#}");
+                    std::process::exit(1);
+                }
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
     Ok(())
 }
 
@@ -124,6 +126,8 @@ struct PanelRuntime {
     window: WindowHandle<PanelView>,
     panel: NativePanel,
     settings: Option<SettingsWindow>,
+    /// The full panel became the strip only to make room for Settings.
+    folded_for_settings: bool,
     placement: PanelPlacement,
     export_dialog: ExportDialog,
     model: Option<ModelController>,
@@ -135,6 +139,15 @@ struct PanelRuntime {
     _display_options: DisplayOptionsWatch,
     _display_changes: Option<ScreenChangeWatch>,
     _window_appearance: Subscription,
+}
+
+/// Opens a web page in the browser, or a page of System Settings. GPUI's own
+/// `open_url` does not say whether that worked.
+fn open_url(url: &str) -> bool {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSString, NSURL};
+    NSURL::URLWithString(&NSString::from_str(url))
+        .is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url))
 }
 
 enum Flow {
@@ -151,7 +164,12 @@ impl PanelRuntime {
     ) -> anyhow::Result<()> {
         while let Some(message) = messages.recv().await {
             match self.dispatch(cx, message)? {
-                Flow::Continue => {}
+                Flow::Continue => {
+                    let search = self.window.read_with(cx, |view, _| view.model_search())?;
+                    self.panel.show_model_search(search);
+                    self.panel.return_keyboard_to_page();
+                    self.refresh_landscape(cx)?
+                }
                 Flow::Shutdown(revision) => return self.shutdown(cx, revision, messages).await,
                 Flow::ParentClosed => break,
             }
@@ -188,6 +206,7 @@ impl PanelRuntime {
         };
         let mut preparation = initial.preparation.zip(setup_page).map(|(choices, page)| {
             Preparation::new(choices, initial.local_speech, page, model_view)
+                .with_system_audio_reset(initial.system_audio_reset)
         });
         let _display_options = DisplayOptionsWatch::start(send.clone());
         let _display_changes = desktop.then(|| ScreenChangeWatch::start(send.clone()));
@@ -208,15 +227,19 @@ impl PanelRuntime {
                         ..Default::default()
                     },
                     |window, cx| {
-                        if let Some(prep) =
-                            preparation.as_mut().filter(|_| !initial.session_running)
-                        {
+                        if let Some(prep) = preparation.as_mut() {
                             // Give the first Tab a GPUI dispatch path without making the panel key.
                             let focus = cx.focus_handle().tab_index(0).tab_stop(false);
                             window.focus(&focus);
                             prep.setup_focus = Some(focus);
                         }
-                        cx.new(|_| {
+                        cx.new(|cx| {
+                            // The control that had the keyboard left with its
+                            // page. The new page takes over.
+                            cx.on_focus_lost(window, |view: &mut PanelView, window, _| {
+                                view.focus_setup(window);
+                            })
+                            .detach();
                             PanelView::new(
                                 &initial.snapshot,
                                 initial.session,
@@ -246,13 +269,18 @@ impl PanelRuntime {
             let window_appearance = window.update(cx, |view, window, cx| {
                 view.accessibility = panel.accessibility.as_ref().map(Weak::from_retained);
                 view.provider_fields = panel.provider_fields.clone();
+                view.meeting_context.fields = panel.note_slots().map(|slots| {
+                    slots.map(|slot| (slot, cx.focus_handle().tab_index(0).tab_stop(true)))
+                });
                 view.drag_header = panel.drag_header();
                 panel.set_question_session(
                     view.question_session(),
                     view.session.transcription_only,
                     view.settings_language(),
                 );
+                panel.set_question_prompt(&view.question_prompt());
                 view.panel_opacity.saved = initial.panel_opacity;
+                view.hint_shortcut.toggle = initial.toggle_shortcut;
                 view.position_locked = initial.position_locked;
                 view.capture_privacy = initial.capture_privacy;
                 panel.set_position_locked(initial.position_locked);
@@ -263,7 +291,8 @@ impl PanelRuntime {
                     initial.snapshot.selection,
                     initial.snapshot.draft_scroll,
                 );
-                appearance::refresh(&panel.window, mtm, initial.panel_opacity);
+                appearance::refresh(&panel.window, initial.panel_opacity);
+                appearance::show_landscape(&panel.window, view.landscape(), mtm);
                 cx.notify();
                 window.observe_window_appearance(move |_, _| {
                     let _ = watch_send.send(Message::RefreshAppearance);
@@ -301,6 +330,7 @@ impl PanelRuntime {
             window,
             panel,
             settings: None,
+            folded_for_settings: false,
             placement,
             export_dialog: ExportDialog::default(),
             model,

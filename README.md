@@ -10,7 +10,7 @@
 
 1. **Choose your audio.** Select a microphone for your voice, a meeting app for other speakers, or both. A browser can include sound from other tabs.
 2. **Set up transcription.** Download and verify Parakeet or choose multilingual Whisper. Either model works offline after setup.
-3. **Choose whether to use AI.** Select **Transcription only** or connect a model and verify it. You can change this later in Settings.
+3. **Choose whether to use AI.** Connect a model and verify it, or go on without one (**Not now**). You can change this later in Settings.
 4. **Review and start.** Click **Start meeting**, then allow the selected audio sources when macOS asks. Check the source levels as people speak.
 5. **Save what you need.** Export the transcript or a completed summary as Markdown or plain text. **End meeting** clears the meeting from memory.
 
@@ -22,17 +22,17 @@ On Mac, drag the grip, title or empty header space at any setup step. If the pan
 
 While you drag, dotted lines mark the center of the usable screen. A line brightens when the panel snaps to it. You can also align the panel with an edge, a corner or the upper guide. Keep dragging to pass a guide, or hold <kbd>Option</kbd> on Mac or <kbd>Alt</kbd> on Windows for precise placement. The guides disappear when you let go.
 
-The panel starts at 76% backdrop opacity, including during setup. In **Settings → Interface**, choose 85% for a darker tint in Dark Mode or 100% for a solid background. Freely 1.2.0 treats the previous 94% preset as the new default. macOS Reduce Transparency and high-contrast modes keep the background solid.
+The panel starts at 76% backdrop opacity, including during setup. Open **Settings → General → Panel background** and choose **Balanced 85%** for a darker tint in Dark Mode or **Solid 100%** for a solid background; **See-through 76%** returns to the default. Freely 1.2.0 treats the previous 94% preset as the new default. On Windows, the same choice is also under **Actions → Shortcuts and panel** during a meeting with AI answers. macOS Reduce Transparency and high-contrast modes, and Windows contrast themes, keep the background solid.
 
 On Mac, press <kbd>⌘</kbd> + <kbd>&#92;</kbd> (Command–backslash) to hide or show Freely from any app. The shortcut works without Accessibility permission. **Hide** keeps your meeting, transcription, answers and drafts alive. Press the shortcut again or choose **Show Freely** in the menu bar. Use the [display-sharing control](docs/privacy-and-permissions.md#before-sharing-a-display) before broadcasting a full display.
 
 ## During a meeting
 
-Use **Privacy off** to request screen capture protection while you keep working in Freely. Select it again to restore normal capture. The setting applies to all Freely windows, including Presentation, until you switch it off or quit. **Check the shared view or recording before showing sensitive content.** The built-in macOS recorder can show Freely even when a screenshot hides it. See [screen privacy and its limits](docs/privacy-and-permissions.md#screen-privacy).
+Use **Privacy off** (the shield in the compact panel) to request screen capture protection while you keep working in Freely. Select it again to restore normal capture. The setting applies to all Freely windows, including Presentation, until you switch it off or quit. **Check the shared view or recording before showing sensitive content.** The built-in macOS recorder can show Freely even when a screenshot hides it. See [screen privacy and its limits](docs/privacy-and-permissions.md#screen-privacy).
 
-The compact panel keeps the timer, audio levels, pause or resume, and **Hint** within reach. Expand to type a question, read the transcript or work with an answer. Each audio source has its own controls. **End** opens a separate confirmation with the available export options.
+The compact panel keeps the timer, audio levels, pause or resume, and **Hint** within reach. Expand to type a question, read the transcript or work with an answer. Each audio source has its own controls. **End meeting…** opens a page that asks what to save: the transcript, the summary or nothing.
 
-Open **Actions** with <kbd>Cmd</kbd> + <kbd>K</kbd> on Mac or <kbd>Ctrl</kbd> + <kbd>K</kbd> on Windows. Search for **What to say**, **Clarify**, **Summary · 5 min**, **Presentation**, **Screen context** or **Lock position**. Type in English or Russian, use the arrow keys to choose, and press Enter to run or Escape to close. With an answer model connected, you can also enable the extra Hint shortcut.
+Open **Actions** with <kbd>Cmd</kbd> + <kbd>K</kbd> on Mac or <kbd>Ctrl</kbd> + <kbd>K</kbd> on Windows. Search for **What to say**, **Clarify**, **Summary · 5 min**, **Presentation**, **Ask about screen** or **Lock position**. Type in English or Russian, use the arrow keys to choose, and press Enter to run or Escape to close. With an answer model connected, you can also enable the extra Hint shortcut.
 
 ## What leaves your Mac?
 

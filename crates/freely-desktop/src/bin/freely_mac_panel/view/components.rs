@@ -1,16 +1,27 @@
 //! Shared GPUI controls. The dense setup rows and meeting toolbar have
 //! different sizing, but use the same keyboard and focus conventions.
+use super::meeting::text_width;
 use super::PanelView;
-use crate::appearance::{colors, scaled_length, PANEL_GAP, PANEL_INSET};
+use crate::appearance::{theme, PANEL_GAP, PANEL_INSET};
 use crate::native::meeting_accessibility::{
-    Choice, Frame as AccessibilityFrame, MeetingPanelControl, Target,
+    Frame as AccessibilityFrame, MeetingPanelControl, Target,
 };
-use crate::settings_window::SettingsControl;
-use crate::Message;
+use freely_desktop::icons::{icon_sized, Icon};
+use freely_desktop::kit::{self, Role, Size};
+use freely_desktop::page::{self, joined};
+use freely_desktop::theme::{radius, space, text as type_scale, Theme, Tone};
 use freely_mac_host::protocol::MeetingLanguage;
 use gpui::{
-    div, prelude::*, px, rgb, Context, Div, ElementId, KeyDownEvent, SharedString, Stateful, Window,
+    div, prelude::*, px, rems, rgb, AnyElement, ClickEvent, Context, Div, FontWeight, KeyDownEvent,
+    SharedString, Stateful, Window,
 };
+
+/// Whether a press was meant for the control under the pointer. The second
+/// press of a double click lands on whatever the first one put there: the
+/// next page's button, or the answer to a question nobody has read.
+pub(crate) fn meant(press: &ClickEvent) -> bool {
+    press.click_count() < 2
+}
 
 pub(crate) fn text(
     language: MeetingLanguage,
@@ -23,24 +34,50 @@ pub(crate) fn text(
     }
 }
 
-// The compact panel has no room for the expanded recording notice.
-// Render its tip inside the existing GPUI window.
-struct PrivacyTip(&'static str);
+/// How much of the privacy state the pill spells out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PrivacyWords {
+    /// "Privacy on · Limited" or "Privacy off".
+    Full,
+    /// "Privacy on" with a warning mark, or "Privacy off".
+    Short,
+    /// The shield alone.
+    Icon,
+}
 
-impl Render for PrivacyTip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let palette = colors();
-        div()
-            .max_w(px(360.))
-            .px(px(10.))
-            .py(px(6.))
-            .rounded_md()
-            .bg(rgb(palette.panel))
-            .text_color(rgb(palette.foreground))
-            .border_1()
-            .border_color(rgb(palette.focus))
-            .text_sm()
-            .child(self.0)
+/// The words of the privacy toggle: the full ones, which are also its
+/// accessible name, and the short ones.
+pub(super) fn privacy_words(on: bool, language: MeetingLanguage) -> (&'static str, &'static str) {
+    if on {
+        (
+            text(language, "Privacy on · Limited", "Защита вкл. · Частично"),
+            text(language, "Privacy on", "Защита вкл."),
+        )
+    } else {
+        let off = text(language, "Privacy off", "Защита выкл.");
+        (off, off)
+    }
+}
+
+/// The width of a small button with these words, as kit draws it.
+pub(super) fn small_button_width(label: &str, icon: bool, rem: f32) -> f32 {
+    let icon = if icon { 0.875 * rem + space::S } else { 0.0 };
+    2.0 * 0.625 * rem + icon + text_width(label, rem)
+}
+
+/// The width of the privacy toggle, as [`PanelView::privacy_pill`] draws it.
+pub(super) fn privacy_width(
+    on: bool,
+    words: PrivacyWords,
+    language: MeetingLanguage,
+    rem: f32,
+) -> f32 {
+    let (full, short) = privacy_words(on, language);
+    match words {
+        PrivacyWords::Full => small_button_width(full, true, rem),
+        PrivacyWords::Short if on => small_button_width(short, true, rem) + 0.875 * rem + space::S,
+        PrivacyWords::Short => small_button_width(short, true, rem),
+        PrivacyWords::Icon => 1.625 * rem,
     }
 }
 
@@ -49,134 +86,235 @@ impl PanelView {
         text(
             self.settings_language(),
             "macOS may still record Freely. Check the shared view or video.",
-            "Freely может попасть в запись экрана macOS. Проверьте показ или видео.",
+            "В записи экрана macOS Freely может быть виден. Проверьте показ или видео.",
         )
     }
 
-    pub(super) fn privacy_button(
+    /// What the privacy toggle does in its current state: the limitation
+    /// while privacy is on, what turning it on asks of macOS while it is off.
+    pub(super) fn privacy_help(&self) -> &'static str {
+        if self.capture_privacy {
+            self.privacy_warning()
+        } else {
+            text(
+                self.settings_language(),
+                "Ask macOS to exclude Freely from screenshots, screen sharing and recording.",
+                "Попросить macOS скрывать Freely на снимках, при показе экрана и в записи.",
+            )
+        }
+    }
+
+    /// The screen-privacy toggle: quiet while it is off, a mint shield while
+    /// it is on. Shorter forms keep the full words in the tooltip and the
+    /// accessible name.
+    pub(super) fn privacy_pill(
         &self,
         frame: Option<&AccessibilityFrame>,
+        words: PrivacyWords,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let language = self.settings_language();
-        let label = if self.capture_privacy {
-            text(language, "Privacy on · Limited", "Защита вкл. · Частично")
-        } else {
-            text(language, "Privacy off", "Защита выкл.")
+        let theme = theme();
+        let on = self.capture_privacy;
+        let (label, short) = privacy_words(on, self.settings_language());
+        let glyph = if on { Icon::Shield } else { Icon::ShieldOff };
+        let button = match words {
+            PrivacyWords::Full => kit::button("capture-privacy", label).icon(glyph),
+            // The mark stands for the word "Limited".
+            PrivacyWords::Short if on => kit::button("capture-privacy", short)
+                .icon(glyph)
+                .trailing(Icon::Warning),
+            PrivacyWords::Short => kit::button("capture-privacy", short).icon(glyph),
+            PrivacyWords::Icon => kit::icon_button("capture-privacy", glyph),
         };
-        self.meeting_panel_control(
-            "capture-privacy",
-            label,
-            MeetingPanelControl::SetCapturePrivacy(!self.capture_privacy),
-            frame,
-            cx,
-        )
-        .text_sm()
-        .flex_none()
-        .px(px(8.0))
-        .rounded_full()
-        .when(self.capture_privacy, |pill| {
-            pill.text_color(rgb(colors().focus))
-        })
-        .when(self.session_running && self.compact_meeting, |pill| {
-            let warning = text(
-                language,
-                "macOS can still record Freely.",
-                "macOS всё равно может записать Freely.",
-            );
-            pill.tooltip(move |_, cx| cx.new(|_| PrivacyTip(warning)).into())
-        })
+        let help = self.privacy_help();
+        let tooltip = if words == PrivacyWords::Full {
+            help.to_owned()
+        } else {
+            format!("{label}. {help}")
+        };
+        let control = MeetingPanelControl::SetCapturePrivacy(!on);
+        button
+            .role(Role::Quiet)
+            .pressed(on)
+            .size(Size::Small)
+            .build(theme)
+            .rounded_full()
+            // "Off" is the usual state, so it stays in the background.
+            .when(!on && !theme.system_colors, |pill| {
+                pill.text_color(rgb(theme.palette.muted))
+            })
+            .tooltip(kit::tooltip(theme, tooltip))
+            .on_click(cx.listener(move |view, _, _, _| {
+                let _ = view.send.send(control.message());
+            }))
+            .relative()
+            .when_some(frame, |pill, frame| {
+                pill.child(frame.meeting_panel_marker(label, control, Some(help)))
+            })
     }
 
-    pub(super) fn privacy_notice(&self, frame: Option<&AccessibilityFrame>, settings: bool) -> Div {
-        let language = self.settings_language();
-        let notice = if settings {
-            text(language,
-                "Freely asks macOS to exclude all its windows, including Presentation, until you turn privacy off or quit. The built-in screen recorder can still show Freely even when screenshots don’t. Check the video or the recipient’s view.",
-                "Freely просит macOS скрывать на записи все свои окна, включая презентацию, пока вы не отключите защиту или не выйдете из приложения. Даже если Freely нет на снимке экрана, на видео оно может быть видно. Проверьте запись или уточните, что видит собеседник.")
-        } else {
-            self.privacy_warning()
-        };
+    /// What privacy cannot promise, said once in a meeting. The shield and
+    /// Settings keep it.
+    pub(super) fn capture_note(
+        &self,
+        dismiss: Stateful<Div>,
+        frame: Option<&AccessibilityFrame>,
+    ) -> Div {
+        let notice = self.privacy_warning();
         div()
             .relative()
-            .text_sm()
-            .text_color(rgb(colors().muted))
+            .flex()
+            .flex_none()
+            .items_start()
+            .gap(px(space::M))
             .when_some(frame, |row, frame| {
                 row.child(frame.marker(Target::CaptureNotice, notice.into(), None))
             })
-            .child(notice)
+            .child(
+                kit::status_line(theme(), Tone::Warning, notice)
+                    .flex_1()
+                    .min_w_0(),
+            )
+            .child(dismiss)
     }
 }
 
-pub(crate) fn option(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    selected: bool,
-) -> Stateful<Div> {
-    option_with_label(id, div().min_w_0().truncate().child(label.into()), selected)
+/// A message of the panel, drawn where it belongs in the page.
+pub(super) struct Message {
+    pub(super) tone: Tone,
+    /// What happened.
+    pub(super) title: SharedString,
+    /// What it means, and what to do.
+    pub(super) body: Option<SharedString>,
+    /// The buttons that fix it.
+    pub(super) fixes: Vec<AnyElement>,
+    pub(super) dismiss: Option<AnyElement>,
 }
 
-pub(crate) fn option_with_label(
-    id: impl Into<ElementId>,
-    label: Div,
-    selected: bool,
-) -> Stateful<Div> {
-    let control = div()
-        .id(id)
-        .tab_index(0)
-        .flex()
-        .items_center()
-        .min_h(scaled_length(26.0))
-        .px_2()
-        .rounded(px(5.0))
-        .cursor_pointer()
-        .child(label);
-    colors().style_control(control, selected)
+impl Message {
+    fn glyph(&self) -> Icon {
+        match self.tone {
+            Tone::Neutral | Tone::Accent => Icon::Info,
+            Tone::Success => Icon::Success,
+            Tone::Warning => Icon::Warning,
+            Tone::Danger => Icon::Error,
+            Tone::Insight => Icon::Hint,
+        }
+    }
+
+    /// A pane for something that needs the person: the words at the left,
+    /// the fix at the right and a cross to put it away.
+    pub(super) fn pane(self, theme: Theme) -> Div {
+        let p = theme.palette;
+        let glyph = self.glyph();
+        div()
+            .flex()
+            .flex_none()
+            .items_start()
+            .gap(px(space::M))
+            .pl(px(space::L))
+            .pr(px(space::M))
+            .py(px(space::M))
+            .rounded(px(radius::CARD))
+            .bg(theme.control_fill())
+            .when(theme.contrast, |pane| {
+                pane.border_1().border_color(rgb(p.tone(self.tone)))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_start()
+                    .gap(px(space::M))
+                    // One line of words stands level with the buttons.
+                    .py(rems(0.1875))
+                    .child(
+                        icon_sized(glyph, rems(1.125))
+                            .flex_none()
+                            .mt(rems(0.0625))
+                            .text_color(rgb(p.tone(self.tone))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(space::XXS))
+                            .text_size(type_scale::body())
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.ink))
+                                    .child(self.title),
+                            )
+                            .children(
+                                self.body
+                                    .map(|body| div().text_color(rgb(p.muted)).child(body)),
+                            ),
+                    ),
+            )
+            .children(self.fixes)
+            .children(self.dismiss)
+    }
+
+    /// One quiet line for good news and for what can wait. In a narrow panel
+    /// its words may take a second and a third one.
+    pub(super) fn line(self, theme: Theme) -> Div {
+        let p = theme.palette;
+        let glyph = self.glyph();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(space::S))
+            .min_h(Size::Small.height())
+            .px(px(space::XS))
+            .text_size(type_scale::body())
+            .child(
+                icon_sized(glyph, rems(1.))
+                    .flex_none()
+                    .text_color(rgb(match self.tone {
+                        Tone::Neutral => p.muted,
+                        tone => p.tone(tone),
+                    })),
+            )
+            .child({
+                // Without a fix the line has to say what to do.
+                let words = match self.body.filter(|_| self.fixes.is_empty()) {
+                    Some(body) => SharedString::from(joined(&self.title, &body)),
+                    None => self.title,
+                };
+                page::text_lines::cut(3, move || words.clone())
+                    .flex_1()
+                    .text_color(rgb(p.ink))
+            })
+            .children(self.fixes)
+            .children(self.dismiss)
+    }
 }
 
-pub(super) fn button(
-    id: &'static str,
-    label: impl Into<SharedString>,
-    selected: bool,
-) -> Stateful<Div> {
-    colors().style_control(button_base(id, label), selected)
-}
-
-pub(super) fn button_base(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
-    // GPUI synthesizes a click on unmodified Enter or Space key-up for focused
-    // controls. A second key-down handler can run the new action on a toggle.
-    div()
-        .id(id)
-        .tab_index(0)
-        .h(scaled_length(28.0))
-        .flex()
-        .items_center()
-        .px_3()
-        .rounded(px(6.0))
-        .cursor_pointer()
-        .child(label.into())
-}
-
-pub(super) fn settings_control(
-    id: &'static str,
-    label: &'static str,
-    selected: bool,
-    action: Option<SettingsControl>,
-    target: Target,
-    accessibility: Option<&AccessibilityFrame>,
-    cx: &Context<PanelView>,
-) -> Stateful<Div> {
-    let control = button(id, label, selected)
-        .relative()
-        .when_some(accessibility, |button, frame| {
-            button.child(frame.settings_marker(target, label, action))
-        });
-    let Some(action) = action else {
-        return control.tab_stop(false).cursor_default();
+#[cfg(test)]
+#[test]
+fn only_the_first_press_of_a_double_click_is_meant_for_the_page_it_opens() {
+    let press = |click_count| {
+        ClickEvent::Mouse(gpui::MouseClickEvent {
+            down: gpui::MouseDownEvent {
+                click_count,
+                ..Default::default()
+            },
+            up: gpui::MouseUpEvent {
+                click_count,
+                ..Default::default()
+            },
+        })
     };
-    control.on_click(cx.listener(move |view, _, _, _| {
-        let _ = view.send.send(Message::Settings(action));
-    }))
+    assert!(meant(&press(1)));
+    assert!(!meant(&press(2)));
+    assert!(!meant(&press(3)));
+    // Return and Space press once each time.
+    assert!(meant(&ClickEvent::default()));
 }
 
 pub(super) fn panel_surface() -> Div {
@@ -184,10 +322,10 @@ pub(super) fn panel_surface() -> Div {
         .flex()
         .flex_col()
         .size_full()
-        .rounded(px(12.0))
+        .rounded(px(radius::PANEL))
         .p(px(PANEL_INSET))
         .gap(px(PANEL_GAP))
-        .text_color(rgb(colors().foreground))
+        .text_color(rgb(theme().palette.ink))
         .tab_group()
         .on_key_down(navigate_tab)
 }
@@ -200,50 +338,16 @@ pub(crate) fn navigate_tab(event: &KeyDownEvent, window: &mut Window, cx: &mut g
         return;
     }
     cx.stop_propagation();
-    if key.modifiers.shift {
+    move_keyboard(key.modifiers.shift, window, cx);
+}
+
+/// Gives the keyboard to the control before or after the one that has it, and
+/// brings that into sight.
+pub(crate) fn move_keyboard(backwards: bool, window: &mut Window, cx: &mut gpui::App) {
+    if backwards {
         window.focus_prev();
     } else {
         window.focus_next();
     }
-}
-
-pub(super) fn sharing_control(
-    cx: &Context<PanelView>,
-    accessibility: Option<&AccessibilityFrame>,
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    selected: bool,
-    action: impl Into<Choice>,
-) -> Stateful<Div> {
-    let id = id.into();
-    let label = label.into();
-    let choice = action.into();
-    // GPUI also invokes this click on Enter/Space release. VoiceOver sends
-    // the same scoped action and cannot replace an already reviewed frame.
-    option(id.clone(), label.clone(), selected)
-        .relative()
-        .when_some(accessibility, |button, frame| {
-            button.child(frame.choice_marker(
-                format!("freely-{id}"),
-                label.to_string(),
-                choice.clone(),
-            ))
-        })
-        .on_click(cx.listener(move |view, _, _, _| {
-            let _ = view.send.send(choice.clone().message());
-        }))
-}
-
-pub(super) fn sharing_text(
-    accessibility: Option<&AccessibilityFrame>,
-    target: Target,
-    label: &'static str,
-    value: String,
-) -> Div {
-    div()
-        .relative()
-        .when_some(accessibility, |row, frame| {
-            row.child(frame.marker(target, label.into(), Some(value.clone())))
-        })
-        .child(value)
+    page::show_keyboard(window, cx);
 }

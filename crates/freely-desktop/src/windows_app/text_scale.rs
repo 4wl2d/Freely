@@ -1,5 +1,5 @@
-use super::{compact_position, SetupWindow, COMPACT_SIZE};
-use gpui::{px, App, Global, Window, WindowHandle};
+use super::{compact_position, SetupWindow, COMPACT_SIZE, MIN_WIDTH};
+use gpui::{px, App, Global, Pixels, Window, WindowHandle};
 use std::future::ready;
 use tokio::sync::mpsc;
 use windows::core::{IInspectable, Result};
@@ -123,7 +123,7 @@ pub(super) fn observe(
                     }
                     return None;
                 }
-                compact_resize(view, window, factor)
+                compact_resize(view, window, [previous, factor])
             }) else {
                 break;
             };
@@ -153,14 +153,26 @@ pub(super) fn resize_after_show(
         if current_factor == baseline {
             return None;
         }
-        compact_resize(view, window, current_factor).filter(|(hwnd, _)| *hwnd == revealed)
+        compact_resize(view, window, [baseline, current_factor])
+            .filter(|(hwnd, _)| *hwnd == revealed)
     }) else {
         return;
     };
     resize_client(resize);
 }
 
-fn compact_resize(view: &SetupWindow, window: &Window, factor: f32) -> Option<(HWND, i32)> {
+/// The strip holds the same words at every text size, so it gets wider with
+/// them. A width that the person chose changes in the same measure.
+fn strip_width(width: Pixels, [before, now]: [f32; 2]) -> Pixels {
+    (width * (now / before)).max(MIN_WIDTH)
+}
+
+/// The size of the strip in device pixels after the text size changed.
+fn compact_resize(
+    view: &SetupWindow,
+    window: &Window,
+    factors: [f32; 2],
+) -> Option<(HWND, [i32; 2])> {
     if !view.primary_window(window)
         || view.settings_window.is_some()
         || window.is_fullscreen()
@@ -176,14 +188,16 @@ fn compact_resize(view: &SetupWindow, window: &Window, factor: f32) -> Option<(H
         return None;
     }
     let hwnd = compact_position::compact_window(view, window)?;
-    let height = (f32::from(COMPACT_SIZE.height) * factor * window.scale_factor()).round() as i32;
-    Some((hwnd, height))
+    let width = strip_width(window.viewport_size().width, factors);
+    let height = COMPACT_SIZE.height * factors[1];
+    let size = [width, height].map(|edge| (f32::from(edge) * window.scale_factor()).round() as i32);
+    Some((hwnd, size))
 }
 
-fn resize_client(request: Option<(HWND, i32)>) {
-    if let Some((hwnd, height)) = request {
+fn resize_client(request: Option<(HWND, [i32; 2])>) {
+    if let Some((hwnd, size)) = request {
         // SetWindowPos can synchronously dispatch messages back into GPUI.
-        let _ = compact_position::resize_client_height(hwnd, height);
+        let _ = compact_position::resize_client(hwnd, size);
     }
 }
 
@@ -194,4 +208,18 @@ pub(super) fn factor(cx: &App) -> f32 {
 
 pub(super) fn apply(window: &mut Window, cx: &App) {
     window.set_rem_size(px(BASE_REM * factor(cx)));
+}
+
+#[test]
+fn the_strip_gets_wider_with_its_text_and_narrower_again() {
+    use super::meeting_layout::compact_size;
+    let usual = COMPACT_SIZE.width;
+    for factor in [1.25, 1.5, 2., 2.25] {
+        let wide = strip_width(usual, [1., factor]);
+        // As wide as a strip that opens at this text size.
+        assert_eq!(wide, compact_size(factor).width);
+        assert_eq!(strip_width(wide, [factor, 1.]), usual);
+    }
+    assert_eq!(strip_width(px(700.), [1., 2.]), px(1400.));
+    assert_eq!(strip_width(px(700.), [2., 1.]), MIN_WIDTH);
 }

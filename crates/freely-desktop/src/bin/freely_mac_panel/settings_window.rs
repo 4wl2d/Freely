@@ -1,5 +1,5 @@
 use crate::appearance::DEFAULT_REM;
-use crate::native::meeting_accessibility::MeetingAccessibility;
+use crate::native::meeting_accessibility::{MeetingAccessibility, Target};
 use crate::native::meeting_context_editor::{InstructionsKeyMonitor, MeetingContextEditor};
 use crate::native::InstructionsHost;
 use crate::view::answer_models_settings::AnswerLanguageControl;
@@ -13,7 +13,8 @@ use crate::view::{
 };
 use crate::Message;
 use anyhow::{bail, ensure, Context as _};
-use freely_mac_host::protocol::PanelEvent;
+use freely_desktop::icons::Icon;
+use freely_mac_host::protocol::{MeetingLanguage, PanelEvent};
 use freely_platform_mac::panel::{frontmost_app_pid, restore_frontmost_app};
 use freely_storage::{PreferencesError, ProfileTextImporter};
 use gpui::{
@@ -22,24 +23,153 @@ use gpui::{
 };
 use objc2::rc::{Retained, Weak};
 use objc2::MainThreadOnly;
-use objc2_app_kit::{NSColor, NSFont, NSView, NSWindow, NSWindowAnimationBehavior};
-use objc2_foundation::{MainThreadMarker, NSSize};
+use objc2_app_kit::{NSView, NSWindow, NSWindowAnimationBehavior};
+use objc2_foundation::{MainThreadMarker, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SettingsSection {
+/// A Settings page. The variant names predate the 1.2.0 names; read the
+/// visible names from [`SettingsSection::name`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SettingsSection {
+    /// General: interface language, text size, panel background and shortcuts.
     Interface,
+    /// Sound and transcription.
     SoundAndSpeech,
+    /// AI answers.
     AnswerModels,
     ContextAndInstructions,
     Privacy,
     Diagnostics,
+    /// About and updates.
+    About,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum SettingsScope {
+impl SettingsSection {
+    /// The single ordered list of Settings sections. The tab row, keyboard
+    /// navigation and other surfaces such as the Actions palette read the
+    /// order and names from here.
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Interface,
+        Self::SoundAndSpeech,
+        Self::AnswerModels,
+        Self::ContextAndInstructions,
+        Self::Privacy,
+        Self::Diagnostics,
+        Self::About,
+    ];
+
+    /// The full section name, used for the page title, the window menu,
+    /// VoiceOver and the Actions palette.
+    pub(crate) fn name(self, language: MeetingLanguage) -> &'static str {
+        let (english, russian) = match self {
+            Self::Interface => ("General", "Основные"),
+            Self::SoundAndSpeech => ("Sound and transcription", "Звук и расшифровка"),
+            Self::AnswerModels => ("AI answers", "Ответы ИИ"),
+            Self::ContextAndInstructions => ("Context and instructions", "Контекст и инструкции"),
+            Self::Privacy => ("Privacy", "Защита"),
+            Self::Diagnostics => ("Diagnostics", "Диагностика"),
+            Self::About => ("About and updates", "О Freely и обновления"),
+        };
+        crate::view::text(language, english, russian)
+    }
+
+    /// The tab caption. It stays on one line at the minimum window width.
+    pub(crate) fn short_name(self, language: MeetingLanguage) -> &'static str {
+        let (english, russian) = match self {
+            Self::Interface => ("General", "Основные"),
+            Self::SoundAndSpeech => ("Sound", "Звук"),
+            Self::AnswerModels => ("AI answers", "Ответы ИИ"),
+            Self::ContextAndInstructions => ("Context", "Контекст"),
+            Self::Privacy => ("Privacy", "Защита"),
+            Self::Diagnostics => ("Diagnostics", "Диагностика"),
+            Self::About => ("About", "О Freely"),
+        };
+        crate::view::text(language, english, russian)
+    }
+
+    /// The same glyphs as the Actions palette and the Windows Settings tabs.
+    pub(crate) fn icon(self) -> Icon {
+        match self {
+            Self::Interface => Icon::Settings,
+            Self::SoundAndSpeech => Icon::Waveform,
+            Self::AnswerModels => Icon::Hint,
+            Self::ContextAndInstructions => Icon::Document,
+            Self::Privacy => Icon::Shield,
+            Self::Diagnostics => Icon::Pulse,
+            Self::About => Icon::Info,
+        }
+    }
+
+    /// The stable GPUI element id of the section's tab.
+    pub(crate) fn element_id(self) -> &'static str {
+        match self {
+            Self::Interface => "settings-interface",
+            Self::SoundAndSpeech => "settings-sound-and-speech",
+            Self::AnswerModels => "settings-answer-models",
+            Self::ContextAndInstructions => "settings-context-and-instructions",
+            Self::Privacy => "settings-privacy",
+            Self::Diagnostics => "settings-diagnostics",
+            Self::About => "settings-about",
+        }
+    }
+
+    /// The stable accessibility node of the section's tab.
+    pub(crate) fn target(self) -> Target {
+        match self {
+            Self::Interface => Target::SettingsInterface,
+            Self::SoundAndSpeech => Target::SettingsSoundAndSpeech,
+            Self::AnswerModels => Target::SettingsAnswerModels,
+            Self::ContextAndInstructions => Target::SettingsContextAndInstructions,
+            Self::Privacy => Target::SettingsPrivacy,
+            Self::Diagnostics => Target::SettingsDiagnostics,
+            Self::About => Target::SettingsAbout,
+        }
+    }
+
+    /// The position in [`Self::ALL`], which is also the Cmd+number shortcut
+    /// minus one.
+    pub(crate) fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|section| *section == self)
+            .unwrap_or_default()
+    }
+
+    /// The section a Cmd+number shortcut opens: Cmd+1 is General.
+    pub(crate) fn numbered(digit: &str) -> Option<Self> {
+        let number = digit.parse::<usize>().ok()?;
+        number
+            .checked_sub(1)
+            .and_then(|index| Self::ALL.get(index).copied())
+    }
+
+    /// The previous or next section the scope allows, without wrapping.
+    pub(crate) fn neighbour(self, scope: SettingsScope, forward: bool) -> Option<Self> {
+        let allowed = Self::ALL
+            .into_iter()
+            .filter(|section| scope.allows(*section));
+        if forward {
+            allowed.skip_while(|section| *section != self).nth(1)
+        } else {
+            allowed.take_while(|section| *section != self).last()
+        }
+    }
+}
+
+/// The Settings sections in order with their visible names. Other surfaces,
+/// such as the Actions palette, list Settings from this function.
+pub(crate) fn settings_sections(
+    language: MeetingLanguage,
+) -> impl Iterator<Item = (SettingsSection, &'static str)> {
+    SettingsSection::ALL
+        .into_iter()
+        .map(move |section| (section, section.name(language)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SettingsScope {
     Preparation,
     MeetingPrivacy,
     MeetingAnswerLanguage,
@@ -53,7 +183,17 @@ impl SettingsScope {
         }
     }
 
-    fn initial_section(self) -> SettingsSection {
+    /// Whether a request of this scope brings an already open Settings
+    /// window forward. A request from Prepare does, whatever the window's
+    /// own scope: a meeting's window can outlive the meeting while its Hide
+    /// for display sharing is pending, and Prepare's header tool then
+    /// brings it back as Show Settings does. A request from a meeting
+    /// leaves an open window where it is.
+    pub(super) fn fronts_open_window(self) -> bool {
+        !self.is_meeting_only()
+    }
+
+    pub(crate) fn initial_section(self) -> SettingsSection {
         match self {
             Self::Preparation => SettingsSection::Interface,
             Self::MeetingPrivacy => SettingsSection::Privacy,
@@ -65,6 +205,14 @@ impl SettingsScope {
         matches!(self, Self::Preparation) || section == self.initial_section()
     }
 
+    /// The position of a section's tab in this scope's tab row.
+    pub(crate) fn tab_position(self, section: SettingsSection) -> Option<usize> {
+        SettingsSection::ALL
+            .into_iter()
+            .filter(|candidate| self.allows(*candidate))
+            .position(|candidate| candidate == section)
+    }
+
     pub(super) fn allows_answer_language(self, session_running: bool) -> bool {
         matches!(
             (self, session_running),
@@ -73,7 +221,7 @@ impl SettingsScope {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum AnswerSettingsEditor {
     Local,
     Api,
@@ -116,6 +264,67 @@ pub(super) enum SettingsControl {
     ChooseNextWhisperLanguage(WhisperLanguageControl),
     Interface(WindowId, InterfaceChange),
     Done(WindowId),
+    /// Switch the interface language. It is saved with the next meeting,
+    /// like the language choice in meeting preparation.
+    ChooseLanguage(WindowId, MeetingLanguage),
+    /// Ask macOS for the extra global shortcuts.
+    EnableShortcuts(WindowId),
+    /// Pick a value for one answer option, bound to the shown saved values.
+    ChooseAnswerOption(WindowId, Uuid, freely_desktop::answer_preferences::Choice),
+    /// Show or fold the other ways to connect an AI.
+    ToggleConnections(WindowId),
+    /// Show or dismiss the inline Disconnect confirmation of a connection.
+    ConfirmDisconnect(WindowId, Option<AnswerSettingsEditor>),
+    /// Stop the running display-sharing recovery test.
+    CancelPrivacyTest(WindowId),
+    /// Read the saved meeting context again after it could not be loaded.
+    ReloadContext(WindowId),
+    CheckUpdates(WindowId),
+    OpenReleases(WindowId),
+    /// Answer the unsaved-editor question that a close or section switch raised.
+    ResolveGuard(WindowId, GuardChoice),
+    /// Bring this open window forward. Prepare offers it while Settings
+    /// holds the choices the two share.
+    Show(WindowId),
+}
+
+/// Why Settings has not closed or switched pages yet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PendingLeave {
+    /// Close as soon as the running save finishes.
+    CloseAfterSave,
+    /// The context editor has unsaved edits. Ask before closing.
+    Close,
+    /// The context editor has unsaved edits. Ask before opening another
+    /// section.
+    Section(SettingsSection),
+    /// Save was chosen. Close once the context save succeeds.
+    SaveThenClose,
+    /// Save was chosen. Open this section once the context save succeeds.
+    SaveThenSection(SettingsSection),
+}
+
+impl PendingLeave {
+    /// A question Settings is asking about the open editor.
+    pub(crate) fn asks(self) -> bool {
+        matches!(self, Self::Close | Self::Section(_))
+    }
+
+    /// A close or switch that waits for a save to finish.
+    pub(crate) fn waits_for_save(self) -> bool {
+        matches!(
+            self,
+            Self::CloseAfterSave | Self::SaveThenClose | Self::SaveThenSection(_)
+        )
+    }
+}
+
+/// What the user chose when Settings asked about an open editor.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GuardChoice {
+    Save,
+    Discard,
+    KeepEditing,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -131,6 +340,10 @@ pub(super) enum InterfaceChange {
     Opacity {
         expected: f64,
         selected: f64,
+    },
+    /// Keep the panel where it is, or let it be moved again.
+    PositionLock {
+        locked: bool,
     },
 }
 
@@ -148,12 +361,27 @@ impl SettingsControl {
             | Self::OpenAnswerEditor(id, _)
             | Self::EditAnswerOption(id, _, _)
             | Self::Interface(id, _)
-            | Self::Done(id) => id,
+            | Self::Done(id)
+            | Self::ChooseLanguage(id, _)
+            | Self::EnableShortcuts(id)
+            | Self::ChooseAnswerOption(id, _, _)
+            | Self::ToggleConnections(id)
+            | Self::ConfirmDisconnect(id, _)
+            | Self::CancelPrivacyTest(id)
+            | Self::ReloadContext(id)
+            | Self::CheckUpdates(id)
+            | Self::OpenReleases(id)
+            | Self::ResolveGuard(id, _)
+            | Self::Show(id) => id,
             Self::ChooseAnswerLanguage(control) => control.window,
             Self::ChooseNextWhisperLanguage(control) => control.window,
         }
     }
 }
+
+/// The narrowest the Settings window gets, in points. Every section tab
+/// still fits at 200% text.
+pub(crate) const MIN_WIDTH: f32 = 460.0;
 
 pub(super) struct SettingsWindow {
     handle: WindowHandle<PanelView>,
@@ -192,7 +420,7 @@ impl SettingsWindow {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(460.0), px(360.0))),
+                    window_min_size: Some(size(px(MIN_WIDTH), px(360.0))),
                     titlebar: Some(TitlebarOptions {
                         title: Some(title.into()),
                         ..Default::default()
@@ -213,15 +441,12 @@ impl SettingsWindow {
                     });
                     owner.update(cx, |view, cx| {
                         view.renew_model_controls();
-                        view.settings = Some(SettingsSurface {
-                            id,
-                            answer_options: None,
-                            accessibility: None,
-                            instructions_slot: None,
-                            scope,
-                            section: scope.initial_section(),
-                            sharing: SharingPreparation::Available,
-                        });
+                        let mut surface = SettingsSurface::new(id, scope);
+                        surface.tabs = SettingsSection::ALL
+                            .iter()
+                            .map(|_| cx.focus_handle().tab_index(0).tab_stop(true))
+                            .collect();
+                        view.settings = Some(surface);
                         view.settings_error = false;
                         cx.notify();
                     });
@@ -241,19 +466,22 @@ impl SettingsWindow {
             let native = native_view
                 .window()
                 .context("settings view has no AppKit window")?;
-            crate::appearance::apply_backdrop(&native, mtm);
+            // The title bar shows the page's own canvas instead of a grey strip.
+            native.setTitlebarAppearsTransparent(true);
+            crate::appearance::apply_page(&native, mtm);
             freely_platform_mac::capture_privacy::protect(&native);
             let content = native
                 .contentView()
                 .context("settings window has no content view")?;
             let accessibility =
                 MeetingAccessibility::install(&content, native_view, mtm, send.clone());
-            let mut instructions =
-                MeetingContextEditor::install(&content, native_view, mtm, NSSize::new(0.0, 0.0));
-            let instructions_slot = instructions.measured_slot(&content, native_view);
-            instructions.text.setFont(Some(&NSFont::systemFontOfSize(
-                14.0 * f64::from(percent) / 100.0,
-            )));
+            let changed = send.clone();
+            let instructions =
+                MeetingContextEditor::install(&content, native_view, mtm, move || {
+                    let _ = changed.send(Message::ContextText);
+                });
+            let instructions_slot = instructions.slot();
+            instructions.set_font_size(14.0 * f64::from(percent) / 100.0);
             let id = gpui::Window::window_handle(window).window_id();
             let context_send = send.clone();
             let instructions_keys = InstructionsKeyMonitor::install(
@@ -271,7 +499,10 @@ impl SettingsWindow {
             .context("could not install the settings editor input monitor")?;
             if let Some(settings) = &mut view.settings {
                 settings.accessibility = Some(Weak::from_retained(&accessibility));
-                settings.instructions_slot = Some(instructions_slot);
+                settings.instructions_slot = Some((
+                    instructions_slot,
+                    cx.focus_handle().tab_index(0).tab_stop(true),
+                ));
             }
             cx.notify();
             Ok((native, accessibility, instructions, instructions_keys))
@@ -389,20 +620,29 @@ impl SettingsWindow {
                 || matches!(
                     action,
                     ContextAction::OpenNotes
-                        | ContextAction::SelectNote(_)
+                        | ContextAction::FocusNote(_)
                         | ContextAction::UseNotes
+                        | ContextAction::StartWithNotes
+                        | ContextAction::DiscardNotes
                 )
             {
                 return None;
             }
             if let ContextAction::EditorTab { backwards } = action {
-                if view.meeting_context.is_open() {
-                    if backwards {
-                        window.focus_prev();
-                    } else {
-                        window.focus_next();
-                    }
+                let slot = view
+                    .settings
+                    .as_ref()
+                    .and_then(|settings| settings.instructions_slot.as_ref());
+                if let Some((_, field)) = slot.filter(|_| view.meeting_context.is_open()) {
+                    window.focus(field);
+                    crate::view::move_keyboard(backwards, window, cx);
                 }
+                return None;
+            }
+            // While Settings asks about the unsaved edits, the question is
+            // the only way out of the editor: Back, Restore default and the
+            // profile actions would drop the edits it asks about.
+            if view.settings_question_holds(action) {
                 return None;
             }
             if self.context_composing()
@@ -411,16 +651,34 @@ impl SettingsWindow {
                     ContextAction::Close
                         | ContextAction::RestoreDefault
                         | ContextAction::Profile(..)
+                        | ContextAction::ChooseProfile(..)
+                        | ContextAction::OpenField(..)
                 )
             {
                 view.meeting_context.finish_composition_before_editing();
                 cx.notify();
                 return None;
             }
+            // Back asks first when it would drop edits.
+            let current = match view.meeting_context.profile_revision() {
+                Some(revision) => {
+                    ContextAction::Profile(revision, freely_desktop::profiles::Action::Close)
+                }
+                None => ContextAction::Close,
+            };
+            if action == current {
+                let here = PendingLeave::Section(SettingsSection::ContextAndInstructions);
+                view.guard_leave(here, self);
+                cx.notify();
+                return None;
+            }
             let language = view.settings_language();
             if matches!(
                 action,
-                ContextAction::OpenProfiles | ContextAction::Profile(..)
+                ContextAction::OpenProfiles
+                    | ContextAction::Profile(..)
+                    | ContextAction::ChooseProfile(..)
+                    | ContextAction::OpenField(..)
             ) {
                 if let Some(revision) = view.meeting_context.profile_action(action, self, language)
                 {
@@ -470,6 +728,7 @@ impl SettingsWindow {
                 return None;
             }
             let event = view.meeting_context.action(action, self, language);
+            view.forget_settings_question(matches!(action, ContextAction::Open));
             cx.notify();
             event
         })
@@ -500,12 +759,15 @@ impl SettingsWindow {
         AnyWindowHandle::from(self.handle).window_id()
     }
 
+    /// Keep the window title in the interface language after a switch.
+    pub(super) fn set_language(&self, language: MeetingLanguage) {
+        let title = text(language, "Freely Settings", "Настройки Freely");
+        self.native.setTitle(&NSString::from_str(title));
+    }
+
     pub(super) fn set_text_size(&self, cx: &mut AsyncApp, percent: u8) -> anyhow::Result<()> {
         self.instructions
-            .text
-            .setFont(Some(&NSFont::systemFontOfSize(
-                14.0 * f64::from(percent) / 100.0,
-            )));
+            .set_font_size(14.0 * f64::from(percent) / 100.0);
         self.handle.update(cx, |_, window, _| {
             window.set_rem_size(px(DEFAULT_REM * f32::from(percent) / 100.0));
             window.refresh();
@@ -563,11 +825,14 @@ impl SettingsWindow {
 }
 
 impl InstructionsHost for SettingsWindow {
-    fn show_meeting_instructions(&self, instructions: &str, label: &str) {
-        let color = NSColor::labelColor();
-        self.instructions.text.setTextColor(Some(&color));
-        self.instructions.text.setInsertionPointColor(Some(&color));
-        self.instructions.show(instructions, label);
+    fn show_meeting_instructions(
+        &self,
+        instructions: &str,
+        label: &str,
+        limit: usize,
+        one_line: bool,
+    ) {
+        self.instructions.show(instructions, label, limit, one_line);
     }
 
     fn hide_meeting_instructions(&self) {
@@ -583,13 +848,43 @@ impl InstructionsHost for SettingsWindow {
     }
 
     fn focus_meeting_instructions(&self) {
-        self.instructions.focus(&self.native);
+        self.instructions.focus();
+    }
+
+    fn select_meeting_instructions(&self) {
+        self.instructions.focus();
+        // SAFETY: The text view is alive and used on the main thread.
+        unsafe { self.instructions.text.selectAll(None) };
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn section_icons_match_the_palette_and_windows() {
+        use freely_desktop::icons::Icon;
+        assert_eq!(SettingsSection::Interface.icon(), Icon::Settings);
+        assert_eq!(SettingsSection::SoundAndSpeech.icon(), Icon::Waveform);
+        // Every tab has its own glyph.
+        for (index, section) in SettingsSection::ALL.iter().enumerate() {
+            assert!(SettingsSection::ALL[index + 1..]
+                .iter()
+                .all(|other| other.icon() != section.icon()));
+        }
+    }
+
+    #[test]
+    fn prepare_brings_back_any_open_settings_window() {
+        // The header Settings tool and Show Settings ask from Prepare. A
+        // meeting's window left open after the meeting (a pending Hide for
+        // display sharing) comes forward too, instead of nothing happening.
+        assert!(SettingsScope::Preparation.fronts_open_window());
+        // A meeting's own requests never move an open window.
+        assert!(!SettingsScope::MeetingPrivacy.fronts_open_window());
+        assert!(!SettingsScope::MeetingAnswerLanguage.fronts_open_window());
+    }
 
     #[test]
     fn meeting_settings_allow_only_privacy() {
@@ -602,6 +897,7 @@ mod tests {
             SettingsSection::AnswerModels,
             SettingsSection::ContextAndInstructions,
             SettingsSection::Diagnostics,
+            SettingsSection::About,
         ] {
             assert!(!scope.allows(section));
             assert!(SettingsScope::Preparation.allows(section));
@@ -619,6 +915,7 @@ mod tests {
             SettingsSection::ContextAndInstructions,
             SettingsSection::Privacy,
             SettingsSection::Diagnostics,
+            SettingsSection::About,
         ] {
             assert!(!scope.allows(section));
         }
@@ -627,5 +924,73 @@ mod tests {
         assert!(SettingsScope::Preparation.allows_answer_language(false));
         assert!(!SettingsScope::Preparation.allows_answer_language(true));
         assert!(!SettingsScope::MeetingPrivacy.allows_answer_language(true));
+    }
+
+    #[test]
+    fn sections_have_one_order_with_distinct_names_ids_and_number_keys() {
+        use std::collections::HashSet;
+        assert_eq!(SettingsSection::ALL[0], SettingsSection::Interface);
+        assert_eq!(SettingsSection::ALL[6], SettingsSection::About);
+        for language in [MeetingLanguage::English, MeetingLanguage::Russian] {
+            let names: Vec<_> = settings_sections(language).map(|(_, name)| name).collect();
+            assert_eq!(names.len(), SettingsSection::ALL.len());
+            assert_eq!(names.iter().collect::<HashSet<_>>().len(), names.len());
+            for section in SettingsSection::ALL {
+                assert!(section.short_name(language).chars().count() <= 12);
+            }
+        }
+        assert_eq!(
+            settings_sections(MeetingLanguage::English)
+                .next()
+                .unwrap()
+                .1,
+            "General"
+        );
+        let ids: HashSet<_> = SettingsSection::ALL.map(SettingsSection::element_id).into();
+        assert_eq!(ids.len(), SettingsSection::ALL.len());
+        let targets: HashSet<_> = SettingsSection::ALL
+            .map(|section| section.target().identifier())
+            .into();
+        assert_eq!(targets.len(), SettingsSection::ALL.len());
+        for (index, section) in SettingsSection::ALL.into_iter().enumerate() {
+            assert_eq!(section.index(), index);
+            assert_eq!(
+                SettingsSection::numbered(&(index + 1).to_string()),
+                Some(section)
+            );
+        }
+        assert_eq!(SettingsSection::numbered("0"), None);
+        assert_eq!(SettingsSection::numbered("8"), None);
+    }
+
+    #[test]
+    fn arrow_navigation_stops_at_the_ends_and_skips_sections_outside_the_scope() {
+        let full = SettingsScope::Preparation;
+        assert_eq!(SettingsSection::Interface.neighbour(full, false), None);
+        assert_eq!(
+            SettingsSection::Interface.neighbour(full, true),
+            Some(SettingsSection::SoundAndSpeech)
+        );
+        assert_eq!(
+            SettingsSection::Diagnostics.neighbour(full, true),
+            Some(SettingsSection::About)
+        );
+        assert_eq!(SettingsSection::About.neighbour(full, true), None);
+        let privacy = SettingsScope::MeetingPrivacy;
+        assert_eq!(SettingsSection::Privacy.neighbour(privacy, true), None);
+        assert_eq!(SettingsSection::Privacy.neighbour(privacy, false), None);
+    }
+
+    #[test]
+    fn a_tab_position_counts_only_the_tabs_its_scope_shows() {
+        for section in SettingsSection::ALL {
+            assert_eq!(
+                SettingsScope::Preparation.tab_position(section),
+                Some(section.index())
+            );
+        }
+        let privacy = SettingsScope::MeetingPrivacy;
+        assert_eq!(privacy.tab_position(SettingsSection::Privacy), Some(0));
+        assert_eq!(privacy.tab_position(SettingsSection::About), None);
     }
 }

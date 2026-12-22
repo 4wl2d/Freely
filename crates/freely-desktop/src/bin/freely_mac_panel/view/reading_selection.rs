@@ -1,11 +1,11 @@
 use super::{reading::transcript_text, PanelView};
-use crate::{appearance::colors, Message};
-use freely_desktop::scene_trace::{self, TextScene};
+use crate::Message;
+use freely_desktop::prose::{self, layers};
 use freely_mac_host::protocol::{Route, SessionSnapshot};
 use gpui::Context;
 use gpui::{
-    div, prelude::*, rgb, ClipboardItem, Div, HighlightStyle, MouseButton, MouseDownEvent,
-    MouseMoveEvent, StyledText,
+    combine_highlights, div, prelude::*, rgb, ClipboardItem, Div, HighlightStyle, MouseButton,
+    MouseDownEvent, MouseMoveEvent,
 };
 use std::borrow::Cow;
 use std::ops::Range;
@@ -97,7 +97,7 @@ impl PanelView {
         }
     }
 
-    pub(crate) fn copy_selection(&self, expected: Option<Uuid>, cx: &mut Context<Self>) {
+    pub(crate) fn copy_selection(&mut self, expected: Option<Uuid>, cx: &mut Context<Self>) {
         let Some(id) = self.copy_selection_id() else {
             return;
         };
@@ -110,38 +110,45 @@ impl PanelView {
                 .map(str::to_owned)
         }) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.note_copied(super::Copied::Selection, cx);
         }
     }
 
+    /// A piece of the answer or the transcript that starts at the byte
+    /// `base` of the whole. `live` marks the bytes of the piece that are
+    /// still being recognised, and `looks` those with a look of their own.
     pub(super) fn selectable_text(
         &self,
         text: String,
         base: usize,
-        scene: Option<TextScene>,
+        live: Option<Range<usize>>,
+        looks: Vec<(Range<usize>, HighlightStyle)>,
         cx: &Context<Self>,
     ) -> Div {
-        if !self.reading_visible() {
-            return div().child(scene_trace::observe(text, scene));
-        }
-        let highlight = self
+        let palette = crate::appearance::theme().palette;
+        let selected = self
             .selection
             .as_ref()
+            .filter(|_| self.reading_visible())
             .and_then(|selection| selection.fragment(base, &text));
-        let mut styled = StyledText::new(text);
-        if let Some(range) = highlight {
-            let palette = colors();
-            styled = styled.with_highlights([(
-                range,
-                HighlightStyle {
-                    color: Some(rgb(palette.panel).into()),
-                    background_color: Some(rgb(palette.focus).into()),
-                    ..Default::default()
-                },
-            )]);
+        let styles = layers(selected, live).into_iter().map(|layer| {
+            // The selection role keeps every ink readable, so the text
+            // colour stays.
+            let style = HighlightStyle {
+                color: layer.live.then(|| rgb(palette.accent).into()),
+                background_color: layer.selected.then(|| rgb(palette.selection).into()),
+                ..Default::default()
+            };
+            (layer.range, style)
+        });
+        let styled = prose::styled(text, combine_highlights(looks, styles));
+        let words = div().on_children_prepainted(self.page.lines.text(styled.layout()));
+        if !self.reading_visible() {
+            return words.child(styled);
         }
         let down = styled.layout().clone();
         let drag = down.clone();
-        div()
+        words
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
@@ -176,7 +183,7 @@ impl PanelView {
                     }
                 }
             }))
-            .child(scene_trace::observe(styled, scene))
+            .child(styled)
     }
 
     pub(super) fn finish_selection(&mut self, cx: &mut Context<Self>) {

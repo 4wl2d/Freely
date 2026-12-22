@@ -1,9 +1,11 @@
 //! API answer setup. Only a verified, current draft can stage a key.
 //! The host confirms publication before the panel retires the previous key.
 mod controls;
+pub(crate) mod editor;
 #[cfg(test)]
 mod tests;
 
+use crate::native::provider_fields::{Field, ModelSearch};
 use crate::native::NativePanel;
 use crate::provider_store::{self, with_current_routes};
 use crate::view::text;
@@ -19,26 +21,45 @@ use freely_mac_host::protocol::{
     MeetingLanguage, PanelEvent,
 };
 use freely_storage::{ApiAnswerProvider, ApiAnswerSettings, GrokBuildAnswerSettings};
+use gpui::ScrollHandle;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use zeroize::Zeroizing;
 
-const PAGE_SIZE: usize = 10;
+use editor::Shelf;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     Open,
     Back,
     Provider(ApiAnswerProvider),
+    ChooseProvider,
     FocusKey,
     LoadModels(u64),
     UseAnotherKey,
-    SelectModel { revision: u64, index: usize },
-    Page { revision: u64, page: usize },
-    Verify { revision: u64, index: usize },
+    SelectModel {
+        revision: u64,
+        index: usize,
+    },
+    Page {
+        revision: u64,
+        page: usize,
+    },
+    /// Takes the typed name, which the service does not list.
+    TypedModel(u64),
+    Verify {
+        revision: u64,
+        index: usize,
+    },
     VerifyImage(u64),
     Disconnect(u64),
+    ConfirmDisconnect(u64),
+    CancelDisconnect,
+    /// Asks before deleting the previous key that could not be removed.
+    RemoveOldKey(u64),
+    ConfirmRemoveOldKey(u64),
+    CancelRemoveOldKey,
 }
 
 #[derive(Clone, Copy)]
@@ -48,7 +69,6 @@ pub(crate) enum Failure {
     Key,
     Catalog,
     Verification,
-    PendingKey,
     ImageVerification,
     Vault,
     Publication,
@@ -60,14 +80,45 @@ pub(crate) enum Failure {
 
 enum Status {
     Idle,
+    /// The new connection is in use, so the editor has nothing left to say.
     Saved,
+    /// The connection is gone, and so is the editor's reason to stay.
+    Disconnected,
     Loading,
     Testing,
     TestingImage,
     Saving(Option<ApiAnswerSettings>),
     DurabilityWarning,
-    RetirementWarning,
+    /// A previous key stayed in Keychain. `old` is that key when Freely
+    /// knows exactly which item it is; `again` after a retry failed too.
+    RetirementWarning {
+        old: Option<ApiAnswerSettings>,
+        again: bool,
+    },
+    /// The previous key was removed on request.
+    OldKeyRemoved,
     Error(Failure),
+}
+
+impl Status {
+    /// A previous key stayed in Keychain, and Freely cannot name it.
+    const RETIREMENT_WARNING: Self = Self::RetirementWarning {
+        old: None,
+        again: false,
+    };
+}
+
+/// The page of the editor. Each asks one thing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Who the key belongs to.
+    Provider,
+    Key,
+    /// The saved connection and what can change about it.
+    Connection,
+    Model,
+    Disconnect,
+    RemoveOldKey,
 }
 
 pub(crate) enum Finished {
@@ -107,11 +158,24 @@ pub(crate) struct ApiAnswers {
     provider: ApiAnswerProvider,
     credentials: Option<DraftCredential>,
     models: Vec<String>,
+    /// A model that was typed and is not in the service's list.
+    typed_model: Option<String>,
+    /// The chosen row of `models`, or the one of `typed_model` after it.
     selected: Option<usize>,
-    page: usize,
+    shelf: Shelf,
+    /// Where the list of models stands. What went wrong is said at its top.
+    /// The native fields scroll with it.
+    pub(crate) list: ScrollHandle,
     status: Status,
     revision: u64,
     cancel: Option<oneshot::Sender<()>>,
+    pub(crate) origin: editor::Origin,
+    picking: bool,
+    confirming: bool,
+    /// The answered question stays while the connection is removed.
+    disconnecting: bool,
+    /// The question about removing the previous key is showing.
+    removing: bool,
 }
 
 impl ApiAnswers {
@@ -127,11 +191,18 @@ impl ApiAnswers {
             open: false,
             credentials: None,
             models: Vec::new(),
+            typed_model: None,
             selected: None,
-            page: 0,
+            shelf: Shelf::default(),
+            list: ScrollHandle::default(),
             status: Status::Idle,
             revision: 0,
             cancel: None,
+            origin: editor::Origin::default(),
+            picking: false,
+            confirming: false,
+            disconnecting: false,
+            removing: false,
         }
     }
 
@@ -147,6 +218,7 @@ impl ApiAnswers {
                         previous.same_credential(next) && previous.model == next.model
                     }),
             revision: self.revision.wrapping_add(1),
+            origin: self.origin,
             ..Self::new(saved)
         }
     }
@@ -178,19 +250,86 @@ impl ApiAnswers {
         )
     }
 
-    fn reset_draft(&mut self) {
+    fn step(&self) -> Step {
+        if self.removing_old_key() {
+            Step::RemoveOldKey
+        } else if self.saved.is_some() && (self.confirming || self.disconnecting) {
+            Step::Disconnect
+        } else if self.picking {
+            Step::Provider
+        } else if !self.models.is_empty() {
+            Step::Model
+        } else if self.allow_saved_key && self.saved_for_provider().is_some() {
+            Step::Connection
+        } else {
+            Step::Key
+        }
+    }
+
+    /// Nothing is left to do or to read here.
+    pub(crate) fn settled(&self) -> bool {
+        self.open && matches!(self.status, Status::Saved | Status::Disconnected)
+    }
+
+    /// Undoes one step. False at the first one, where Back leaves.
+    fn step_back(&mut self) -> bool {
+        if self.requires_reload() {
+            return false;
+        }
+        match self.step() {
+            // The caller withdraws an open question before anything else.
+            Step::Disconnect | Step::RemoveOldKey => {}
+            Step::Provider if self.saved.is_none() => return false,
+            Step::Connection => return false,
+            Step::Provider => self.show_saved(),
+            // The key stays, so the model list can be asked for again.
+            Step::Model => {
+                let credentials = self.credentials.take();
+                self.reset_draft();
+                self.credentials = credentials;
+            }
+            Step::Key if self.saved_for_provider().is_some() => self.show_saved(),
+            Step::Key => {
+                self.reset_draft();
+                self.picking = true;
+            }
+        }
+        self.status = Status::Idle;
+        true
+    }
+
+    /// Back to the saved connection, without the draft that was to replace it.
+    fn show_saved(&mut self) {
+        self.reset_draft();
+        self.picking = false;
+        self.allow_saved_key = true;
+        if let Some(saved) = &self.saved {
+            self.provider = saved.provider;
+        }
+    }
+
+    fn cancel_check(&mut self) {
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(());
         }
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn reset_draft(&mut self) {
+        self.cancel_check();
         self.credentials = None;
         self.models.clear();
+        self.typed_model = None;
         self.selected = None;
-        self.page = 0;
+        self.shelf.open_at(None);
     }
 
     pub fn close(&mut self, panel: &NativePanel) {
         self.open = false;
+        self.picking = false;
+        self.confirming = false;
+        self.disconnecting = false;
+        self.removing = false;
         self.reset_draft();
         if !matches!(self.status, Status::Saving(_)) && !self.requires_reload() {
             self.status = Status::Idle;
@@ -204,19 +343,63 @@ impl ApiAnswers {
             self.provider.label(),
             text(language, "API key", "Ключ API")
         );
-        let placeholder = if self.allow_saved_key && self.saved_for_provider().is_some() {
-            text(
-                language,
-                "Leave blank to use saved key",
-                "Оставьте пустым для сохранённого ключа",
-            )
-        } else {
-            &label
+        panel.label_api_key(&label, "");
+        panel.show_api_key(self.shows_key_field());
+    }
+
+    /// The native key field is visible only in the key step, until it holds
+    /// a key that is being used.
+    fn shows_key_field(&self) -> bool {
+        self.open
+            && !self.busy()
+            && !self.requires_reload()
+            && self.credentials.is_none()
+            && self.step() == Step::Key
+    }
+
+    /// Asks before removing the saved connection. Returns false for a stale
+    /// or missing connection.
+    fn ask_to_disconnect(&mut self, revision: u64) -> bool {
+        self.confirming = self.saved.is_some() && revision == self.revision;
+        self.confirming
+    }
+
+    /// True when the visible question still names the saved connection.
+    fn confirms_disconnect(&mut self, revision: u64) -> bool {
+        let confirmed = self.confirming && self.saved.is_some() && revision == self.revision;
+        self.confirming = false;
+        confirmed
+    }
+
+    /// The previous key that stayed in Keychain, when Freely knows exactly
+    /// which item it is and can offer to remove it.
+    pub(super) fn old_key(&self) -> Option<&ApiAnswerSettings> {
+        match &self.status {
+            Status::RetirementWarning { old, .. } => old.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn removing_old_key(&self) -> bool {
+        self.removing && self.old_key().is_some()
+    }
+
+    /// Removes the previous key after the question was answered. `remove`
+    /// rechecks the saved routes under the settings lock and leaves a key
+    /// that is selected again; see [`retire_unused`].
+    fn remove_old_key(&mut self, revision: u64, remove: impl FnOnce(&ApiAnswerSettings) -> bool) {
+        let asked = std::mem::take(&mut self.removing) && revision == self.revision;
+        let Some(old) = self.old_key().filter(|_| asked).cloned() else {
+            return;
         };
-        panel.label_api_key(&label, placeholder);
-        panel.show_api_key(
-            self.open && !self.busy() && !self.requires_reload() && self.credentials.is_none(),
-        );
+        self.status = if remove(&old) {
+            Status::OldKeyRemoved
+        } else {
+            Status::RetirementWarning {
+                old: Some(old),
+                again: true,
+            }
+        };
     }
 
     fn saved_for_provider(&self) -> Option<&ApiAnswerSettings> {
@@ -253,6 +436,18 @@ impl ApiAnswers {
         language: MeetingLanguage,
         send: UnboundedSender<Message>,
     ) -> Option<PanelEvent> {
+        let asking = matches!(self.step(), Step::Disconnect | Step::RemoveOldKey);
+        // Any other step withdraws an open question.
+        if !matches!(action, Action::Disconnect(_) | Action::ConfirmDisconnect(_)) {
+            self.confirming = false;
+        }
+        if !matches!(
+            action,
+            Action::RemoveOldKey(_) | Action::ConfirmRemoveOldKey(_)
+        ) {
+            self.removing = false;
+        }
+        let loads = matches!(action, Action::LoadModels(_));
         match action {
             Action::Open if !self.open => {
                 self.expected = expected;
@@ -260,15 +455,48 @@ impl ApiAnswers {
                     self.provider = saved.provider;
                 }
                 self.allow_saved_key = true;
+                // A first connection starts by choosing the provider.
+                self.picking = self.saved.is_none();
+                self.confirming = false;
                 self.open = true;
             }
-            Action::Back if !matches!(self.status, Status::Saving(_)) => self.close(panel),
+            Action::Back if !matches!(self.status, Status::Saving(_)) => {
+                if !asking && !self.step_back() {
+                    self.close(panel);
+                }
+            }
             _ if !self.open || self.busy() || self.requires_reload() => return None,
-            Action::Provider(provider) if provider != self.provider => {
+            Action::Disconnect(revision) => {
+                self.ask_to_disconnect(revision);
+            }
+            Action::ConfirmDisconnect(revision) => {
+                if self.confirms_disconnect(revision) {
+                    self.reset_draft();
+                    self.disconnecting = true;
+                    self.status = Status::Saving(None);
+                    self.refresh_field(panel, language);
+                    return Some(self.publish(ApiAnswerSelection::Replace(None)));
+                }
+            }
+            Action::CancelDisconnect => self.confirming = false,
+            Action::RemoveOldKey(revision) => {
+                self.removing = self.old_key().is_some() && revision == self.revision;
+            }
+            Action::ConfirmRemoveOldKey(revision) => {
+                self.remove_old_key(revision, retire_unused);
+            }
+            Action::CancelRemoveOldKey => self.removing = false,
+            Action::ChooseProvider => {
+                panel.show_api_key(false);
+                self.picking = true;
+            }
+            Action::Provider(provider) if provider == self.provider => self.picking = false,
+            Action::Provider(provider) => {
                 panel.show_api_key(false);
                 self.reset_draft();
                 self.provider = provider;
                 self.allow_saved_key = true;
+                self.picking = false;
                 self.status = Status::Idle;
             }
             Action::FocusKey => panel.focus_api_key(),
@@ -288,20 +516,18 @@ impl ApiAnswers {
                 self.status = Status::Idle;
             }
             Action::SelectModel { revision, index } => {
-                if revision == self.revision
-                    && self.models.get(index).is_some()
-                    && index / PAGE_SIZE == self.page
-                {
+                if revision == self.revision && self.model_in_sight(index).is_some() {
                     self.selected = Some(index);
                     self.status = Status::Idle;
                 }
             }
             Action::Page { revision, page } => {
-                if revision == self.revision && page < self.models.len().div_ceil(PAGE_SIZE) {
-                    self.page = page;
+                if revision == self.revision && self.shelf.turn(page, &self.models) {
                     self.selected = None;
+                    self.status = Status::Idle;
                 }
             }
+            Action::TypedModel(revision) if revision == self.revision => self.use_typed_name(),
             Action::Verify { revision, index } => {
                 let model = self.reviewed_model(revision, index)?.to_owned();
                 self.request(
@@ -311,25 +537,87 @@ impl ApiAnswers {
                 );
             }
             Action::VerifyImage(revision) if self.image_probe_target(revision).is_some() => {
-                if panel.has_api_key_input() {
-                    self.status = Status::Error(Failure::PendingKey);
-                } else {
-                    match self.draft_for_key("") {
-                        Ok(credentials) => self.request(credentials, ConnectionCheck::Image, send),
-                        Err(error) => self.status = Status::Error(error),
-                    }
+                match self.draft_for_key("") {
+                    Ok(credentials) => self.request(credentials, ConnectionCheck::Image, send),
+                    Err(error) => self.status = Status::Error(error),
                 }
-            }
-            Action::Disconnect(revision) if self.saved.is_some() && revision == self.revision => {
-                self.reset_draft();
-                self.status = Status::Saving(None);
-                self.refresh_field(panel, language);
-                return Some(self.publish(ApiAnswerSelection::Replace(None)));
             }
             _ => {}
         }
         self.refresh_field(panel, language);
+        // What the page still needs gets the keyboard.
+        if loads && matches!(self.status, Status::Error(Failure::Key)) {
+            panel.provider_fields.show(Field::ApiKey);
+            panel.focus_api_key();
+        }
         None
+    }
+
+    /// Another key: what was wrong with the last one is out of date.
+    pub(super) fn typed_in(&mut self, field: Field) {
+        if field == Field::ApiKey
+            && self.shows_key_field()
+            && matches!(self.status, Status::Error(_))
+        {
+            self.status = Status::Idle;
+        }
+    }
+
+    /// Narrows the list down to what was typed. A model that is no longer in
+    /// sight is no longer chosen, and an exact name chooses its model.
+    pub(super) fn find(&mut self, typed: &str) {
+        if self.busy() || !self.searches() {
+            return;
+        }
+        self.typed_model = None;
+        self.shelf.find(typed);
+        self.selected = self
+            .models
+            .iter()
+            .position(|model| model == self.shelf.typed())
+            .or(self.selected)
+            .filter(|index| self.shelf.shows(*index, &self.models));
+        self.status = Status::Idle;
+    }
+
+    /// The list of models is on screen and too long to read.
+    fn searches(&self) -> bool {
+        self.open && self.step() == Step::Model && self.shelf.needs_search(self.models.len())
+    }
+
+    pub(super) fn search(&self, language: MeetingLanguage) -> Option<ModelSearch> {
+        self.searches().then(|| ModelSearch {
+            typed: self.shelf.typed().to_owned(),
+            label: editor::search_label(true, language),
+            editable: !self.busy(),
+        })
+    }
+
+    /// A typed name that could be a model the service does not list.
+    fn unlisted_name(&self) -> Option<&str> {
+        Some(self.shelf.typed()).filter(|name| {
+            self.typed_model.is_none()
+                && freely_storage::valid_model_id(name)
+                && self.models.iter().all(|model| model != name)
+        })
+    }
+
+    fn use_typed_name(&mut self) {
+        if let Some(model) = self.unlisted_name().map(str::to_owned) {
+            self.typed_model = Some(model);
+            self.selected = Some(self.models.len());
+            self.status = Status::Idle;
+        }
+    }
+
+    /// The model of a row that is on the page. The typed one stands under
+    /// every page of the list, where its name was offered.
+    fn model_in_sight(&self, index: usize) -> Option<&str> {
+        if index == self.models.len() {
+            return self.typed_model.as_deref();
+        }
+        let shown = self.shelf.shows(index, &self.models);
+        self.models.get(index).filter(|_| shown).map(String::as_str)
     }
 
     fn publish(&self, selection: ApiAnswerSelection) -> PanelEvent {
@@ -340,13 +628,10 @@ impl ApiAnswers {
     }
 
     fn reviewed_model(&self, revision: u64, index: usize) -> Option<&str> {
-        if self.revision != revision
-            || self.selected != Some(index)
-            || index / PAGE_SIZE != self.page
-        {
+        if self.revision != revision || self.selected != Some(index) {
             return None;
         }
-        self.models.get(index).map(String::as_str)
+        self.model_in_sight(index)
     }
 
     fn request(
@@ -399,12 +684,13 @@ impl ApiAnswers {
         match finished {
             Finished::Catalog(models) => {
                 self.models = models;
+                self.typed_model = None;
                 self.selected = self
-                    .saved
-                    .as_ref()
-                    .filter(|saved| saved.provider == self.provider)
-                    .and_then(|saved| self.models.iter().position(|model| model == &saved.model));
-                self.page = self.selected.unwrap_or(0) / PAGE_SIZE;
+                    .saved_for_provider()
+                    .and_then(|saved| self.models.iter().position(|model| model == &saved.model))
+                    // The only model there is needs no choice.
+                    .or((self.models.len() == 1).then_some(0));
+                self.shelf.open_at(self.selected);
                 if self.models.is_empty() {
                     self.status = Status::Error(Failure::EmptyCatalog);
                 } else {
@@ -413,12 +699,17 @@ impl ApiAnswers {
             }
             Finished::Verified(model) => {
                 let credentials = self.credentials.take();
-                self.reset_draft();
+                self.cancel_check();
                 if let Some(credentials) = credentials {
                     let selection = self.select_verified_model(credentials, model);
+                    if selection.is_none() {
+                        self.reset_draft();
+                    }
+                    // The list stays in sight until the host answers.
                     self.refresh_field(panel, language);
                     return selection;
                 }
+                self.reset_draft();
                 self.status = Status::Error(Failure::Worker);
             }
             Finished::ImageVerified(saved) => {
@@ -430,6 +721,10 @@ impl ApiAnswers {
             Finished::Error(error) => self.failed(error),
         }
         self.refresh_field(panel, language);
+        editor::to_top(&self.list);
+        if matches!(self.status, Status::Error(_)) {
+            panel.provider_fields.show(Field::ApiKey);
+        }
         None
     }
 
@@ -440,7 +735,7 @@ impl ApiAnswers {
                 || (matches!(self.status, Status::TestingImage) && saved.is_some());
             let testing_saved_model = matches!(self.status, Status::Testing)
                 && saved.is_some_and(|item| {
-                    self.selected.and_then(|index| self.models.get(index)) == Some(&item.model)
+                    self.selected.and_then(|index| self.model_in_sight(index)) == Some(&item.model)
                 });
             if testing_saved_key
                 && (issue.needs_key() || (issue == Issue::Permission && testing_saved_model))
@@ -459,7 +754,10 @@ impl ApiAnswers {
 
     fn image_probe_target(&self, revision: u64) -> Option<&ApiAnswerSettings> {
         self.saved_for_provider().filter(|saved| {
-            self.revision == revision
+            // The test belongs to the saved connection's own page, where no
+            // other key can be waiting in the field.
+            self.step() == Step::Connection
+                && self.revision == revision
                 && !self.rejected()
                 && self.allow_saved_key
                 && self.credentials.is_none()
@@ -504,52 +802,76 @@ impl ApiAnswers {
         let Status::Saving(staged) = &mut self.status else {
             return false;
         };
-        let replaced_local = match result {
-            Ok(update) => {
-                let replaces_local = update.saved.is_some();
-                self.saved = update.saved;
-                self.rejected = false;
-                self.allow_saved_key = true;
-                self.expected = AnswerRouteSelection {
-                    api_answer: self.saved.clone(),
-                    ..Default::default()
-                };
-                let retired = update.retired_api_answer.as_ref().filter(|retired| {
-                    self.saved
-                        .as_ref()
-                        .is_none_or(|saved| !saved.same_credential(retired))
-                });
-                self.status = retirement_status(retired, update.durability_warning);
-                if replaces_local && matches!(self.status, Status::Idle) {
-                    self.status = Status::Saved;
+        self.models.clear();
+        self.typed_model = None;
+        self.selected = None;
+        let disconnected = std::mem::take(&mut self.disconnecting);
+        let replaced_local =
+            match result {
+                Ok(update) => {
+                    let replaces_local = update.saved.is_some();
+                    let same_model = self.saved.as_ref().zip(update.saved.as_ref()).is_some_and(
+                        |(before, now)| before.same_credential(now) && before.model == now.model,
+                    );
+                    // The image test changes nothing else, and its row says how
+                    // it went.
+                    let proved_images = same_model
+                        && self
+                            .saved
+                            .as_ref()
+                            .is_some_and(|saved| !saved.image_input_verified())
+                        && update
+                            .saved
+                            .as_ref()
+                            .is_some_and(ApiAnswerSettings::image_input_verified);
+                    self.saved = update.saved;
+                    self.rejected = false;
+                    self.allow_saved_key = true;
+                    self.expected = AnswerRouteSelection {
+                        api_answer: self.saved.clone(),
+                        ..Default::default()
+                    };
+                    let retired = update.retired_api_answer.as_ref().filter(|retired| {
+                        self.saved
+                            .as_ref()
+                            .is_none_or(|saved| !saved.same_credential(retired))
+                    });
+                    self.status = retirement_status(retired, update.durability_warning);
+                    if matches!(self.status, Status::Idle) && !proved_images {
+                        self.status = if disconnected {
+                            Status::Disconnected
+                        } else {
+                            Status::Saved
+                        };
+                    }
+                    replaces_local
                 }
-                replaces_local
-            }
-            Err(ApiAnswerSettingsFailure::Rejected(_)) => {
-                let error = if staged.take().is_some_and(|staged| !retire(&staged)) {
-                    Failure::PublicationCleanupFailed
-                } else {
-                    Failure::Publication
-                };
-                self.status = Status::Error(error);
-                false
-            }
-            Err(ApiAnswerSettingsFailure::SelectionChanged) => {
-                // A stale draft was not published. Recheck under the writer
-                // lock before removing any freshly staged vault entry.
-                let cleanup = retirement_status(staged.as_ref(), false);
-                self.status = Status::Error(if matches!(cleanup, Status::RetirementWarning) {
-                    Failure::ReloadCleanupFailed
-                } else {
-                    Failure::PublicationUnknown
-                });
-                false
-            }
-            Err(ApiAnswerSettingsFailure::PublicationUnknown(_)) => {
-                self.status = Status::Error(Failure::PublicationUnknown);
-                false
-            }
-        };
+                Err(ApiAnswerSettingsFailure::Rejected(_)) => {
+                    let error = if staged.take().is_some_and(|staged| !retire(&staged)) {
+                        Failure::PublicationCleanupFailed
+                    } else {
+                        Failure::Publication
+                    };
+                    self.status = Status::Error(error);
+                    false
+                }
+                Err(ApiAnswerSettingsFailure::SelectionChanged) => {
+                    // A stale draft was not published. Recheck under the writer
+                    // lock before removing any freshly staged vault entry.
+                    let cleanup = retirement_status(staged.as_ref(), false);
+                    self.status =
+                        Status::Error(if matches!(cleanup, Status::RetirementWarning { .. }) {
+                            Failure::ReloadCleanupFailed
+                        } else {
+                            Failure::PublicationUnknown
+                        });
+                    false
+                }
+                Err(ApiAnswerSettingsFailure::PublicationUnknown(_)) => {
+                    self.status = Status::Error(Failure::PublicationUnknown);
+                    false
+                }
+            };
         if self.open {
             self.refresh_field(panel, language);
         }
@@ -563,11 +885,13 @@ impl ApiAnswers {
     ) -> bool {
         self.saved = None;
         self.status = retirement_status(retired, warning);
-        matches!(self.status, Status::RetirementWarning)
+        matches!(self.status, Status::RetirementWarning { .. })
     }
 
+    /// Another connection's key stayed in Keychain. This editor cannot
+    /// name that item, so it offers no removal.
     pub fn warn_about_retired_key(&mut self) {
-        self.status = Status::RetirementWarning;
+        self.status = Status::RETIREMENT_WARNING;
     }
 
     pub fn replaced_by_grok_build(
@@ -583,30 +907,39 @@ impl ApiAnswers {
                     && retire(retired)
             })
         });
-        self.status = if cleared {
-            Status::Idle
-        } else {
-            Status::RetirementWarning
+        self.status = match retired.filter(|_| !cleared) {
+            None => Status::Idle,
+            Some(old) => Status::RetirementWarning {
+                old: Some(old.clone()),
+                again: false,
+            },
         };
         !cleared
     }
 }
 
 fn retirement_status(retired: Option<&ApiAnswerSettings>, warning: bool) -> Status {
-    if warning {
-        Status::DurabilityWarning
-    } else if retired.is_some_and(|prior| {
-        !with_current_routes(|settings| {
-            settings
-                .api_answer
-                .is_some_and(|active| active.same_credential(prior))
-                || retire(prior)
-        })
-    }) {
-        Status::RetirementWarning
-    } else {
-        Status::Idle
+    match retired {
+        _ if warning => Status::DurabilityWarning,
+        Some(prior) if !retire_unused(prior) => Status::RetirementWarning {
+            old: Some(prior.clone()),
+            again: false,
+        },
+        _ => Status::Idle,
     }
+}
+
+/// Deletes a previous key's own Keychain item unless the saved route uses
+/// that key again. The item is named by its provider and credential id,
+/// never by its Keychain service alone, which the key in use can share.
+/// The routes are reread under the settings lock, which fails closed.
+fn retire_unused(prior: &ApiAnswerSettings) -> bool {
+    with_current_routes(|settings| {
+        settings
+            .api_answer
+            .is_some_and(|active| active.same_credential(prior))
+            || retire(prior)
+    })
 }
 
 fn vault(settings: &ApiAnswerSettings) -> Result<KeychainCredentialStore, Failure> {

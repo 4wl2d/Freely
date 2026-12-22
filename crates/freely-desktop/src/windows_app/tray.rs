@@ -9,17 +9,19 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use tokio::sync::mpsc;
 use windows::core::{w, GUID, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP,
     NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NINF_KEY, NIN_SELECT, NOTIFYICONDATAW,
     NOTIFYICONIDENTIFIER, NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, EndMenu, GetCursorPos, IsWindowVisible, LoadIconW,
-    PostMessageW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenuEx, HICON, HMENU,
-    IDI_APPLICATION, MF_GRAYED, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
-    WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SHOWWINDOW,
+    AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, EndMenu, GetCursorPos,
+    GetSystemMetrics, GetWindowLongPtrW, IsWindowVisible, LoadIconW, LoadImageW, PostMessageW,
+    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenuEx, GWLP_HINSTANCE, HICON, HMENU,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MF_GRAYED, MF_STRING, SM_CXSMICON, SM_CYSMICON,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL,
+    WM_RBUTTONUP, WM_SHOWWINDOW,
 };
 
 const CALLBACK: u32 = WM_APP + 0x4f2;
@@ -32,6 +34,8 @@ const UPDATES: usize = 3;
 const ENABLE_PRIVACY: usize = 4;
 const DISABLE_PRIVACY: usize = 5;
 const RETRY_PRIVACY: usize = 6;
+// GPUI loads the same executable icon resource for its windows.
+const APPLICATION_ICON_RESOURCE: usize = 1;
 
 pub(super) enum Event {
     Add(u64),
@@ -62,6 +66,8 @@ impl Admission {
 pub(super) struct Tray {
     hwnd: HWND,
     icon: HICON,
+    /// A branded icon loaded at the notification area size is ours to free.
+    owns_icon: bool,
     taskbar_created: u32,
     events: mpsc::Sender<Event>,
     admission: Admission,
@@ -80,13 +86,17 @@ impl Tray {
         let marker = DesktopSettingsStore::default_directory()
             .ok()
             .map(|directory| directory.join(MARKER_FILE));
+        let branded = application_icon(hwnd);
         let marker_present = marker.as_ref().is_some_and(|path| {
             !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
         });
         (
             Rc::new(Self {
                 hwnd,
-                icon: unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default(),
+                icon: branded
+                    .or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION) }.ok())
+                    .unwrap_or_default(),
+                owns_icon: branded.is_some(),
                 taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
                 events,
                 admission: Admission::default(),
@@ -331,7 +341,7 @@ impl Tray {
             ),
             InterfaceLanguage::Russian => (
                 w!("Показать Freely"),
-                w!("Скрыть Freely при демонстрации всего экрана"),
+                w!("Скрыть Freely для показа всего экрана"),
                 w!("Проверить обновления"),
             ),
         };
@@ -350,8 +360,8 @@ impl Tray {
         menu.append(action, privacy, true)?;
         if options.privacy.failed {
             let retry = match options.language {
-                InterfaceLanguage::English => w!("Privacy incomplete · Retry"),
-                InterfaceLanguage::Russian => w!("Не все окна обновлены · Повторить"),
+                InterfaceLanguage::English => w!("Privacy needs attention · Retry"),
+                InterfaceLanguage::Russian => w!("Защита сработала не везде · Повторить"),
             };
             menu.append(RETRY_PRIVACY, retry, true)?;
         }
@@ -401,6 +411,38 @@ impl Tray {
         let _ = unsafe { PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
         (selection != 0).then_some(selection)
     }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        // The shell keeps its own copy of a registered notification icon.
+        if self.owns_icon {
+            let _ = unsafe { DestroyIcon(self.icon) };
+        }
+    }
+}
+
+/// The executable's own icon at the notification area size. GPUI registers
+/// its windows with the executable module, so the panel window leads to it
+/// without another module lookup. Builds without an icon resource fall back to
+/// the generic application icon.
+fn application_icon(hwnd: HWND) -> Option<HICON> {
+    let module = unsafe { GetWindowLongPtrW(hwnd, GWLP_HINSTANCE) };
+    if module == 0 {
+        return None;
+    }
+    let handle = unsafe {
+        LoadImageW(
+            Some(HINSTANCE(module as *mut core::ffi::c_void)),
+            PCWSTR(APPLICATION_ICON_RESOURCE as *const u16),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        )
+    }
+    .ok()?;
+    (!handle.is_invalid()).then_some(HICON(handle.0))
 }
 
 fn marker_is_owned(metadata: &fs::Metadata) -> bool {
@@ -476,9 +518,9 @@ impl SetupWindow {
                     .as_ref()
                     .map(|settings| settings.handle);
                 if settings.is_some() {
-                    self.choose_settings_section(Section::Diagnostics, cx);
+                    self.choose_settings_section(Section::About, cx);
                 } else {
-                    self.open_settings_at(Section::Diagnostics, cx);
+                    self.open_settings_at(Section::About, cx);
                 }
                 self.check_updates(cx);
                 settings
@@ -548,6 +590,7 @@ mod tests {
         let tray = Tray {
             hwnd: Default::default(),
             icon: Default::default(),
+            owns_icon: false,
             taskbar_created: 0,
             events,
             admission: Default::default(),

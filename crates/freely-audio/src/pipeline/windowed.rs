@@ -234,7 +234,7 @@ impl WindowedDecoder<'_> {
                     worker_failure(&error).unwrap_or(ClassifiedFailure::AudioConfiguration),
                 );
                 (
-                    "Local transcription failed. Resume this source to reload its decoder.".into(),
+                    super::LOCAL_DECODER_FAILED.into(),
                     DiscontinuityCause::DecodingFailure,
                 )
             }

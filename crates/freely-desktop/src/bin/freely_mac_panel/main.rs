@@ -21,6 +21,8 @@ mod model;
 #[cfg(target_os = "macos")]
 mod native;
 #[cfg(target_os = "macos")]
+mod official_page;
+#[cfg(target_os = "macos")]
 mod placement;
 #[cfg(target_os = "macos")]
 mod preparation;

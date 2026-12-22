@@ -11,6 +11,9 @@ use std::rc::Rc;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SetForegroundWindow};
 
+pub(super) mod parts;
+pub(super) mod rows;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Section {
     Audio,
@@ -19,13 +22,37 @@ pub(super) enum Section {
     Interface,
     Privacy,
     Diagnostics,
+    About,
+}
+
+impl Section {
+    /// The order of the navigation list, matching the Mac Settings window.
+    pub(super) const NAVIGATION: [Self; 7] = [
+        Self::Interface,
+        Self::Audio,
+        Self::Answers,
+        Self::Context,
+        Self::Privacy,
+        Self::Diagnostics,
+        Self::About,
+    ];
 }
 
 pub(super) struct SettingsWindow {
     pub(super) handle: AnyWindowHandle,
     pub(super) focus: gpui::FocusHandle,
+    /// What Enter does on the editor that is drawn, while no control has the
+    /// keyboard.
+    pub(super) on_enter: std::cell::RefCell<Option<super::view::page::Enter>>,
     pub(super) section: Section,
     pub(super) accessibility: Rc<accessibility::Bridge>,
+    /// The page scroller and the page title in it. In a very low window the
+    /// sections scroll with the page: choosing one brings the new page's
+    /// title into view instead of changing content below the fold.
+    pub(super) scroll: gpui::ScrollHandle,
+    pub(super) page_anchor: gpui::ScrollAnchor,
+    pub(super) stacked: Rc<std::cell::Cell<bool>>,
+    pub(super) reveal_page: bool,
     hwnd: HWND,
     guard: RevealGuard,
 }
@@ -52,8 +79,10 @@ impl SetupWindow {
             && self.pending_plan_start.is_none()
     }
 
+    /// Settings opens on its first page, General, as on Mac. Deep links
+    /// still open a named page.
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
-        self.open_settings_at(Section::Audio, cx);
+        self.open_settings_at(Section::Interface, cx);
     }
 
     pub(super) fn open_settings_at(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -110,6 +139,23 @@ impl SetupWindow {
         .detach();
     }
 
+    /// Brings an open Settings window to the front. The primary panel's
+    /// "Return to Settings" action calls this while Settings guards the panel.
+    pub(super) fn return_to_settings(&mut self, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() || self.native_dialog_open() {
+            return;
+        }
+        if let Some(handle) = self
+            .settings_window
+            .as_ref()
+            .map(|settings| settings.handle)
+        {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            });
+        }
+    }
+
     pub(super) fn settings_for_window(&self, window: &Window) -> Option<&SettingsWindow> {
         self.settings_window
             .as_ref()
@@ -145,6 +191,12 @@ impl SetupWindow {
         if let Some(settings) = &mut self.settings_window {
             let previous = settings.section;
             settings.section = section;
+            if previous != section {
+                // A new page starts at its top. Where the sections scroll with
+                // it, its title comes into view instead.
+                settings.scroll.set_offset(gpui::Point::default());
+                settings.reveal_page = settings.stacked.get();
+            }
             self.recheck_model_on_settings_entry(Some(previous), section, cx);
             cx.notify();
         }
@@ -161,6 +213,24 @@ impl SetupWindow {
         }) {
             self.prepare_model(false, cx);
         }
+    }
+
+    /// Close, Esc and the window's close box. Unsaved instructions in the
+    /// Settings window ask first; the window stays open with the question.
+    pub(super) fn request_close_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_window.is_none() || self.native_dialog_open() || self.display_ui_hidden() {
+            return;
+        }
+        // During a meeting the instructions editor belongs to the panel, not
+        // to Settings, so closing Settings keeps the previous behaviour.
+        let editor_in_settings = self
+            .desktop
+            .as_ref()
+            .is_some_and(|desktop| desktop.is_idle());
+        if editor_in_settings && self.ask_before_discarding_context(cx) {
+            return;
+        }
+        self.close_settings(cx);
     }
 
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
@@ -227,7 +297,7 @@ fn open(owner: &Entity<SetupWindow>, cx: &mut App) -> Option<AnyWindowHandle> {
         Some(InterfaceLanguage::Russian) => "Настройки Freely",
         _ => "Freely Settings",
     };
-    let bounds = Bounds::centered(None, size(px(720.), px(600.)), cx);
+    let bounds = Bounds::centered(None, size(px(760.), px(620.)), cx);
     let result = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -268,7 +338,7 @@ fn open(owner: &Entity<SetupWindow>, cx: &mut App) -> Option<AnyWindowHandle> {
                             let _ = cx.update(|window, cx| {
                                 let _ = owner.update(cx, |view, cx| {
                                     if view.settings_for_window(window).is_some() {
-                                        view.close_settings(cx);
+                                        view.request_close_settings(cx);
                                     }
                                 });
                             });
@@ -276,13 +346,20 @@ fn open(owner: &Entity<SetupWindow>, cx: &mut App) -> Option<AnyWindowHandle> {
                         .detach();
                     false
                 });
+                SetupWindow::keep_keyboard(window, cx);
                 let focus = cx.focus_handle().tab_stop(false);
                 window.focus(&focus);
+                let scroll = gpui::ScrollHandle::new();
                 view.settings_window = Some(SettingsWindow {
                     handle,
                     focus,
-                    section: Section::Audio,
+                    on_enter: Default::default(),
+                    section: Section::Interface,
                     accessibility,
+                    page_anchor: gpui::ScrollAnchor::for_handle(scroll.clone()),
+                    scroll,
+                    stacked: Rc::default(),
+                    reveal_page: false,
                     hwnd,
                     guard,
                 });
@@ -323,6 +400,9 @@ mod tests {
             (Some(Section::Answers), Section::Audio, true),
             (Some(Section::Audio), Section::Audio, false),
             (None, Section::Answers, false),
+            // Settings opens on General; the check runs on entering Audio.
+            (None, Section::Interface, false),
+            (Some(Section::Interface), Section::Audio, true),
         ] {
             assert_eq!(
                 should_recheck_model(previous, section, &settings, &model),

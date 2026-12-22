@@ -1,10 +1,14 @@
 //! GPUI text shaping, selection geometry, and visible-line painting. TSF
 //! asks this layout for the same coordinates that the user sees.
 use super::{tsf, FieldKind, Palette, TextField};
+use freely_core::AudioSource;
+use freely_desktop::page::{self, Room};
+use freely_desktop::theme::space;
 use gpui::{
-    fill, point, prelude::*, px, relative, rgb, rgba, App, Bounds, ContentMask, ElementId,
-    ElementInputHandler, Entity, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels,
-    Point, Rgba, Style, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine,
+    fill, point, prelude::*, px, relative, rgb, App, AvailableSpace, Bounds, ContentMask,
+    ElementId, ElementInputHandler, Entity, FontWeight, GlobalElementId, Hsla, InspectorElementId,
+    LayoutId, Pixels, Point, Rgba, SharedString, Style, TextAlign, TextRun, UnderlineStyle, Window,
+    WindowAppearance, WrappedLine,
 };
 use std::ops::Range;
 use std::rc::Rc;
@@ -64,6 +68,20 @@ impl FieldLayout {
             })
     }
 
+    /// The same for the start of a line. Where the text wraps, that is also the
+    /// end of the line above.
+    pub(super) fn leading_position(&self, index: usize) -> Point<Pixels> {
+        let ends = self.position(index);
+        let next = point(self.origin.x, ends.y + self.line_height);
+        let within = next.y + self.line_height * 0.5 < self.origin.y + self.content_height;
+        let middle = next + point(px(0.), self.line_height * 0.5);
+        if within && self.index_at(middle) == index {
+            next
+        } else {
+            ends
+        }
+    }
+
     fn line_at_y(&self, y: Pixels) -> usize {
         self.lines
             .partition_point(|line| line.top + line.text.size(self.line_height).height <= y)
@@ -86,6 +104,37 @@ impl FieldLayout {
         self.lines
             .last()
             .map_or(0, |line| line.start + line.text.len())
+    }
+
+    /// The part of the field with lines that fit in it whole.
+    fn whole_lines(&self) -> Bounds<Pixels> {
+        // Half a pixel, since the lines were rounded on their way here.
+        const SLACK: f32 = 0.5;
+        let line = self.line_height;
+        let row = |edge: Pixels| (edge - self.origin.y) / line;
+        let slack = px(SLACK) / line;
+        let top = self.origin.y + line * (row(self.bounds.top()) - slack).ceil();
+        let bottom = self.origin.y + line * (row(self.bounds.bottom()) + slack).floor();
+        Bounds::from_corners(
+            point(self.bounds.left(), top),
+            point(self.bounds.right(), bottom.max(top)),
+        )
+    }
+
+    /// Tells the page around it where the lines in sight are, so that its edge
+    /// cuts none of them.
+    fn note_lines(&self) {
+        let seen = self.whole_lines();
+        let end = seen.bottom().min(self.origin.y + self.content_height);
+        let mut top = seen.top();
+        while top < end {
+            let foot = top + self.line_height;
+            page::text_line(Bounds::from_corners(
+                point(seen.left(), top),
+                point(seen.right(), foot),
+            ));
+            top = foot;
+        }
     }
 
     fn paint_selection(&self, selection: Range<usize>, color: Rgba, window: &mut Window) {
@@ -126,13 +175,15 @@ impl FieldLayout {
 
 fn field_runs(
     base: TextRun,
+    names: &[(Range<usize>, Hsla)],
     marked: Option<&Range<usize>>,
     selected: Option<(Range<usize>, Hsla)>,
 ) -> Vec<TextRun> {
-    if marked.is_none() && selected.is_none() {
+    if marked.is_none() && selected.is_none() && names.is_empty() {
         return vec![base];
     }
     let mut boundaries = vec![0, base.len];
+    boundaries.extend(names.iter().flat_map(|(name, _)| [name.start, name.end]));
     if let Some(marked) = marked {
         boundaries.extend([marked.start, marked.end]);
     }
@@ -146,6 +197,12 @@ fn field_runs(
         .map(|span| {
             let mut run = base.clone();
             run.len = span[1] - span[0];
+            // The names are in order, and so are the spans.
+            let at = names.partition_point(|(name, _)| name.end <= span[0]);
+            if let Some((_, color)) = names.get(at).filter(|(name, _)| name.start <= span[0]) {
+                run.font.weight = FontWeight::SEMIBOLD;
+                run.color = *color;
+            }
             if let Some((_, color)) = selected
                 .as_ref()
                 .filter(|(range, _)| range.contains(&span[0]))
@@ -165,6 +222,62 @@ fn field_runs(
 }
 
 pub(super) struct FieldText(pub(super) Entity<TextField>);
+
+impl FieldText {
+    /// What the page brings into sight when the keyboard comes here: the field,
+    /// or the line with the caret where the page has no room for all of it.
+    fn followed(&self, layout: &FieldLayout, window: &Window, cx: &App) -> Bounds<Pixels> {
+        // To the edge of the field.
+        let sheet = layout.bounds.dilate(px(space::S));
+        if sheet.size.height < window.content_mask().bounds.size.height {
+            return sheet;
+        }
+        let line = self.0.read(cx).caret_position(layout);
+        Bounds::new(line, gpui::size(px(1.), layout.line_height))
+    }
+
+    /// A question is as tall as its lines, up to what the window can spare.
+    /// Then it scrolls with the caret.
+    fn question_layout(&self, style: Style, window: &mut Window, cx: &mut App) -> LayoutId {
+        let field = self.0.read(cx);
+        let words: SharedString = field.value.clone().into();
+        let text = window.text_style();
+        let run = text.to_run(words.len());
+        let size = text.font_size.to_pixels(window.rem_size());
+        let line = window.line_height();
+        let most = question_rows(Room::of(window));
+        window.request_measured_layout(style, move |known, room, window, _| {
+            let width = known.width.or(match room.width {
+                AvailableSpace::Definite(width) => Some(width),
+                _ => None,
+            });
+            let lines = window
+                .text_system()
+                .shape_text(
+                    words.clone(),
+                    size,
+                    std::slice::from_ref(&run),
+                    width.map(|width| width.max(px(1.))),
+                    None,
+                )
+                .unwrap_or_default();
+            let high: f32 = lines.iter().map(|text| text.size(line).height / line).sum();
+            let rows = high.round().clamp(1., most);
+            gpui::size(width.unwrap_or_default(), line * rows)
+        })
+    }
+}
+
+/// How many lines of a question show at once.
+fn question_rows(room: Room) -> f32 {
+    if room.low() {
+        1.
+    } else if room.tight() {
+        2.
+    } else {
+        3.
+    }
+}
 
 impl IntoElement for FieldText {
     type Element = Self;
@@ -196,12 +309,25 @@ impl Element for FieldText {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         let rows = match self.0.read(cx).kind {
-            FieldKind::Question => 4usize,
-            FieldKind::MeetingNotes | FieldKind::PinnedFacts => 3,
-            FieldKind::Instructions | FieldKind::Profile | FieldKind::Answer => 6,
+            FieldKind::Question => return (self.question_layout(style, window, cx), ()),
+            // An excerpt takes the height its page gives it.
+            FieldKind::Answer => {
+                style.flex_grow = 1.;
+                style.flex_basis = px(0.).into();
+                style.min_size.height = window.line_height().into();
+                return (window.request_layout(style, [], cx), ());
+            }
+            FieldKind::MeetingNotes | FieldKind::PinnedFacts => 3usize,
+            FieldKind::Instructions | FieldKind::Profile => 6,
             _ => 1,
         };
-        style.size.height = (window.line_height() * rows).into();
+        if self.0.read(cx).fills {
+            style.flex_grow = 1.;
+            style.flex_basis = px(0.).into();
+            style.min_size.height = (window.line_height() * 2.).into();
+        } else {
+            style.size.height = (window.line_height() * rows).into();
+        }
         (window.request_layout(style, [], cx), ())
     }
 
@@ -215,7 +341,6 @@ impl Element for FieldText {
         cx: &mut App,
     ) -> Option<FieldLayout> {
         let field = self.0.read(cx);
-        let caret = field.caret;
         let style = window.text_style();
         let run = TextRun {
             len: field.value.len(),
@@ -230,8 +355,26 @@ impl Element for FieldText {
             (field.focus.is_focused(window) && !selection.is_empty())
                 .then(|| (selection, rgb(colors.highlight_text).into()))
         });
+        // The speakers as the transcript draws them, and in one ink where the
+        // system chooses the colours.
+        let dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let own = freely_desktop::theme::Palette::for_appearance(dark, false);
+        let voice = |source: AudioSource| match (Palette::current(cx), source) {
+            (Some(_), _) => run.color,
+            (None, AudioSource::LocalUser) => rgb(own.accent).into(),
+            (None, AudioSource::SystemAudio) => rgb(own.voice).into(),
+        };
+        let names: Vec<_> = field
+            .names
+            .iter()
+            .map(|(name, source)| (name.clone(), voice(*source)))
+            .collect();
         let runs = field_runs(
             run,
+            &names,
             field
                 .tsf_underline
                 .as_ref()
@@ -271,19 +414,26 @@ impl Element for FieldText {
             lines,
             content_height: top,
         };
-        let cursor = layout.position(caret) - bounds.origin;
+        let cursor = field.caret_position(&layout) - bounds.origin;
         if field.kind.multiline() {
             let scroll = if field.kind == FieldKind::Question || field.reveal_caret {
                 field
                     .scroll
                     .max(cursor.y + line_height - bounds.size.height)
                     .min(cursor.y)
+            } else if field.at_end {
+                // It stays there in a window of another size.
+                layout.max_scroll()
             } else {
                 field.scroll
             };
             layout.origin.y -= scroll.clamp(px(0.), layout.max_scroll());
+            layout.note_lines();
         } else {
             layout.origin.x -= (cursor.x - bounds.size.width + px(4.)).max(px(0.));
+        }
+        if !field.kind.bare() {
+            page::note_control(self.followed(&layout, window, cx), window, cx);
         }
         Some(layout)
     }
@@ -304,12 +454,26 @@ impl Element for FieldText {
         let field = self.0.read(cx);
         let focus = field.focus.clone();
         let selection = field.selection();
-        let caret = field.caret;
+        let caret = field.caret_position(&layout);
         let color = window.text_style().color;
-        let selection_color =
-            Palette::current(cx).map_or_else(|| rgba(0x4585dc60), |colors| rgb(colors.highlight));
+        // The theme's selection token, as in every other text in the window.
+        let selection_color = rgb(Palette::current(cx).map_or_else(
+            || {
+                let dark = matches!(
+                    window.appearance(),
+                    WindowAppearance::Dark | WindowAppearance::VibrantDark
+                );
+                freely_desktop::theme::Palette::for_appearance(dark, false).selection
+            },
+            |colors| colors.highlight,
+        ));
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.0.clone()), cx);
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        // An excerpt ends at the water, which must not cut a line in two.
+        let shown = match field.kind {
+            FieldKind::Answer => layout.whole_lines(),
+            _ => bounds,
+        };
+        window.with_content_mask(Some(ContentMask { bounds: shown }), |window| {
             if focus.is_focused(window) && !selection.is_empty() {
                 layout.paint_selection(selection.clone(), selection_color, window);
             }
@@ -329,17 +493,19 @@ impl Element for FieldText {
                 );
             }
             if focus.is_focused(window) && selection.is_empty() {
-                let start = layout.position(caret);
                 window.paint_quad(fill(
-                    Bounds::from_corners(start, start + point(px(1.), layout.line_height)),
+                    Bounds::from_corners(caret, caret + point(px(1.), layout.line_height)),
                     color,
                 ));
             }
         });
         let visible = window.content_mask().bounds.intersect(&bounds);
         let scale = window.scale_factor();
-        self.0.update(cx, |field, _| {
+        let reveal = self.0.update(cx, |field, _| {
             field.scroll = bounds.top() - layout.origin.y;
+            field.at_end = field.kind == FieldKind::Answer
+                && layout.max_scroll() > px(0.)
+                && field.scroll >= layout.max_scroll() - px(1.);
             field.reveal_caret = false;
             if let Some(document) = &field.tsf {
                 document.sync_from_view(
@@ -352,7 +518,15 @@ impl Element for FieldText {
                 );
             }
             field.layout = Some(layout);
+            std::mem::take(&mut field.reveal_field)
         });
+        if reveal && focus.is_focused(window) {
+            // The page knows where this field is once it has been drawn.
+            window.on_next_frame(|window, cx| {
+                page::show_keyboard(window, cx);
+                window.refresh();
+            });
+        }
     }
 }
 
@@ -374,6 +548,7 @@ mod tests {
                 underline: None,
                 strikethrough: None,
             },
+            &[],
             Some(&(1..8)),
             Some((5..8, selected_color)),
         );
@@ -384,5 +559,37 @@ mod tests {
         assert_eq!(runs[1].underline.unwrap().color, Some(base_color));
         assert_eq!(runs[2].color, selected_color);
         assert_eq!(runs[2].underline.unwrap().color, Some(selected_color));
+    }
+
+    #[test]
+    fn a_selection_covers_the_colour_of_a_name() {
+        let text = "You · 00:04\nSo\n\nOthers · 00:09\nYes";
+        let [ink, you, others, selected] =
+            [0xffffff, 0x00aaaa, 0xaaaa00, 0].map(|color| rgb(color).into());
+        let base = TextRun {
+            len: text.len(),
+            font: gpui::font("Segoe UI"),
+            color: ink,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let from = text.find("Others").unwrap();
+        let names = [(0..3, you), (from..from + 6, others)];
+        let runs = field_runs(base, &names, None, Some((from + 3..text.len(), selected)));
+        let drawn: Vec<_> = runs.iter().map(|run| (run.len, run.color)).collect();
+        let after = text.len() - from - 6;
+        assert_eq!(
+            drawn,
+            [
+                (3, you),
+                (from - 3, ink),
+                (3, others),
+                (3, selected),
+                (after, selected)
+            ]
+        );
+        assert_eq!(runs[0].font.weight, FontWeight::SEMIBOLD);
+        assert_eq!(runs[1].font.weight, FontWeight::NORMAL);
     }
 }

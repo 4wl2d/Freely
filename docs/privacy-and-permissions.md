@@ -38,7 +38,7 @@ See [connection checks](connection-checks.md) for each credential type, test req
 
 ## Screen privacy
 
-Choose **Privacy off** on the compact or expanded panel to ask the operating system to exclude Freely from screenshots, screen sharing and recording. Freely stays visible and interactive on your display. Choose **Privacy on** again to restore normal capture. You can also search **Actions** for “screen privacy”. The choice applies across meetings and newly opened windows until you turn it off or quit. It starts off at the next launch.
+Choose **Privacy off** on the expanded panel (the shield in the compact panel) to ask the operating system to exclude Freely from screenshots, screen sharing and recording. Freely stays visible and interactive on your display. Choose **Privacy on** again to restore normal capture. You can also search **Actions** for “screen privacy”. The choice applies across meetings and newly opened windows until you turn it off or quit. It starts off at the next launch.
 
 On Mac, **Limited** or a warning triangle beside **Privacy on** means that an app may still capture the window. On Windows, **Check capture** means that a request failed or only partial protection was available.
 
@@ -62,12 +62,12 @@ In a macOS 26.6.2 virtual machine the built-in recorder excluded the panel in bo
 ## Before sharing a display
 
 Choose the specific window you intend to share. For full-display sharing,
-use the separate **Hide for display sharing** command in **Actions** on Mac
-or **Hide…** on Windows if you need Freely removed from your own display too.
+use **Hide Freely for full-display sharing…** in **Actions** if you need Freely
+removed from your own display too.
 Check what the other participant can see, including the transition back to
 the meeting panel. End the broadcast before unlocking and showing the panel.
 
-On Mac, showing Freely after this lock creates a new panel. With **All system audio**, Freely may stop the source if its audio filter cannot exclude the new panel. Choose **Retry meeting audio** to resume. The screen privacy switch keeps the panel in place and leaves the audio filter alone.
+On Mac, showing Freely after this lock creates a new panel. With **All system audio**, Freely may stop the source if its audio filter cannot exclude the new panel. Choose **Try meeting audio again** to resume. The screen privacy switch keeps the panel in place and leaves the audio filter alone.
 
 Visual context for an answer has a different recipient. A one-frame approval
 belongs to the reviewed pixels and verified answer connection. Turning it off,

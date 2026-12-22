@@ -1,9 +1,12 @@
 //! Onboarding, audio source selection, model verification and download ownership.
 use super::{publish, publish_if_some, PanelRuntime};
-use crate::model::{ModelAction, ModelControl, ModelControlOrigin, ModelController, ModelState};
+use crate::model::{
+    LocalModelScan, ModelAction, ModelControl, ModelControlOrigin, ModelController, ModelState,
+};
 use crate::preparation::SetupChoice;
 use crate::settings_window::SettingsSection;
 use crate::view::welcome::{self, SetupPage};
+use crate::view::PanelView;
 use freely_mac_host::protocol::{ApiAnswerSettingsFailure, PanelEvent};
 use freely_storage::DesktopLocalSpeechModel;
 use freely_stt::ModelInstallProgress;
@@ -56,6 +59,7 @@ impl PanelRuntime {
                 }
                 if previous_page == SetupPage::Welcome && prep.page == SetupPage::Audio {
                     prep.check_initial_microphone();
+                    prep.suggest_call_app();
                 }
                 // Return Tab navigation to the new page, never to a retired button.
                 if let Some(focus) = &prep.setup_focus {
@@ -112,8 +116,19 @@ impl PanelRuntime {
         if running || !self.control_visible(choice.origin) {
             return Ok(());
         }
-        let selection = self.window.update(cx, |view, _, cx| {
+        let selection = self.window.update(cx, |view, window, cx| {
+            let section = |view: &PanelView| {
+                view.preparation
+                    .as_ref()
+                    .and_then(|prep| prep.open_section())
+            };
+            let before = section(view);
             let selection = view.apply_setup_choice(choice);
+            // A row of Prepare opened its choices or closed them: the
+            // keyboard goes with the page, as it does between steps.
+            if section(view) != before {
+                view.focus_setup(window);
+            }
             cx.notify();
             selection
         })?;
@@ -207,13 +222,16 @@ impl PanelRuntime {
         };
         controller.finished();
         self.window.update(cx, |view, _, cx| {
-            if let Some(model) = view
-                .preparation
-                .as_mut()
-                .and_then(|prep| prep.model.as_mut())
-            {
-                model.set_state(state);
-                cx.notify();
+            if let Some(prep) = view.preparation.as_mut() {
+                if matches!(state, ModelState::Ready)
+                    && !prep.local_models.installed.contains(&prep.local_speech)
+                {
+                    prep.local_models.installed.push(prep.local_speech.clone());
+                }
+                if let Some(model) = prep.model.as_mut() {
+                    model.set_state(state);
+                    cx.notify();
+                }
             }
         })?;
         Ok(())
@@ -260,6 +278,7 @@ impl PanelRuntime {
                     let (controller, preview) =
                         ModelController::open(&prep.local_speech, self.send.clone());
                     self.model = controller;
+                    prep.local_models = LocalModelScan::read();
                     Some(preview)
                 } else {
                     None

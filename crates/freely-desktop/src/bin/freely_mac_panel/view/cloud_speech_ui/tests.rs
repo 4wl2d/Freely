@@ -57,10 +57,12 @@ fn a_failed_or_cancelled_replacement_never_verifies_the_old_speech_key() {
         panic!("expected a new test key");
     };
     panel.status = Status::ConfirmingChunked(Box::new(PendingChunkedProbe {
-        settings: candidate.clone(),
+        test: TestFile {
+            settings: candidate.clone(),
+            details: chunked_speech_details(&candidate).unwrap(),
+            verified_language: "en".into(),
+        },
         credential,
-        details: chunked_speech_details(&candidate).unwrap(),
-        verified_language: "en".into(),
     }));
     drop(panel.take_chunked_probe(panel.revision).unwrap());
     assert!(matches!(
@@ -81,6 +83,176 @@ fn a_failed_or_cancelled_replacement_never_verifies_the_old_speech_key() {
         panel.credential_for_probe(&candidate, ""),
         Err(Failure::ReenterReplacement)
     ));
+}
+
+fn typed(key: &str) -> Zeroizing<String> {
+    Zeroizing::new(key.into())
+}
+
+fn entered(credential: Result<ProbeCredential, Failure>) -> Option<String> {
+    match credential {
+        Ok(ProbeCredential::Entered(key)) => Some(key.to_string()),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_typed_speech_key_outlives_a_failed_test_that_was_not_about_it() {
+    let route = || CloudSpeechSettings::new(Provider::Deepgram, Region::Global, "nova-3".into());
+    let mut panel = CloudSpeechPanel::new(Some(route()));
+    let candidate = route();
+    assert_eq!(
+        entered(panel.take_key(&candidate, typed("fixture-first"))).as_deref(),
+        Some("fixture-first")
+    );
+    for failure in [
+        Failure::Connection(CloudSpeechError::TimedOut),
+        Failure::Connection(CloudSpeechError::Rejected),
+        Failure::Vault,
+        Failure::Worker,
+    ] {
+        panel.probe_failed(failure);
+        assert!(panel.holds_key());
+        assert_eq!(
+            entered(panel.take_key(&candidate, typed(""))).as_deref(),
+            Some("fixture-first"),
+            "the next test sends the key that was typed"
+        );
+    }
+    assert_eq!(
+        entered(panel.take_key(&candidate, typed("fixture-second"))).as_deref(),
+        Some("fixture-second"),
+        "another key takes its place"
+    );
+    panel.probe_failed(Failure::Connection(CloudSpeechError::Authentication));
+    assert!(!panel.holds_key(), "a refused key is not kept");
+    assert!(
+        matches!(
+            panel.take_key(&candidate, typed("")),
+            Err(Failure::ReenterReplacement)
+        ),
+        "and the saved one does not take its place by itself"
+    );
+    assert!(entered(panel.take_key(&candidate, typed("malformed key"))).is_none());
+    assert!(!panel.holds_key());
+}
+
+#[test]
+fn a_test_waits_for_the_first_empty_field() {
+    let page = |provider, region| {
+        let mut panel = CloudSpeechPanel::new(None);
+        panel.open = true;
+        panel.provider = Some(provider);
+        panel.region = region;
+        panel
+    };
+    // Every field from the top is named once those before it are filled.
+    let asked = |panel: &CloudSpeechPanel| {
+        let mut filled = Vec::new();
+        while let Some(field) = panel.missing(
+            |field| if filled.contains(&field) { "x" } else { " " }.into(),
+            filled.contains(&Field::Key),
+        ) {
+            filled.push(field);
+        }
+        filled
+    };
+    let google = page(
+        Provider::GoogleCloudSpeech,
+        Region::GoogleCloudSpeech(GoogleCloudSpeechRegion::Global),
+    );
+    assert_eq!(
+        asked(&google),
+        [Field::Key, Field::Route, Field::Project, Field::Model]
+    );
+    assert_eq!(
+        asked(&page(Provider::Deepgram, Region::Global)),
+        [Field::Key, Field::Model]
+    );
+    assert_eq!(
+        asked(&page(Provider::AzureFast, Provider::AzureFast.regions()[0])),
+        [Field::Key, Field::Route]
+    );
+    let mut own = page(
+        Provider::OpenAiCompatibleTranscription,
+        Region::CustomEndpoint,
+    );
+    assert_eq!(asked(&own), [Field::Route, Field::Key, Field::Model]);
+    own.authentication = Authentication::NoAuth;
+    assert_eq!(asked(&own), [Field::Route, Field::Model]);
+}
+
+#[test]
+fn a_saved_key_answers_for_the_field_only_at_its_own_address() {
+    let url = "http://localhost:8080/Team/audio/transcriptions";
+    let mut panel = CloudSpeechPanel::new(Some(compatible(url, Authentication::ApiKey)));
+    panel.open = true;
+    let missing = |panel: &CloudSpeechPanel, address: &str| {
+        let address = address.to_owned();
+        panel.missing(
+            move |field| match field {
+                Field::Route => address.clone(),
+                _ => "model".into(),
+            },
+            false,
+        )
+    };
+    assert_eq!(missing(&panel, url), None);
+    assert_eq!(
+        missing(&panel, "http://localhost:8080/other/audio/transcriptions"),
+        Some(Field::Key)
+    );
+    // A replacement was typed and taken away again.
+    panel.allow_saved_key = false;
+    assert_eq!(missing(&panel, url), Some(Field::Key));
+    panel.entered_key = Some(typed("fixture-held"));
+    assert_eq!(missing(&panel, url), None);
+}
+
+#[test]
+fn a_problem_ends_with_the_field_it_was_about() {
+    let mut panel = CloudSpeechPanel::new(None);
+    let mut about = |failure| {
+        panel.status = Status::Error(failure);
+        [
+            Field::Route,
+            Field::Key,
+            Field::Project,
+            Field::Model,
+            Field::ApiKey,
+        ]
+        .into_iter()
+        .filter(|field| panel.settles(*field))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(about(Failure::Key), [Field::Key]);
+    assert_eq!(about(Failure::Endpoint), [Field::Route]);
+    assert_eq!(about(Failure::Model), [Field::Model]);
+    assert_eq!(
+        about(Failure::RegionalFields(Provider::GoogleCloudSpeech)),
+        [Field::Route, Field::Project, Field::Model]
+    );
+    assert_eq!(
+        about(Failure::AuthenticationRequired),
+        [Field::Route, Field::Key]
+    );
+    // No field settles these, and a saved route stays blocked.
+    assert!(about(Failure::InvalidSavedRoute).is_empty());
+    assert!(about(Failure::Connection(CloudSpeechError::TimedOut)).is_empty());
+}
+
+#[test]
+fn a_key_belongs_to_the_address_or_the_project_it_was_entered_for() {
+    let mut panel = CloudSpeechPanel::new(None);
+    panel.provider = Some(Provider::OpenAiCompatibleTranscription);
+    assert!(panel.moves_key(Field::Route));
+    assert!(!panel.moves_key(Field::Model));
+    panel.provider = Some(Provider::GoogleCloudSpeech);
+    assert!(panel.moves_key(Field::Project));
+    assert!(
+        !panel.moves_key(Field::Route),
+        "there it is the speech language"
+    );
 }
 
 #[test]
@@ -407,15 +579,17 @@ fn a_probe_confirmation_consumes_only_its_own_exact_route_once() {
     let mut panel = CloudSpeechPanel::new(None);
     panel.revision = 12;
     panel.status = Status::ConfirmingChunked(Box::new(PendingChunkedProbe {
-        settings: settings.clone(),
+        test: TestFile {
+            settings: settings.clone(),
+            details: details.clone(),
+            verified_language: "en".into(),
+        },
         credential: ProbeCredential::NoAuth,
-        details: details.clone(),
-        verified_language: "en".into(),
     }));
     assert!(panel.take_chunked_probe(11).is_none());
     let confirmed = panel.take_chunked_probe(12).unwrap();
-    assert_eq!(confirmed.settings, settings);
-    assert_eq!(confirmed.details.recipient, details.recipient);
+    assert_eq!(confirmed.test.settings, settings);
+    assert_eq!(confirmed.test.details.recipient, details.recipient);
     assert!(matches!(confirmed.credential, ProbeCredential::NoAuth));
     assert!(panel.take_chunked_probe(12).is_none());
 }
@@ -585,4 +759,144 @@ fn duplicate_consent_actions_cannot_reopen_an_in_flight_start() {
         .finish_consent(ConsentDecision::Cancel([1; 16]))
         .is_none());
     assert!(view.preparation.as_ref().unwrap().submitting);
+}
+
+#[test]
+fn local_speech_opens_on_the_list_and_a_cloud_route_opens_on_its_fields() {
+    let mut local = CloudSpeechPanel::new(None);
+    local.open_selection();
+    assert!(local.choosing(), "local speech has no fields to show");
+    let mut cloud = CloudSpeechPanel::new(Some(compatible(
+        "http://localhost:8080/v1/audio/transcriptions",
+        Authentication::NoAuth,
+    )));
+    cloud.open_selection();
+    assert!(!cloud.choosing());
+    cloud.picking = true;
+    assert!(cloud.choosing());
+    cloud.open_selection();
+    assert!(
+        !cloud.choosing(),
+        "reopening starts on the saved route again"
+    );
+}
+
+#[test]
+fn a_result_that_was_read_does_not_greet_the_next_visit() {
+    let route = compatible(
+        "http://localhost:8080/v1/audio/transcriptions",
+        Authentication::NoAuth,
+    );
+    let mut panel = CloudSpeechPanel::new(Some(route.clone()));
+    for status in [Status::Saved, Status::Error(Failure::Key)] {
+        panel.open_selection();
+        panel.status = status;
+        panel.forget_result();
+        assert!(matches!(panel.status, Status::Idle));
+    }
+    // The host finished the save after the editor had closed.
+    panel.open = false;
+    panel.status = Status::Saved;
+    panel.open_selection();
+    assert!(
+        !panel.settled(),
+        "the editor would close as soon as it opens"
+    );
+    // What still holds is said again.
+    panel.status = Status::Reload;
+    panel.forget_result();
+    assert!(panel.needs_reload());
+    panel.rejected_saved = Some(route.credential_id);
+    panel.status = Status::Error(Failure::Connection(CloudSpeechError::Authentication));
+    panel.forget_result();
+    assert!(matches!(
+        panel.status,
+        Status::Error(Failure::SavedAuthentication)
+    ));
+}
+
+#[test]
+fn switching_to_local_speech_needs_an_answered_question() {
+    let mut local = CloudSpeechPanel::new(None);
+    local.ask_to_use_local();
+    assert!(!local.confirms_use_local(), "nothing is saved to replace");
+    let mut cloud = CloudSpeechPanel::new(Some(compatible(
+        "http://localhost:8080/v1/audio/transcriptions",
+        Authentication::NoAuth,
+    )));
+    assert!(!cloud.confirms_use_local(), "nothing was asked");
+    cloud.ask_to_use_local();
+    assert!(cloud.confirms_use_local());
+    assert!(!cloud.confirms_use_local(), "one question, one switch");
+}
+
+#[test]
+fn a_region_code_is_named_by_its_country() {
+    use freely_mac_host::protocol::MeetingLanguage::{English, Russian};
+    for provider in Provider::catalog() {
+        for region in provider.regions().iter().copied() {
+            let coded = matches!(
+                region,
+                Region::AwsTranscribe(_) | Region::AzureSpeech(_) | Region::YandexSpeechKit(_)
+            );
+            assert_eq!(
+                places::place(region, English).is_some(),
+                places::place(region, Russian).is_some()
+            );
+            assert!(!coded || places::place(region, English).is_some());
+        }
+    }
+}
+
+#[test]
+fn back_undoes_one_step_and_leaves_at_the_first() {
+    let mut new = CloudSpeechPanel::new(None);
+    new.open_selection();
+    assert_eq!(new.step(), Step::Service);
+    assert!(!new.step_back());
+    // The key belongs to a region, so the region is asked before it.
+    new.picking = false;
+    new.provider = Some(Provider::AwsTranscribe);
+    new.region = Region::Global;
+    assert_eq!(new.step(), Step::Region);
+    new.region = Provider::AwsTranscribe.regions()[0];
+    assert_eq!(new.step(), Step::Details);
+    assert!(new.step_back());
+    assert_eq!(new.step(), Step::Service);
+    let mut saved = CloudSpeechPanel::new(Some(compatible(
+        "http://localhost:8080/v1/audio/transcriptions",
+        Authentication::NoAuth,
+    )));
+    saved.open_selection();
+    assert_eq!(saved.step(), Step::Details);
+    assert!(!saved.step_back());
+    saved.picking = true;
+    assert!(saved.step_back(), "the list leads back to what is saved");
+    assert_eq!(saved.step(), Step::Details);
+    saved.status = Status::Reload;
+    saved.picking = true;
+    assert!(!saved.step_back(), "nothing changes before the reload");
+}
+
+#[test]
+fn an_unused_speech_key_can_be_removed_and_is_remembered_until_then() {
+    let key = compatible(
+        "http://localhost:8080/v1/audio/transcriptions",
+        Authentication::ApiKey,
+    );
+    let mut panel = CloudSpeechPanel::new(None);
+    panel.status = Status::unused_key(key.clone());
+    let revision = panel.revision;
+    panel.remove_unused_key(revision.wrapping_add(1), |_| panic!("an old button"));
+    panel.remove_unused_key(revision, |_| false);
+    panel.forget_result();
+    assert!(matches!(
+        panel.status,
+        Status::UnusedKey { again: true, .. }
+    ));
+    panel.remove_unused_key(revision, |asked| *asked == key);
+    assert!(matches!(panel.status, Status::KeyRemoved));
+    panel.remove_unused_key(revision, |_| panic!("it is gone"));
+    panel.forget_result();
+    assert!(matches!(panel.status, Status::Idle));
 }

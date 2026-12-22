@@ -49,6 +49,10 @@ pub struct TranscriptExport {
 pub enum ExportDocument {
     #[default]
     Transcript,
+    /// One file with the written summary above everything that was heard.
+    TranscriptWithSummary {
+        answer_id: String,
+    },
     Summary {
         answer_id: String,
     },

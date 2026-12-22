@@ -7,13 +7,13 @@ use super::{publish, PanelRuntime};
 use crate::native::meeting_accessibility::{
     AnswerControl, MeetingAudioControl, MeetingAudioRetryControl,
 };
-use crate::settings_window::SettingsScope;
 use crate::view::presentation::Action as PresentationPickerAction;
 use crate::view::screen_context::Action as ScreenPickerAction;
+use crate::view::{AnswerRequest, Copied, HeardQuestion, MeetingFix, MeetingUiAction};
 use freely_desktop::answer_actions::AnswerAction;
 use freely_mac_host::protocol::{
-    AnswerEdit, AnswerGenerationId, AnswerRetry, MeetingShortcut, MeetingStartId, PanelEvent,
-    SessionSnapshot, ShellAction,
+    AnswerEdit, AnswerGenerationId, AnswerRetry, MeetingAudioAction, MeetingQuickAction,
+    MeetingShortcut, MeetingStartId, PanelEvent, SessionSnapshot, ShellAction,
 };
 use gpui::AsyncApp;
 use objc2_app_kit::NSTextInputClient;
@@ -53,12 +53,23 @@ impl PanelRuntime {
                     .as_ref()
                     .filter(|_| running && !snapshot.transcription_only);
                 let revoke = view.screen_picker.update_route(route, window);
+                let answers = view.session_running.then_some(view.session.answer_controls);
+                let changed = view.shows_change(running, &snapshot);
                 let transcript_expired = view.update_session(running, snapshot);
+                view.note_page(answers);
                 self.panel.set_question_session(
                     view.question_session(),
                     running && view.session.transcription_only,
                     view.settings_language(),
                 );
+                self.panel.set_question_prompt(&view.question_prompt());
+                // The page hears of new words a moment after they are typed,
+                // so the editor itself says whether it is free.
+                let written = self.panel.question.editor.written();
+                if let Some(draft) = view.page.returned_draft(&view.session, written) {
+                    let end = draft.encode_utf16().count();
+                    self.panel.question.restore(&draft, [end, 0], 0.0);
+                }
                 if self.panel.actions_open() && !view.actions_current() {
                     view.dismiss_actions(&self.panel, false);
                 }
@@ -77,7 +88,9 @@ impl PanelRuntime {
                     .preparation
                     .as_ref()
                     .map(|prep| prep.choices.interface_language);
-                cx.notify();
+                if changed | view.take_trace_moved() {
+                    cx.notify();
+                }
                 (revoke, close_plans, language, expired)
             })?;
         if expired {
@@ -180,8 +193,49 @@ impl PanelRuntime {
             _ => true,
         };
         if allowed {
+            // Remember what was asked so the answer card can name it.
+            let request = match &action {
+                ShellAction::QuickAction { action } => Some(Some(AnswerRequest::Quick(*action))),
+                ShellAction::RetryAnswer { generation } => Some(
+                    self.window
+                        .read_with(cx, |view, _| view.answer_request(*generation).cloned())?,
+                ),
+                _ => None,
+            };
             publish(&PanelEvent::Action(action))?;
+            if let Some(request) = request {
+                self.window.update(cx, |view, _, cx| {
+                    view.note_answer_request(request);
+                    // An explicit request shows its progress, answer or
+                    // refusal where the user is looking.
+                    view.show_requested_answer();
+                    cx.notify();
+                })?;
+            }
         }
+        Ok(())
+    }
+
+    /// The host shows the answer to a deliberate request: Hint or a question
+    /// from the panel, the global shortcut, the launcher or Shortcuts. An
+    /// open screen or Presentation sheet keeps the choice in progress, and
+    /// the Answer tab is marked when the answer arrives. The strip stays as
+    /// it is: its line shows the progress, the answer's first words or the
+    /// refusal, with the way to the rest, so asking never covers the call.
+    /// `asked` is the question behind the answer, when it was typed. It may
+    /// come from the launcher or Shortcuts, which only the host knows.
+    pub(super) fn show_requested_answer(
+        &self,
+        cx: &mut AsyncApp,
+        asked: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.window.update(cx, |view, _, cx| {
+            if let Some(question) = asked {
+                view.meeting_ui.asked_elsewhere(question, &view.session);
+            }
+            view.show_requested_answer();
+            cx.notify();
+        })?;
         Ok(())
     }
 
@@ -213,6 +267,7 @@ impl PanelRuntime {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                         view.session.answer.clone(),
                     ));
+                    view.note_copied(Copied::Answer, cx);
                     return None;
                 }
                 AnswerAction::Freeze => AnswerEdit::Freeze,
@@ -227,12 +282,29 @@ impl PanelRuntime {
                 generation,
                 edit,
             })?;
+            if edit == AnswerEdit::Detailed {
+                self.window.update(cx, |view, _, cx| {
+                    view.note_answer_request(Some(AnswerRequest::Detailed));
+                    cx.notify();
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The question about cloud audio was answered. Asked from the strip, it
+    /// only needed the room of the panel.
+    fn leave_stop_question(&mut self, cx: &mut AsyncApp, running: bool) -> anyhow::Result<()> {
+        if self.window.update(cx, |view, _, _| {
+            std::mem::take(&mut view.meeting_ui.stop_from_strip)
+        })? {
+            self.back_to_strip(cx, running)?;
         }
         Ok(())
     }
 
     pub(super) fn audio_control(
-        &self,
+        &mut self,
         cx: &mut AsyncApp,
         control: MeetingAudioControl,
         running: bool,
@@ -249,6 +321,9 @@ impl PanelRuntime {
                 action: control.action,
                 power_revision: control.power_revision,
             })?;
+            if control.action == MeetingAudioAction::RevokeCloudSpeech {
+                self.leave_stop_question(cx, running)?;
+            }
         }
         Ok(())
     }
@@ -271,6 +346,8 @@ impl PanelRuntime {
         }
         Ok(())
     }
+    /// Sends the question in the editor, or `submitted`, the words Return
+    /// was pressed on.
     pub(super) fn submit_draft(
         &self,
         cx: &mut AsyncApp,
@@ -278,16 +355,215 @@ impl PanelRuntime {
         submitted: Option<String>,
         running: bool,
     ) -> anyhow::Result<()> {
-        if self.accepts_meeting_control(running)
-            && !self.panel.question.editor.hasMarkedText()
-            && self
+        if !self.accepts_meeting_control(running)
+            || self.panel.question.editor.hasMarkedText()
+            || !self
                 .window
                 .read_with(cx, |view, _| view.can_submit_draft(session))?
         {
-            let question =
-                submitted.unwrap_or_else(|| self.panel.question.editor.string().to_string());
-            if !question.trim().is_empty() {
-                publish(&PanelEvent::Action(ShellAction::Ask { question }))?;
+            return Ok(());
+        }
+        let pressed_return = submitted.is_some();
+        let draft = submitted.unwrap_or_else(|| self.panel.question.editor.string().to_string());
+        let question = draft.trim().to_owned();
+        if question.is_empty() {
+            // A stray Return costs nothing and says nothing. Only a button
+            // that was painted for words that are gone explains itself.
+            if !pressed_return {
+                self.window.update(cx, |view, _, cx| {
+                    view.meeting_ui.draft_feedback = true;
+                    cx.notify();
+                })?;
+            }
+            return Ok(());
+        }
+        publish(&PanelEvent::Action(ShellAction::Ask {
+            question: draft.clone(),
+        }))?;
+        self.window.update(cx, |view, _, cx| {
+            view.note_answer_request(Some(AnswerRequest::Question(question)));
+            let session = view.session.clone();
+            view.page.sent(draft, &session);
+            view.show_requested_answer();
+            cx.notify();
+        })?;
+        // The field is free for the next question. Undo brings the words
+        // back, and so does a refusal.
+        self.panel.question.clear();
+        Ok(())
+    }
+
+    /// Asks the question that the other side said, if it is still the one
+    /// the button was painted for.
+    pub(super) fn answer_this(
+        &self,
+        cx: &mut AsyncApp,
+        asked: HeardQuestion,
+        running: bool,
+    ) -> anyhow::Result<()> {
+        if !self.accepts_meeting_control(running) {
+            return Ok(());
+        }
+        let question = self
+            .window
+            .read_with(cx, |view, _| view.heard_question())?
+            .filter(|(current, _)| *current == asked)
+            .map(|(_, question)| question);
+        if let Some(question) = question {
+            publish(&PanelEvent::Action(ShellAction::Ask {
+                question: question.clone(),
+            }))?;
+            self.window.update(cx, |view, _, cx| {
+                view.note_heard(asked, question.clone());
+                view.note_answer_request(Some(AnswerRequest::Question(question)));
+                view.show_requested_answer();
+                cx.notify();
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_meeting_fix(
+        &self,
+        cx: &mut AsyncApp,
+        fix: MeetingFix,
+        running: bool,
+    ) -> anyhow::Result<()> {
+        if self.accepts_meeting_control(running)
+            && self.window.read_with(cx, |view, _| view.offers_fix(fix))?
+        {
+            super::open_url(fix.url());
+        }
+        Ok(())
+    }
+
+    pub(super) fn meeting_ui(
+        &mut self,
+        cx: &mut AsyncApp,
+        action: MeetingUiAction,
+        running: bool,
+    ) -> anyhow::Result<()> {
+        if !self.accepts_meeting_control(running) {
+            return Ok(());
+        }
+        match action {
+            MeetingUiAction::OpenPrivacySettings(source) => {
+                let offered = self
+                    .window
+                    .read_with(cx, |view, _| view.offers_privacy_settings(source))?;
+                if offered {
+                    super::open_url(MeetingUiAction::privacy_url(source));
+                }
+            }
+            MeetingUiAction::ReviewStopCloudAudio => {
+                // The end choices replace the body, where the question is
+                // drawn, so it is not offered over them.
+                let available = self
+                    .window
+                    .read_with(cx, |view, _| view.can_review_stop_cloud_audio())?;
+                if available {
+                    // The confirmation explains the consequence in the
+                    // expanded body. The strip has no room for it.
+                    let strip = self.window.read_with(cx, |view, _| view.compact_meeting)?;
+                    self.set_compact(cx, false)?;
+                    self.window.update(cx, |view, _, cx| {
+                        view.meeting_ui.confirm_stop_cloud = true;
+                        view.meeting_ui.stop_cloud_scroll = Default::default();
+                        view.meeting_ui.stop_from_strip = strip;
+                        cx.notify();
+                    })?;
+                }
+            }
+            MeetingUiAction::ReviewEnd => return self.confirm_end(cx, false),
+            MeetingUiAction::ReadAnswer => {
+                self.set_compact(cx, false)?;
+                self.show_requested_answer(cx, None)?;
+            }
+            MeetingUiAction::CancelStopCloudAudio => {
+                self.window.update(cx, |view, _, cx| {
+                    view.meeting_ui.confirm_stop_cloud = false;
+                    cx.notify();
+                })?;
+                self.leave_stop_question(cx, running)?;
+            }
+            MeetingUiAction::DismissDraftFeedback => self.window.update(cx, |view, _, cx| {
+                view.meeting_ui.draft_feedback = false;
+                cx.notify();
+            })?,
+            MeetingUiAction::DismissCaptureNote => self.window.update(cx, |view, _, cx| {
+                view.meeting_ui.capture_note_read = true;
+                cx.notify();
+            })?,
+            MeetingUiAction::DismissError(key) => self.window.update(cx, |view, _, cx| {
+                // Only the error the button was drawn with can be closed.
+                if crate::view::error_key(&view.session) == key {
+                    view.meeting_ui.dismissed_error = crate::view::ShownError::of(&view.session);
+                    cx.notify();
+                }
+            })?,
+            MeetingUiAction::GoOnWithoutStopped(revision) => {
+                self.window.update(cx, |view, _, cx| {
+                    view.put_stopped_audio_aside(revision);
+                    cx.notify();
+                })?
+            }
+            MeetingUiAction::PutSilenceAside => self.window.update(cx, |view, _, cx| {
+                view.meeting_ui.silence_put_aside = true;
+                cx.notify();
+            })?,
+            MeetingUiAction::ManagePresentation => {
+                self.set_compact(cx, false)?;
+                self.presentation_action(cx, PresentationPickerAction::Open)?;
+            }
+            MeetingUiAction::ShowMessage(turn) => self.window.update(cx, |view, _, cx| {
+                view.meeting_ui.message = Some(turn);
+                cx.notify();
+            })?,
+            MeetingUiAction::RequestUpdatedAnswer(generation) => {
+                let request = self.window.read_with(cx, |view, _| {
+                    view.can_request_updated_answer(generation).then(|| {
+                        let detailed = AnswerControl::Displayed(AnswerAction::Detailed, generation);
+                        (
+                            view.answer_request(generation).cloned(),
+                            view.answer_control(AnswerAction::Detailed) == Some(detailed),
+                        )
+                    })
+                })?;
+                if let Some((Some(AnswerRequest::Detailed), true)) = request {
+                    // A detailed answer asks again for the same displayed
+                    // question, exactly as the Detailed tool does.
+                    return self.displayed_answer(cx, AnswerAction::Detailed, generation, running);
+                }
+                if let Some((request, _)) = request {
+                    // An unnamed answer, one about a picture, or a detailed one
+                    // that can no longer be repeated, has no request to send
+                    // again. A hint asks
+                    // again about the latest conversation.
+                    let (action, request) = match request {
+                        Some(AnswerRequest::Question(question)) => (
+                            ShellAction::Ask {
+                                question: question.clone(),
+                            },
+                            AnswerRequest::Question(question),
+                        ),
+                        Some(AnswerRequest::Quick(action)) => (
+                            ShellAction::QuickAction { action },
+                            AnswerRequest::Quick(action),
+                        ),
+                        Some(AnswerRequest::Detailed | AnswerRequest::Screen(_)) | None => {
+                            let action = MeetingQuickAction::Hint;
+                            (
+                                ShellAction::QuickAction { action },
+                                AnswerRequest::Quick(action),
+                            )
+                        }
+                    };
+                    publish(&PanelEvent::Action(action))?;
+                    self.window.update(cx, |view, _, cx| {
+                        view.note_answer_request(Some(request));
+                        cx.notify();
+                    })?;
+                }
             }
         }
         Ok(())
@@ -304,27 +580,14 @@ impl PanelRuntime {
         }
         let session_running = self.session_running(cx)?;
         let mut settings_focus_handoff = None;
-        if let Some(opened) = self.settings.as_ref().filter(|_| session_running) {
-            let id = opened.id();
-            let scope = self.window.read_with(cx, |view, _| {
-                view.settings
-                    .as_ref()
-                    .filter(|settings| settings.id == id)
-                    .map(|settings| settings.scope)
-            })?;
-            if scope.is_some_and(SettingsScope::is_meeting_only) {
-                if matches!(scope, Some(SettingsScope::MeetingPrivacy))
-                    && !self.can_close_settings(cx)?
-                {
-                    return Ok(());
-                }
-                // A pending answer-language save remains bound to its request when the window closes.
-                let previous = opened.previous_frontmost();
-                if self.close_settings(cx)? {
-                    settings_focus_handoff = Some(previous);
-                }
+        if session_running && self.settings.is_some() {
+            settings_focus_handoff = self.leave_meeting_settings(cx)?;
+            if settings_focus_handoff.is_none() {
+                return Ok(());
             }
+            self.unfold_after_settings(cx)?;
         }
+        let strip = self.window.read_with(cx, |view, _| view.compact_meeting)?;
         self.set_compact(cx, false)?;
         let revoke = self.window.update(cx, |view, window, cx| {
             if view.cancel_diagnostics() {
@@ -332,8 +595,20 @@ impl PanelRuntime {
             }
             view.presentation_picker.close();
             let revoke = view.screen_picker.close(window);
-            view.confirm_end();
-            self.panel.set_editor_visible(false);
+            if view.can_confirm_end() {
+                view.confirm_end();
+                view.note_end_from_strip(strip);
+                self.panel.cover_question();
+            }
+            // Tab and Return belong to the End page now, not to a button of
+            // the page it replaced.
+            if let Some(focus) = view
+                .preparation
+                .as_ref()
+                .and_then(|prep| prep.setup_focus.as_ref())
+            {
+                window.focus(focus);
+            }
             cx.notify();
             revoke
         })?;

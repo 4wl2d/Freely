@@ -56,6 +56,7 @@ impl SetupWindow {
             return;
         };
         let status = active.meeting.slices().subscribe_session_status();
+        let saved = active.view.saved.is_some() || desktop.last_saved.is_some();
         let failed_start_model = active
             .local_speech_model
             .as_ref()
@@ -72,7 +73,9 @@ impl SetupWindow {
         let presentation_workers = active.presentation.close_for_end(cx);
         let image = active.screen_control.retire();
         let window = self.window;
+        let broke_off = active.broke_off();
         desktop.stopping = true;
+        desktop.last_voices = std::mem::take(&mut active.view.trace);
         let screen = Arc::clone(&active.meeting.screen);
         let mut stop = desktop.runtime.spawn(async move {
             let (meeting, presentation, screen_on_time) = tokio::join!(
@@ -141,12 +144,19 @@ impl SetupWindow {
                 desktop.stopping = result
                     .as_ref()
                     .is_err_and(|error| error.is::<session::isolated::UnconfirmedRetirement>());
-                if !capture_started {
-                    if let Err(error) = &result {
-                        desktop.note_start_failure(error);
+                desktop.ended_unsaved = capture_started && result.is_ok() && !saved;
+                desktop.last_voices.clear();
+                desktop.error = None;
+                if let Err(error) = result {
+                    if capture_started {
+                        // The meeting itself already said that it broke off.
+                        desktop.error =
+                            (!broke_off || desktop.stopping).then(|| error.to_string());
+                    } else {
+                        desktop.note_start_failure(&error);
+                        desktop.fail_start(error.to_string());
                     }
                 }
-                desktop.error = result.err().map(|error| error.to_string());
                 let close = if desktop.stopping {
                     None
                 } else {

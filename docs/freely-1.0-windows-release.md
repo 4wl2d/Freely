@@ -528,8 +528,9 @@ the key, start a new meeting to use it. Custom connections still check their
 credential before capture and send answers only on explicit request.
 
 Run these image checks separately for OpenAI Responses and xAI Responses using
-authorized API credentials. Verify that **Test image input** sends only the
-synthetic test image and prompt to the displayed provider and exact model.
+authorized API credentials. Open the saved connection and verify that **Test**
+beside **Screen questions** sends only the synthetic test image and prompt to
+the displayed provider and exact model.
 Changing provider, key or model must require a new image test. A saved test
 result alone must never authorize screen capture or upload.
 
@@ -542,16 +543,16 @@ no further HTTP body chunks. Measure already buffered transport data separately.
 Check that an answer still arrives if the image was sent before the deadline and
 the provider responds later.
 
-After the fixture interrupts an owned visual answer, choose **Repeat with a new
-frame**, select the source again and approve a fresh preview. Check that the
+After the fixture interrupts an owned visual answer, choose **Try again with a
+new picture**, select the source again and approve a fresh preview. Check that the
 fixture receives the original question and the freshly reviewed PNG at the
-same verified recipient. Supersede a retry while reviewing the new frame and
+same verified recipient. Supersede a retry while reviewing the new picture and
 check that approval for the old generation sends no request. Stop the retried
 answer and verify that new image upload chunks stop.
 
 In the owned session with each verified image route, preview a source or
-region and separately choose **Enable automatic screen context**. Before that
-action, check that the preview stays local and no question can trigger an
+region, open **Automatic screen context** and choose **Turn on for this meeting**.
+Before that action, check that the preview stays local and no question can trigger an
 automatic frame. After approval, verify that a question unrelated to the screen sends no
 image and a screen-related question sends a fresh frame from the approved area.
 Stop the exact generation before its capture request arrives and during upload.
@@ -679,7 +680,7 @@ vm='Freely Windows 11 ARM64 QA'
 
 Run the installed Release window through text entry and visible repaint. In the
 disposable QA profile, open **Context and instructions** in Settings and choose
-**Edit meeting presets and instructions**. Type synthetic English and Russian
+**Edit instructions** beside **Instructions for the AI**. Type synthetic English and Russian
 text, then resize the Settings window and check that its text redraws correctly.
 Save the before and after captures with the signed MSI and installed executable
 hashes. If the guest graphics driver cannot render the window, record the

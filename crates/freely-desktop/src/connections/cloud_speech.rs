@@ -5,6 +5,7 @@
 mod chunked;
 mod credentials;
 mod disclosure;
+mod failure;
 mod streaming;
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,7 @@ pub use credentials::{
     same_credential,
 };
 pub use disclosure::{streaming_regional_endpoint, SpeechDisclosure};
+pub use failure::{failure_copy, local_failure, reported_failure};
 
 use credentials::load_credential;
 use freely_app::CloudSpeechRoute;
@@ -105,6 +107,18 @@ fn validate_settings(settings: &CloudSpeechSettings) -> Result<(), CloudSpeechEr
         return Err(CloudSpeechError::Configuration);
     }
     Ok(())
+}
+
+/// Whether the service listens for the speech language chosen in Freely. The
+/// others keep a language of their own with the connection.
+pub fn uses_speech_language(provider: CloudSpeechProvider) -> bool {
+    !matches!(
+        provider,
+        CloudSpeechProvider::AwsTranscribe
+            | CloudSpeechProvider::GoogleCloudSpeech
+            | CloudSpeechProvider::YandexSpeechKit
+            | CloudSpeechProvider::AzureFast
+    )
 }
 
 /// Language sent to the selected service. `None` omits a language override.

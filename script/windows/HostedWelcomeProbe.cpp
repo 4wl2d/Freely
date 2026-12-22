@@ -52,20 +52,32 @@ ComPtr<IUIAutomationInvokePattern> enabled_invoke(IUIAutomationElement* element)
     return invoke;
 }
 
+// A radio choice is selected, not invoked: UI Automation offers it SelectionItem only.
+ComPtr<IUIAutomationSelectionItemPattern> enabled_selection(IUIAutomationElement* element) {
+    BOOL enabled = FALSE;
+    ComPtr<IUIAutomationSelectionItemPattern> selection;
+    if (FAILED(element->get_CurrentIsEnabled(&enabled)) || !enabled
+        || FAILED(element->GetCurrentPatternAs(UIA_SelectionItemPatternId,
+            IID_PPV_ARGS(selection.GetAddressOf()))) || !selection) {
+        return {};
+    }
+    return selection;
+}
+
 enum class Language { English, Russian };
 
 bool matches_disclosure(std::wstring_view label, Language language) {
     if (language == Language::Russian) {
         return label.find(L"Добро пожаловать в Freely.") == 0
-            && label.find(L"Ответы ИИ можно подключить по желанию.") != std::wstring_view::npos
-            && label.find(L"звук остаётся на компьютере.") != std::wstring_view::npos
-            && label.find(L"Для облачной нужно ваше согласие.") != std::wstring_view::npos
+            && label.find(L"Обе стороны разговора сразу в тексте.") != std::wstring_view::npos
+            && label.find(L"Звук остаётся на этом компьютере, если вы сами не решите иначе.")
+                != std::wstring_view::npos
             && label.find(L"Шаг 1 / 5") != std::wstring_view::npos;
     }
     return label.find(L"Welcome to Freely.") == 0
-        && label.find(L"AI answers are optional.") != std::wstring_view::npos
-        && label.find(L"Local transcription keeps audio on this PC.") != std::wstring_view::npos
-        && label.find(L"Cloud transcription needs your approval.") != std::wstring_view::npos
+        && label.find(L"Both sides of your call, written down as you talk.") != std::wstring_view::npos
+        && label.find(L"Your audio stays on this PC unless you say otherwise.")
+            != std::wstring_view::npos
         && label.find(L"Step 1 / 5") != std::wstring_view::npos;
 }
 
@@ -209,7 +221,7 @@ ActionTarget action_target(std::wstring_view action) {
         return {L"Set up audio", UIA_ButtonControlTypeId, true, -1, 12};
     }
     if (action == L"guide-audio") {
-        return {L"Set up speech", UIA_ButtonControlTypeId, true, -1, 12};
+        return {L"Set up transcription", UIA_ButtonControlTypeId, true, -1, 12};
     }
     if (action == L"guide-speech") {
         return {L"Continue", UIA_ButtonControlTypeId, true, -1, 12};
@@ -218,7 +230,7 @@ ActionTarget action_target(std::wstring_view action) {
         return {L"Connect AI", UIA_ButtonControlTypeId, false, -1, 12};
     }
     if (action == L"guide-transcription") {
-        return {L"Transcription only", UIA_ButtonControlTypeId, true, -1, 12};
+        return {L"Not now", UIA_ButtonControlTypeId, true, -1, 12};
     }
     if (action == L"observe-ready") {
         return {L"Start meeting", UIA_ButtonControlTypeId, false, -1, 12};
@@ -229,11 +241,18 @@ ActionTarget action_target(std::wstring_view action) {
     if (action == L"confirm-speech") {
         return {L"Agree and start meeting", UIA_ButtonControlTypeId, true, -32};
     }
+    // The End dialog keeps the transcript by default when there is one, and
+    // Save and end opens a file dialog. Choose Don't save first, so the
+    // primary ends the meeting without a file. It names what is lost only
+    // when something was transcribed.
+    if (action == L"choose-end-without-saving") {
+        return {L"Don't save", UIA_RadioButtonControlTypeId, true};
+    }
     if (action == L"confirm-end") {
-        return {L"End without saving", UIA_ButtonControlTypeId, true};
+        return {L"End meeting", UIA_ButtonControlTypeId, true, 0, 1, L"End without saving"};
     }
     if (action == L"observe-recovering") {
-        return {L"Cloud transcription · Reconnecting audio…", UIA_StatusBarControlTypeId, false};
+        return {L"Cloud transcription · Audio stopped", UIA_StatusBarControlTypeId, false};
     }
     if (action == L"enable-privacy") {
         return {L"Privacy off", UIA_ButtonControlTypeId, true};
@@ -246,7 +265,11 @@ ActionTarget action_target(std::wstring_view action) {
         return {L"Privacy off", UIA_ButtonControlTypeId, false, 0, 1, L"Privacy off · Check capture"};
     }
     if (action == L"stop-cloud-audio") {
-        return {L"Stop cloud audio", UIA_ButtonControlTypeId, true};
+        return {L"Stop sending audio…", UIA_ButtonControlTypeId, true};
+    }
+    // Stop sending audio… asks first; this confirms the question.
+    if (action == L"confirm-stop-cloud-audio") {
+        return {L"Stop sending audio", UIA_ButtonControlTypeId, true};
     }
     if (action == L"observe-cloud-audio-stopped") {
         return {L"Cloud audio stopped · Paused", UIA_StatusBarControlTypeId, false};
@@ -395,7 +418,18 @@ int probe_action(HWND window, DWORD pid, HANDLE process, ActionTarget target) {
                         // Only a matching, actionable privacy warning may report limited support.
                         return limited ? 12 : 0;
                     }
-                    if (auto invoke = enabled_invoke(element.Get())) {
+                    if (target.type == UIA_RadioButtonControlTypeId) {
+                        if (auto selection = enabled_selection(element.Get())) {
+                            if (!active_panel()) {
+                                return 3;
+                            }
+                            if (Clock::now() >= deadline) {
+                                return 10;
+                            }
+                            // Selecting the chosen row again is a successful no-op.
+                            return SUCCEEDED(selection->Select()) ? 0 : 7;
+                        }
+                    } else if (auto invoke = enabled_invoke(element.Get())) {
                         if (!active_panel()) {
                             return 3;
                         }

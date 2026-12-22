@@ -51,6 +51,9 @@ impl Host {
                     }
                 }
                 session.annotate_end_timeout(&mut snapshot);
+                snapshot.refusal_revision = snapshot
+                    .refusal_revision
+                    .wrapping_add(session.refused_requests);
                 self.session_snapshot = *snapshot;
                 self.session_changed = true;
             }

@@ -11,7 +11,9 @@ use super::Input;
 use freely_desktop::macos_status_item::StatusItem;
 use freely_llm::{macos_keychain::KeychainInteraction, CredentialStoreError};
 use freely_mac_host::local::DESKTOP_RELEASE;
-use freely_mac_host::protocol::{SessionInitialization, ShellAction, ToggleShortcutState};
+use freely_mac_host::protocol::{
+    SessionInitialization, SessionSnapshot, SessionStatus, ShellAction, ToggleShortcutState,
+};
 use freely_platform_mac::screen_capture::{
     request_screen_capture_access, screen_capture_authorized,
 };
@@ -34,17 +36,102 @@ const DESKTOP_TRAY_ITEMS: &[(&str, ShellAction)] = &[
     ("End meeting…", ShellAction::ConfirmEnd),
 ];
 
+/// The meeting state shown on the menu's first, disabled line. The words
+/// match the panel's status vocabulary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MeetingState {
+    #[default]
+    InProgress,
+    Starting,
+    WaitingForAudio,
+    Listening,
+    TranscriptionOnly,
+    Paused,
+    Recovering,
+    Ending,
+    AudioWithdrawn,
+}
+
+impl MeetingState {
+    fn of(snapshot: &SessionSnapshot) -> Self {
+        match snapshot.status {
+            SessionStatus::Running | SessionStatus::Recovering | SessionStatus::Paused
+                if snapshot.cloud_speech_revoked =>
+            {
+                Self::AudioWithdrawn
+            }
+            SessionStatus::Preparing => Self::Starting,
+            SessionStatus::Running if !snapshot.capture_ready => Self::WaitingForAudio,
+            SessionStatus::Running if snapshot.transcription_only => Self::TranscriptionOnly,
+            SessionStatus::Running => Self::Listening,
+            SessionStatus::Paused => Self::Paused,
+            SessionStatus::Recovering => Self::Recovering,
+            SessionStatus::Stopping => Self::Ending,
+            _ => Self::InProgress,
+        }
+    }
+
+    fn label(self, russian: bool) -> &'static str {
+        match (self, russian) {
+            (Self::InProgress, false) => "Meeting in progress",
+            (Self::InProgress, true) => "Идёт встреча",
+            (Self::Starting, false) => "Starting audio…",
+            (Self::Starting, true) => "Подключаем звук…",
+            (Self::WaitingForAudio, false) => "Waiting for audio",
+            (Self::WaitingForAudio, true) => "Ждём звук",
+            (Self::Listening, false) => "Listening",
+            (Self::Listening, true) => "Слушаю",
+            (Self::TranscriptionOnly, false) => "Transcription only",
+            (Self::TranscriptionOnly, true) => "Только расшифровка",
+            (Self::Paused, false) => "Paused",
+            (Self::Paused, true) => "Пауза",
+            (Self::Recovering, false) => "Reconnecting audio…",
+            (Self::Recovering, true) => "Восстанавливаем звук…",
+            (Self::Ending, false) => "Ending…",
+            (Self::Ending, true) => "Завершаем…",
+            (Self::AudioWithdrawn, false) => "Cloud audio stopped",
+            (Self::AudioWithdrawn, true) => "Отправка звука остановлена",
+        }
+    }
+}
+
+/// Elapsed time as the panel shows it: mm:ss, then h:mm:ss after an hour.
+fn elapsed(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = seconds / 60 % 60;
+    let seconds = seconds % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct MeetingMenu {
     language: InterfaceLanguage,
     toggle: Option<ToggleShortcutState>,
+    state: MeetingState,
+    elapsed_seconds: u64,
 }
 
 impl MeetingMenu {
+    fn state_line(self) -> String {
+        let label = self
+            .state
+            .label(self.language == InterfaceLanguage::Russian);
+        if self.elapsed_seconds == 0 {
+            label.into()
+        } else {
+            format!("{label} · {}", elapsed(self.elapsed_seconds))
+        }
+    }
+
     fn update(self, item: &mut StatusItem) {
         let russian = self.language == InterfaceLanguage::Russian;
         let translated: [&str; DESKTOP_TRAY_ITEMS.len()] =
             ["Показать Freely", "Скрыть Freely", "Завершить встречу…"];
+        item.set_state_line(Some(&self.state_line()));
         for (index, (english, _)) in DESKTOP_TRAY_ITEMS.iter().enumerate() {
             item.update_action(
                 index,
@@ -101,6 +188,13 @@ impl SessionUi {
 
     pub(super) fn set_menu_language(&self, language: InterfaceLanguage) {
         self.menu.lock().language = language;
+    }
+
+    /// Mirrors the meeting state and elapsed time on the status menu.
+    pub(super) fn set_meeting_state(&self, snapshot: &SessionSnapshot) {
+        let mut menu = self.menu.lock();
+        menu.state = MeetingState::of(snapshot);
+        menu.elapsed_seconds = snapshot.elapsed_seconds;
     }
 
     pub(super) fn request(&self, revision: u64, active: bool) {
@@ -245,6 +339,7 @@ impl SessionUi {
                     mtm,
                     &self.presentation,
                     (!finished).then(|| self.presentation_revision()).flatten(),
+                    self.menu.lock().language == InterfaceLanguage::Russian,
                 );
                 if let Some(fixture_output) = fixture_output.as_mut() {
                     fixture_output
@@ -295,6 +390,48 @@ impl SessionUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_meeting_menu_names_the_state_and_elapsed_time_in_both_languages() {
+        let mut snapshot = SessionSnapshot {
+            status: SessionStatus::Running,
+            capture_ready: true,
+            elapsed_seconds: 754,
+            ..SessionSnapshot::default()
+        };
+        let mut menu = MeetingMenu::default();
+        assert_eq!(menu.state_line(), "Meeting in progress");
+        menu.state = MeetingState::of(&snapshot);
+        menu.elapsed_seconds = snapshot.elapsed_seconds;
+        assert_eq!(menu.state_line(), "Listening · 12:34");
+        menu.language = InterfaceLanguage::Russian;
+        assert_eq!(menu.state_line(), "Слушаю · 12:34");
+        snapshot.status = SessionStatus::Paused;
+        menu.state = MeetingState::of(&snapshot);
+        menu.elapsed_seconds = 3661;
+        assert_eq!(menu.state_line(), "Пауза · 1:01:01");
+        snapshot.cloud_speech_revoked = true;
+        assert_eq!(MeetingState::of(&snapshot), MeetingState::AudioWithdrawn);
+        menu.state = MeetingState::of(&snapshot);
+        assert_eq!(menu.state_line(), "Отправка звука остановлена · 1:01:01");
+        menu.language = InterfaceLanguage::English;
+        assert_eq!(menu.state_line(), "Cloud audio stopped · 1:01:01");
+        snapshot.status = SessionStatus::Running;
+        snapshot.cloud_speech_revoked = false;
+        snapshot.capture_ready = false;
+        assert_eq!(MeetingState::of(&snapshot), MeetingState::WaitingForAudio);
+    }
+
+    #[test]
+    fn the_meeting_menu_keeps_its_commands() {
+        assert_eq!(
+            DESKTOP_TRAY_ITEMS
+                .iter()
+                .map(|(label, _)| *label)
+                .collect::<Vec<_>>(),
+            ["Show Freely", "Hide Freely", "End meeting…"]
+        );
+    }
 
     #[test]
     fn presentation_stays_hidden_until_the_exact_visibility_revision_is_applied() {

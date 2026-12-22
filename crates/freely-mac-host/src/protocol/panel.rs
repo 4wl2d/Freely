@@ -106,6 +106,11 @@ pub struct PanelLaunch {
     pub probe_passive: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preparation: Option<MeetingPreparation>,
+    /// The saved meeting audio was All system audio, which `preparation`
+    /// turns off because each meeting must choose it again. The panel says
+    /// so and offers to turn it back on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub system_audio_reset: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -152,7 +157,12 @@ pub enum PanelCommand {
         revision: u64,
     },
     FocusQuestion,
-    ShowAnswer,
+    ShowAnswer {
+        /// The question the answer is for, when it was typed. The panel
+        /// knows only its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked: Option<String>,
+    },
     ConfirmEnd,
     Session {
         running: bool,

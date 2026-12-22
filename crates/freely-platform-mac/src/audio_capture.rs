@@ -5,8 +5,8 @@ mod callback;
 mod sources;
 pub use callback::QaAudioClockAnchor;
 pub use sources::{
-    default_input_device_id, list_audio_applications, list_microphones,
-    microphone_authorization_status, AudioApplication, MicrophoneDevice,
+    application_name, default_input_device_id, default_microphone, list_audio_applications,
+    list_microphones, microphone_authorization_status, AudioApplication, MicrophoneDevice,
 };
 
 use crate::audio_properties::{global_property, read_object_ids, PERMISSION_ERROR};

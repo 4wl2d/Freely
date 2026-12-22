@@ -153,6 +153,7 @@ impl GenerationCoordinator {
     }
 
     pub fn observe_transcript(self: &Arc<Self>, update: &ConversationUpdate, now: f64) {
+        self.start_renewed_if_possible();
         let mut st = self.state.lock();
         if !st.active || !st.options.experimental_speculation || !st.options.automatic_answers {
             return;
@@ -231,7 +232,9 @@ impl GenerationCoordinator {
             manual: false,
             visual: VisualIntent::None,
             detailed: false,
+            expanded: false,
             speculative: true,
+            renews: None,
             created_at: monotonic_uptime_seconds(),
         });
         st.cancel_summary();
@@ -259,7 +262,6 @@ impl GenerationCoordinator {
             return false;
         }
         st.answer_context_id = Some(saved.id);
-        st.completed_summary = None;
         let buffered = st.speculation.pending.take().expect("confirmed prefix");
         st.speculation.gate.cancel();
         st.speculation.diagnostics.reused += 1;
@@ -272,7 +274,9 @@ impl GenerationCoordinator {
                 manual: false,
                 visual: VisualIntent::None,
                 detailed: false,
+                expanded: false,
                 speculative: false,
+                renews: None,
                 created_at: monotonic_uptime_seconds(),
             },
             available: false,

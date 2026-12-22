@@ -46,6 +46,10 @@ const COMMAND_QUEUE: usize = 4;
 const CONNECT_GRACE: Duration = Duration::from_secs(5);
 const CONTROL_GRACE: Duration = Duration::from_millis(500);
 
+/// Shown when a command finds the queue to the meeting process full. The
+/// panel's feedback words it in both languages.
+pub(in crate::windows_app) const MEETING_BUSY: &str = "The meeting is busy. Try again.";
+
 pub(in crate::windows_app) fn requested() -> bool {
     // The direct session remains available for explicit QA comparison.
     !std::env::var_os("FREELY_SEPARATE_LOCAL_SESSION").is_some_and(|value| value == "0")
@@ -103,7 +107,7 @@ pub(in crate::windows_app) struct UnconfirmedRetirement;
 
 #[derive(Debug, thiserror::Error)]
 #[error("Could not start the Windows meeting process. Try starting the meeting again.")]
-struct SessionLaunchFailed;
+pub(super) struct SessionLaunchFailed;
 
 #[derive(Debug, thiserror::Error)]
 #[error("The ChatGPT plan transport stopped after the meeting deadline.")]
@@ -146,6 +150,13 @@ impl IsolatedMeeting {
     pub(super) fn surface_fixture() -> Self {
         // No reader, worker, or capture process is started for visual fixtures.
         Self::channels(Arc::default(), None).0
+    }
+
+    /// A fixture that takes commands, up to a full queue, while the returned
+    /// guard lives.
+    #[cfg(test)]
+    pub(super) fn listening_fixture() -> (Self, impl Sized) {
+        Self::channels(Arc::default(), None)
     }
 
     pub(super) fn start(
@@ -291,16 +302,18 @@ impl IsolatedMeeting {
         })
     }
 
-    pub(super) fn quick_action(&self, action: QuickAction) {
-        self.queue(Command::QuickAction { action });
+    /// Whether the request is on its way to the meeting process. One that is
+    /// not never gets an answer or a refusal, so nothing may wait for it. The
+    /// same holds for a question, Retry and an answer edit.
+    pub(super) fn quick_action(&self, action: QuickAction) -> bool {
+        self.queue(Command::QuickAction { action })
     }
 
-    pub(super) fn ask_question(&self, question: &str) {
-        if valid_question(question) {
-            self.queue(Command::Ask {
+    pub(super) fn ask_question(&self, question: &str) -> bool {
+        valid_question(question)
+            && self.queue(Command::Ask {
                 question: question.to_owned(),
-            });
-        }
+            })
     }
 
     pub(super) fn stop_answer(&self, generation: GenerationId) {
@@ -314,12 +327,16 @@ impl IsolatedMeeting {
         self.answer_stop.send_replace(Some(generation));
     }
 
-    pub(super) fn retry_answer(&self, generation: GenerationId) {
-        self.queue(Command::RetryAnswer { generation });
+    pub(super) fn retry_answer(&self, generation: GenerationId) -> bool {
+        self.queue(Command::RetryAnswer { generation })
     }
 
-    pub(super) fn edit_answer(&self, generation: GenerationId, edit: freely_app::AnswerEdit) {
-        self.queue(Command::EditAnswer { generation, edit });
+    pub(super) fn edit_answer(
+        &self,
+        generation: GenerationId,
+        edit: freely_app::AnswerEdit,
+    ) -> bool {
+        self.queue(Command::EditAnswer { generation, edit })
     }
 
     pub(super) fn can_retry_screen(&self, generation: GenerationId) -> bool {
@@ -395,6 +412,16 @@ impl IsolatedMeeting {
         self.state.automatic.is_active()
     }
 
+    /// Another picture is being chosen. Finished answers from approved
+    /// pictures stay, and the meeting process gives up the one it still
+    /// writes. If it cannot be told so, everything is withdrawn.
+    pub(super) fn review_screen(&self) {
+        self.state.automatic.revoke();
+        if self.state.visual.settle() && self.commands.try_send(Command::ReviewScreen).is_err() {
+            self.state.visual.retire();
+        }
+    }
+
     pub(super) fn revoke_screen(&self) {
         self.state.visual.retire();
         self.state.automatic.revoke();
@@ -412,17 +439,23 @@ impl IsolatedMeeting {
         self.end.borrow().unwrap_or_else(Instant::now)
     }
 
-    fn queue(&self, command: Command) {
+    /// Whether the command was queued. A full queue says so in the status,
+    /// but the refusal count stays the meeting process's own: its next status
+    /// replaces this one.
+    fn queue(&self, command: Command) -> bool {
         if self.end.borrow().is_some() {
-            return;
+            return false;
         }
-        if matches!(
-            self.commands.try_send(command),
-            Err(mpsc::error::TrySendError::Full(_))
-        ) {
-            self.state.slices.session_status.send_modify(|status| {
-                status.error = Some("The meeting is busy. Try again.".into());
-            });
+        match self.commands.try_send(command) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.state
+                    .slices
+                    .session_status
+                    .send_modify(|status| status.error = Some(MEETING_BUSY.into()));
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
     }
 
@@ -503,7 +536,7 @@ mod tests {
     fn a_full_command_queue_cannot_delay_or_extend_end() {
         let (meeting, controls) = IsolatedMeeting::channels(Arc::default(), None);
         for _ in 0..COMMAND_QUEUE {
-            meeting.quick_action(QuickAction::Hint);
+            assert!(meeting.quick_action(QuickAction::Hint));
         }
         assert_eq!(meeting.commands.capacity(), 0);
         let first = meeting.begin_end();
@@ -517,9 +550,54 @@ mod tests {
         let (meeting, mut controls) = IsolatedMeeting::channels(Arc::default(), None);
         meeting.begin_end();
         for _ in 0..=COMMAND_QUEUE {
-            meeting.quick_action(QuickAction::Hint);
+            assert!(!meeting.quick_action(QuickAction::Hint));
         }
+        assert_eq!(answer_requests(&meeting), [false; 4]);
         assert!(controls.incoming.try_recv().is_err());
         assert!(meeting.slices().session_status.borrow().error.is_none());
+    }
+
+    /// Whether the meeting took each kind of answer request.
+    fn answer_requests(meeting: &IsolatedMeeting) -> [bool; 4] {
+        let generation = GenerationId::new();
+        [
+            meeting.quick_action(QuickAction::Hint),
+            meeting.ask_question("What is the budget?"),
+            meeting.retry_answer(generation),
+            meeting.edit_answer(generation, freely_app::AnswerEdit::Detailed),
+        ]
+    }
+
+    #[test]
+    fn only_a_queued_answer_request_counts_as_taken() {
+        let (meeting, mut controls) = IsolatedMeeting::channels(Arc::default(), None);
+        let status = || {
+            let status = meeting.slices().session_status.borrow();
+            (status.error.clone(), status.refusal_revision)
+        };
+        // A question the meeting process would reject never takes a slot.
+        for invalid in ["", " \n ", "bell\u{7}"] {
+            assert!(!meeting.ask_question(invalid));
+        }
+        assert_eq!(meeting.commands.capacity(), COMMAND_QUEUE);
+        assert_eq!(answer_requests(&meeting), [true; 4]);
+        assert_eq!(status(), (None, 0));
+        // A full queue takes none of them and says so. The refusal count is
+        // mirrored from the meeting process and never moves here.
+        assert_eq!(meeting.commands.capacity(), 0);
+        assert_eq!(answer_requests(&meeting), [false; 4]);
+        assert_eq!(status(), (Some(MEETING_BUSY.into()), 0));
+        // Once the process reads a command there is room for another.
+        assert!(matches!(
+            controls.incoming.try_recv(),
+            Ok(Command::QuickAction {
+                action: QuickAction::Hint
+            })
+        ));
+        assert!(meeting.quick_action(QuickAction::Say));
+        // A process that is gone takes nothing either.
+        drop(controls);
+        assert_eq!(answer_requests(&meeting), [false; 4]);
+        assert_eq!(status(), (Some(MEETING_BUSY.into()), 0));
     }
 }

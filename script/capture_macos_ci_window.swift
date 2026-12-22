@@ -87,8 +87,10 @@ private func welcomeSize(_ image: CGImage, windowId: CGWindowID, welcome: Deskto
     request.usesLanguageCorrection = false
     try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
     let titles = (request.results ?? []).filter { observation in
+        // The Mac title ends with a period, which is a word of its own in
+        // some readings.
         observation.topCandidates(1).first?.string
-            .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            .split(whereSeparator: { $0.isWhitespace || $0 == "." }).joined(separator: " ")
             .lowercased() == welcome.title
     }
     guard titles.count == 1, let title = titles.first, title.boundingBox.height > 0 else { return nil }
@@ -240,8 +242,10 @@ private func hasFixtureFrame(_ image: CGImage) -> Bool {
         ) else { return false }
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         let bytes = buffer.bindMemory(to: UInt8.self)
-        let left = (height / 2) * rowBytes + (width / 4) * 4
-        let right = (height / 2) * rowBytes + (width * 3 / 4) * 4
+        // The answer may stand to the right of the source, so both samples
+        // are taken where the halves of the source are in either layout.
+        let left = (height / 2) * rowBytes + 3 * 4
+        let right = (height / 2) * rowBytes + (width / 2) * 4
         let green = Int(bytes[left + 1])
         let blue = Int(bytes[right + 2])
         return green > max(Int(bytes[left]), Int(bytes[left + 2])) + 32

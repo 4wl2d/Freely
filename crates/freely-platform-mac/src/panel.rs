@@ -3,16 +3,19 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::MainThreadOnly;
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDidBecomeActiveNotification,
-    NSColor, NSPanel, NSRunningApplication, NSScreen, NSUserInterfaceItemIdentification,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowCollectionBehavior, NSWindowDidBecomeKeyNotification, NSWindowStyleMask,
-    NSWorkspace,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSApplication,
+    NSApplicationActivationPolicy, NSApplicationDidBecomeActiveNotification,
+    NSAutoresizingMaskOptions, NSColor, NSPanel, NSRunningApplication, NSScreen,
+    NSUserInterfaceItemIdentification, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowDidBecomeKeyNotification, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CFUUID};
 use objc2_foundation::{
-    ns_string, MainThreadMarker, NSNotification, NSNotificationCenter, NSNumber, NSRect,
+    ns_string, MainThreadMarker, NSArray, NSNotification, NSNotificationCenter, NSNumber, NSPoint,
+    NSRect, NSSize, NSString,
 };
+use objc2_quartz_core::CAGradientLayer;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -57,6 +60,7 @@ pub enum PhysicalKey {
     C,
     V,
     X,
+    Z,
     Space,
     Return,
     Escape,
@@ -73,6 +77,7 @@ impl PhysicalKey {
             8 => Some(Self::C),
             9 => Some(Self::V),
             7 => Some(Self::X),
+            6 => Some(Self::Z),
             49 => Some(Self::Space),
             36 => Some(Self::Return),
             53 => Some(Self::Escape),
@@ -187,8 +192,8 @@ pub fn restore_frontmost_app(pid: i32) -> bool {
 /// - Visible across all Spaces + fullscreen auxiliary
 /// - Does not activate the application on passive orderFrontRegardless
 /// - Becomes key only when clicked/needed (`becomesKeyOnlyIfNeeded = true` on NSPanel)
-/// - Optional sibling `NSVisualEffectView` (`.hudWindow`, behind-window active blur)
-///   respecting system Increase Contrast and Reduce Transparency.
+/// - Plain glass behind the content (see [`set_panel_glass`]), respecting system
+///   Increase Contrast and Reduce Transparency
 pub fn configure_floating_panel(
     window: &NSWindow,
     translucent_background: bool,
@@ -218,77 +223,198 @@ pub fn configure_floating_panel(
         window.setAnimationBehavior(objc2_app_kit::NSWindowAnimationBehavior::None);
     }
 
-    let graphite = NSColor::colorWithSRGBRed_green_blue_alpha(
-        0x1C as f64 / 255.0,
-        0x1D as f64 / 255.0,
-        0x20 as f64 / 255.0,
-        1.0,
-    );
-    set_floating_panel_background(
+    let clear = translucent_background && !prefs.reduce_transparency && !prefs.increase_contrast;
+    set_panel_glass(
         window,
-        translucent_background && !prefs.reduce_transparency && !prefs.increase_contrast,
-        &graphite,
+        &Glass {
+            canvas: 0x1c1d20,
+            opacity: if clear { 0.76 } else { 1. },
+            waterline: 0.,
+            lights: &[],
+        },
         mtm,
     );
 }
 
-/// Updates the backdrop without changing the window's level, focus, or ordering.
-pub fn set_floating_panel_background(
-    window: &NSWindow,
-    translucent: bool,
-    solid_color: &NSColor,
-    mtm: MainThreadMarker,
-) {
-    window.setOpaque(!translucent);
-    if translucent {
+/// A colour with its strength.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tint {
+    pub color: u32,
+    pub alpha: f64,
+}
+
+/// Where a band of light lies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reach {
+    /// From the waterline up, for this many points.
+    Above(f64),
+    /// From the waterline to the foot of the panel.
+    Below,
+}
+
+/// Light that fades from the top of a band to its foot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Band {
+    pub reach: Reach,
+    pub top: Tint,
+    pub foot: Tint,
+}
+
+/// The material behind a window's content: a full blur of the desktop, the
+/// canvas colour over it, and lights around a waterline that keeps its
+/// distance from the foot of the window. Each light is a group of bands that
+/// brighten and fade together with [`set_panel_light`].
+///
+/// AppKit composites it, so the content above can use see-through layers.
+/// GPUI itself adds the alpha of stacked layers and cannot draw this.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glass<'a> {
+    pub canvas: u32,
+    pub opacity: f64,
+    pub waterline: f64,
+    pub lights: &'a [&'a [Band]],
+}
+
+fn srgb(tint: Tint) -> Retained<NSColor> {
+    let part = |shift: u32| f64::from((tint.color >> shift) & 0xff) / 255.;
+    NSColor::colorWithSRGBRed_green_blue_alpha(part(16), part(8), part(0), tint.alpha)
+}
+
+/// A view that draws one vertical fade and stretches with the window.
+fn fade_view(frame: NSRect, top: Tint, foot: Tint, mtm: MainThreadMarker) -> Retained<NSView> {
+    let colors = [srgb(top).CGColor(), srgb(foot).CGColor()];
+    let colors: [&AnyObject; 2] = [colors[0].as_ref(), colors[1].as_ref()];
+    let layer = CAGradientLayer::new();
+    // Both entries are CGColors, as the layer requires.
+    unsafe { layer.setColors(Some(&NSArray::from_slice(&colors))) };
+    layer.setStartPoint(NSPoint::new(0.5, 1.));
+    layer.setEndPoint(NSPoint::new(0.5, 0.));
+    let view = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    view.setLayer(Some(&layer));
+    view.setWantsLayer(true);
+    view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    view
+}
+
+/// Replaces the material behind the window's content without changing the
+/// window's level, focus or ordering. Every light starts at full strength.
+pub fn set_panel_glass(window: &NSWindow, glass: &Glass, mtm: MainThreadMarker) {
+    let clear = glass.opacity < 1.;
+    window.setOpaque(!clear);
+    if clear {
         window.setBackgroundColor(Some(&NSColor::clearColor()));
     } else {
-        window.setBackgroundColor(Some(solid_color));
+        window.setBackgroundColor(Some(&srgb(Tint {
+            color: glass.canvas,
+            alpha: 1.,
+        })));
     }
-
-    let Some(content_view) = window.contentView() else {
+    let Some(content) = window.contentView() else {
         return;
     };
-    let identifier = ns_string!("freely.panel.backdrop");
-    let subviews = content_view.subviews();
-    let current = subviews
-        .iter()
-        .find(|view| view.identifier().as_deref() == Some(identifier));
-    if !translucent {
-        if let Some(effect) = current {
-            effect.removeFromSuperview();
+    for view in glass_views(&content) {
+        view.removeFromSuperview();
+    }
+    let bounds: NSRect = content.bounds();
+    let fills =
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
+    let mut views: Vec<Retained<NSView>> = Vec::new();
+    if clear {
+        let blur: Retained<NSVisualEffectView> =
+            NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), bounds);
+        blur.setMaterial(NSVisualEffectMaterial::HUDWindow);
+        blur.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        blur.setState(NSVisualEffectState::Active);
+        blur.setAutoresizingMask(fills);
+        blur.setIdentifier(Some(ns_string!("freely.glass.blur")));
+        views.push(Retained::into_super(blur));
+        let tint = Tint {
+            color: glass.canvas,
+            alpha: glass.opacity,
+        };
+        let canvas = fade_view(bounds, tint, tint, mtm);
+        canvas.setAutoresizingMask(fills);
+        canvas.setIdentifier(Some(ns_string!("freely.glass.canvas")));
+        views.push(canvas);
+    }
+    for (index, light) in glass.lights.iter().enumerate() {
+        let group = NSView::initWithFrame(NSView::alloc(mtm), bounds);
+        group.setWantsLayer(true);
+        // The bands keep their distance from the foot of the window, so the
+        // group itself grows only at its top.
+        group.setAutoresizingMask(fills);
+        group.setIdentifier(Some(&light_name(index)));
+        for band in *light {
+            let (foot, height) = match band.reach {
+                Reach::Above(height) => (glass.waterline, height),
+                Reach::Below => (0., glass.waterline),
+            };
+            let frame = NSRect::new(
+                NSPoint::new(0., foot),
+                NSSize::new(bounds.size.width, height),
+            );
+            let view = fade_view(frame, band.top, band.foot, mtm);
+            view.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewMaxYMargin,
+            );
+            group.addSubview(&view);
         }
-        return;
+        views.push(group);
     }
-    if current.is_some() {
-        return;
+    // Behind GPUI's Metal view, so a snapshot of the content excludes them.
+    let first = content.subviews().firstObject();
+    for view in &views {
+        match &first {
+            Some(first) => content.addSubview_positioned_relativeTo(
+                view,
+                NSWindowOrderingMode::Below,
+                Some(first),
+            ),
+            None => content.addSubview(view),
+        }
     }
+}
 
-    let bounds: NSRect = content_view.bounds();
-    let effect: Retained<NSVisualEffectView> =
-        NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), bounds);
-    effect.setIdentifier(Some(identifier));
-    effect.setMaterial(NSVisualEffectMaterial::HUDWindow);
-    // GPUI supplies the panel tint. Keep a light diffusion layer so desktop
-    // colors and window shapes remain visible through that tint.
-    effect.setAlphaValue(0.46);
-    effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-    effect.setState(NSVisualEffectState::Active);
-    effect.setAutoresizingMask(
-        objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
-            | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
-    );
-    // Insert at index 0 behind GPUI's Metal view as a sibling so Presentation capture
-    // can snapshot content excluding the sibling blur.
-    if let Some(first) = subviews.firstObject() {
-        content_view.addSubview_positioned_relativeTo(
-            &effect,
-            objc2_app_kit::NSWindowOrderingMode::Below,
-            Some(&first),
-        );
-    } else {
-        content_view.addSubview(&effect);
+/// Brightens or fades each light of the glass, in the order it was given,
+/// over `seconds`. AppKit animates it, so the content draws no frames.
+pub fn set_panel_light(window: &NSWindow, strengths: &[f64], seconds: f64) {
+    let Some(content) = window.contentView() else {
+        return;
+    };
+    let views = glass_views(&content);
+    NSAnimationContext::beginGrouping();
+    NSAnimationContext::currentContext().setDuration(seconds.max(0.));
+    for (index, strength) in strengths.iter().enumerate() {
+        let name = light_name(index);
+        let light = views
+            .iter()
+            .find(|view| view.identifier().as_deref() == Some(&*name));
+        if let Some(view) = light {
+            let strength = strength.clamp(0., 1.);
+            if seconds > 0. {
+                view.animator().setAlphaValue(strength);
+            } else {
+                view.setAlphaValue(strength);
+            }
+        }
     }
+    NSAnimationContext::endGrouping();
+}
+
+fn light_name(index: usize) -> Retained<NSString> {
+    NSString::from_str(&format!("freely.glass.light.{index}"))
+}
+
+fn glass_views(content: &NSView) -> Vec<Retained<NSView>> {
+    content
+        .subviews()
+        .iter()
+        .filter(|view| {
+            view.identifier()
+                .is_some_and(|name| name.to_string().starts_with("freely.glass."))
+        })
+        .collect()
 }
 
 pub fn show_passive(window: &NSWindow) {
@@ -311,6 +437,7 @@ mod tests {
             (8, C),
             (9, V),
             (7, X),
+            (6, Z),
             (49, Space),
             (36, Return),
             (53, Escape),

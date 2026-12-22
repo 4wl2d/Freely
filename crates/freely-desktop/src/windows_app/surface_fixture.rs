@@ -150,7 +150,10 @@ fn hosted_surface_fixture() -> Result<()> {
         };
         cx.open_window(options, move |window, cx| {
             let handle = Window::window_handle(window);
-            let view = cx.new(|cx| fixture_panel(surface, desktop, handle, cx));
+            let view = cx.new(|cx| {
+                SetupWindow::keep_keyboard(window, cx);
+                fixture_panel(surface, desktop, handle, cx)
+            });
             let native_accessibility = if answer_check.is_some() {
                 view.update(cx, |view, cx| {
                     view.accessibility = accessibility::Bridge::attach(window, cx);
@@ -182,29 +185,31 @@ fn run_fixture_window(
 ) -> Result<()> {
     let outcome = Rc::new(RefCell::new(None));
     let report = Rc::clone(&outcome);
-    Application::new().run(move |cx| match open(cx) {
-        Ok(window) => cx
-            .spawn(async move |cx| {
-                let result = async {
-                    let hwnd = show_without_input(window, size, cx)?;
-                    if let Some(title) = answer_check {
-                        verify_answer_names(window, hwnd, size, title, cx).await?;
+    Application::new()
+        .with_assets(freely_desktop::icons::Assets)
+        .run(move |cx| match open(cx) {
+            Ok(window) => cx
+                .spawn(async move |cx| {
+                    let result = async {
+                        let hwnd = show_without_input(window, size, cx)?;
+                        if let Some(title) = answer_check {
+                            verify_answer_names(window, hwnd, size, title, cx).await?;
+                        }
+                        Ok(())
                     }
-                    Ok(())
-                }
-                .await;
-                let failed = result.is_err();
-                *report.borrow_mut() = Some(result);
-                if failed {
-                    let _ = cx.update(|cx| cx.quit());
-                }
-            })
-            .detach(),
-        Err(error) => {
-            *report.borrow_mut() = Some(Err(error));
-            cx.quit();
-        }
-    });
+                    .await;
+                    let failed = result.is_err();
+                    *report.borrow_mut() = Some(result);
+                    if failed {
+                        let _ = cx.update(|cx| cx.quit());
+                    }
+                })
+                .detach(),
+            Err(error) => {
+                *report.borrow_mut() = Some(Err(error));
+                cx.quit();
+            }
+        });
     let result = outcome.borrow_mut().take();
     result.context("The hosted visual fixture exited before revealing its window")?
 }
@@ -348,6 +353,7 @@ fn fixture_desktop(root: &Path, runtime: Handle) -> Desktop {
             installation: None,
             state: ModelState::DownloadNeeded,
             cancel: None,
+            waiting: None,
         },
         settings,
         compact_position: None,
@@ -361,7 +367,12 @@ fn fixture_desktop(root: &Path, runtime: Handle) -> Desktop {
         update_check: UpdateCheck::Idle,
         sources: Default::default(),
         error: None,
+        start_error: None,
+        last_saved: None,
+        ended_unsaved: false,
+        last_voices: Default::default(),
         chooser: None,
+        more_connections: Default::default(),
         meeting: None,
         owned_session_diagnostics: None,
         stopping: false,
@@ -427,17 +438,11 @@ fn fixture_guide(desktop: &mut Desktop, step: Step) {
 
 fn fixture_meeting(expanded: bool, cx: &mut Context<SetupWindow>) -> LiveMeeting {
     let mut live = meeting_state(expanded);
-    live.answer_text = live
-        .answer
-        .presentation
-        .displayed()
-        .map(|visible| cx.new(|cx| TextField::answer(&visible.text, cx)));
     live.question = expanded.then(|| {
         let input = cx.new(TextField::question);
         let submit = cx.subscribe(&input, |_, _, _: &SubmitQuestion, _| {});
         QuestionComposer {
             input,
-            anchor: gpui::ScrollAnchor::for_handle(live.panel_scroll.clone()),
             _submit: submit,
         }
     });
@@ -491,7 +496,6 @@ pub(super) fn meeting_state(expanded: bool) -> LiveMeeting {
         transcript,
         transcript_selection: None,
         answer,
-        answer_text: None,
         presentation: presentation::Presentation::default(),
         screen_control: screen_context::ScreenControls::default(),
         cloud_audio: super::CloudAudio::Local,
@@ -507,6 +511,7 @@ pub(super) fn meeting_state(expanded: bool) -> LiveMeeting {
         confirm_end: false,
         end_dialog_generation: 0,
         saving: false,
+        view: Default::default(),
     }
 }
 

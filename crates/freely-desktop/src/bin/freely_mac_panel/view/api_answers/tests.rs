@@ -1,3 +1,4 @@
+use super::editor::{fits_label_column, search_label, PAGE_SIZE};
 use super::*;
 use freely_llm::CredentialStoreError;
 
@@ -122,6 +123,92 @@ fn temporary_catalog_failure_keeps_the_replacement_key_until_explicit_reset() {
 }
 
 #[test]
+fn a_key_left_in_keychain_names_no_item_to_delete() {
+    // The previous item can share its Keychain name with the key in use,
+    // and another route may have replaced this one.
+    let mut api = ApiAnswers::new(None);
+    api.warn_about_retired_key();
+    for language in [MeetingLanguage::English, MeetingLanguage::Russian] {
+        let (_, copy) = controls::status_text(&api, language).unwrap();
+        assert!(!copy.contains("Freely”"), "{copy}");
+        assert!(!copy.contains("model"), "{copy}");
+        assert!(!copy.contains("модель"), "{copy}");
+        assert!(
+            copy.contains("Freely no longer uses it")
+                || copy.contains("Freely его больше не использует"),
+            "{copy}"
+        );
+    }
+}
+
+#[test]
+fn an_old_key_is_removed_only_after_the_question_and_only_when_known() {
+    let old = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "old".into());
+    let warned = |old: Option<ApiAnswerSettings>| {
+        let mut api = ApiAnswers::new(None);
+        api.status = Status::RetirementWarning { old, again: false };
+        api
+    };
+    // Another connection's key cannot be named here, so nothing is offered.
+    let mut api = ApiAnswers::new(None);
+    api.warn_about_retired_key();
+    assert!(api.old_key().is_none());
+    api.removing = true;
+    assert!(!api.removing_old_key());
+    api.remove_old_key(api.revision, |_| panic!("no item is known"));
+    assert!(matches!(
+        api.status,
+        Status::RetirementWarning { old: None, .. }
+    ));
+
+    // Without the question, or from a stale one, nothing is deleted.
+    let mut api = warned(Some(old.clone()));
+    api.remove_old_key(api.revision, |_| panic!("not asked"));
+    api.removing = true;
+    api.remove_old_key(api.revision.wrapping_add(1), |_| panic!("stale"));
+    assert!(!api.removing);
+    assert_eq!(api.old_key(), Some(&old));
+
+    // The answered question deletes exactly the previous item.
+    api.removing = true;
+    assert!(api.removing_old_key());
+    let mut removed = None;
+    api.remove_old_key(api.revision, |item| {
+        removed = Some(item.clone());
+        true
+    });
+    assert!(removed.is_some_and(|item| item.same_credential(&old)));
+    assert!(matches!(api.status, Status::OldKeyRemoved));
+    assert!(api.old_key().is_none());
+
+    // A failed retry keeps the warning and the offer, and says so.
+    let mut api = warned(Some(old.clone()));
+    api.removing = true;
+    api.remove_old_key(api.revision, |_| false);
+    assert!(matches!(
+        api.status,
+        Status::RetirementWarning { again: true, .. }
+    ));
+    assert_eq!(api.old_key(), Some(&old));
+    for language in [MeetingLanguage::English, MeetingLanguage::Russian] {
+        let (outcome, copy) = controls::status_text(&api, language).unwrap();
+        assert_eq!(outcome, editor::Outcome::Attention);
+        assert!(
+            copy.contains("Freely doesn't use it") || copy.contains("Freely его не использует")
+        );
+        let body = controls::remove_old_key_body(&api, language);
+        assert!(body.contains("OpenAI"), "{body}");
+        api.status = Status::OldKeyRemoved;
+        let (outcome, _) = controls::status_text(&api, language).unwrap();
+        assert_eq!(outcome, editor::Outcome::Done);
+        api.status = Status::RetirementWarning {
+            old: Some(old.clone()),
+            again: true,
+        };
+    }
+}
+
+#[test]
 fn retained_test_button_cannot_submit_a_different_or_offscreen_api_model() {
     let mut api = ApiAnswers::new(None);
     api.models = vec!["one".into(), "two".into()];
@@ -129,7 +216,7 @@ fn retained_test_button_cannot_submit_a_different_or_offscreen_api_model() {
     assert_eq!(api.reviewed_model(0, 1), Some("two"));
     assert_eq!(api.reviewed_model(0, 0), None);
     assert_eq!(api.reviewed_model(1, 1), None);
-    api.page = 1;
+    api.shelf.find("one");
     assert_eq!(api.reviewed_model(0, 1), None);
 }
 
@@ -219,4 +306,146 @@ fn blank_field_does_not_cross_provider_or_treat_whitespace_as_empty() {
     assert!(matches!(api.draft_for_key(" \t"), Err(Failure::Key)));
     api.provider = ApiAnswerProvider::Anthropic;
     assert!(matches!(api.draft_for_key(""), Err(Failure::Key)));
+}
+
+#[test]
+fn every_catalog_reports_its_page_in_both_languages() {
+    use editor::{page_count, page_label};
+    assert_eq!(page_count(0), 1);
+    assert_eq!(page_count(PAGE_SIZE), 1);
+    assert_eq!(page_count(PAGE_SIZE * 2 + 1), 3);
+    assert_eq!(
+        page_label(1, PAGE_SIZE * 2 + 1, MeetingLanguage::English),
+        "Page 2 of 3"
+    );
+    assert_eq!(
+        page_label(1, PAGE_SIZE * 2 + 1, MeetingLanguage::Russian),
+        "Страница 2 из 3"
+    );
+}
+
+#[test]
+fn an_exact_name_chooses_a_model_that_the_service_does_not_list() {
+    let mut api = ApiAnswers::new(None);
+    api.open = true;
+    api.models = (0..=PAGE_SIZE)
+        .map(|index| format!("model-{index}"))
+        .collect();
+    api.selected = Some(3);
+    let search = api.search(MeetingLanguage::English).unwrap();
+    assert!(search.typed.is_empty() && search.editable);
+    // A chosen model stays chosen for as long as it is in sight.
+    api.find("model");
+    assert_eq!(api.selected, Some(3));
+    assert_eq!(api.unlisted_name(), Some("model"));
+    api.find("model-5");
+    assert_eq!((api.selected, api.unlisted_name()), (Some(5), None));
+    api.find("tuned:mine");
+    assert_eq!(api.selected, None);
+    api.use_typed_name();
+    assert_eq!(api.reviewed_model(0, PAGE_SIZE + 1), Some("tuned:mine"));
+    // Typing on takes it back out of the list.
+    api.find("tuned");
+    assert_eq!(api.typed_model, None);
+    assert_eq!(api.selected, None);
+    // More models than fit on a page have the name in theirs, and the row
+    // that was pressed is still the one that the test takes.
+    api.find("model");
+    api.use_typed_name();
+    assert_eq!(api.reviewed_model(0, PAGE_SIZE + 1), Some("model"));
+    assert_eq!(api.model_in_sight(PAGE_SIZE), None);
+    // A short list has no field, and says nothing about names.
+    api.find("");
+    assert_eq!(api.unlisted_name(), None);
+    api.models.truncate(PAGE_SIZE);
+    assert!(api.search(MeetingLanguage::English).is_none());
+}
+
+#[test]
+fn back_names_the_screen_it_returns_to() {
+    use editor::Origin;
+    assert_eq!(Origin::default(), Origin::Setup);
+    use crate::settings_window::SettingsSection;
+    for (origin, english, russian) in [
+        (Origin::Setup, "Back to setup", "Назад к настройке"),
+        (
+            Origin::MeetingSetup,
+            "Back to meeting setup",
+            "Назад к подготовке встречи",
+        ),
+        (
+            Origin::Settings(SettingsSection::AnswerModels),
+            "Back to Settings",
+            "Назад к настройкам",
+        ),
+        (
+            Origin::Settings(SettingsSection::SoundAndSpeech),
+            "Back to Settings",
+            "Назад к настройкам",
+        ),
+    ] {
+        assert_eq!(origin.back_label(MeetingLanguage::English), english);
+        assert_eq!(origin.back_label(MeetingLanguage::Russian), russian);
+    }
+    // Only an editor that Settings opened returns to a Settings section.
+    assert_eq!(Origin::Setup.settings_section(), None);
+    assert_eq!(Origin::MeetingSetup.settings_section(), None);
+    assert_eq!(
+        Origin::Settings(SettingsSection::SoundAndSpeech).settings_section(),
+        Some(SettingsSection::SoundAndSpeech)
+    );
+    let mut view = crate::preparation::tests::guide_with_local_speech();
+    assert_eq!(Origin::of(&view), Origin::Setup);
+    view.preparation
+        .as_mut()
+        .unwrap()
+        .change_page(crate::view::welcome::SetupPage::Preparation);
+    assert_eq!(Origin::of(&view), Origin::MeetingSetup);
+}
+
+#[test]
+fn disconnect_asks_first_and_a_stale_question_removes_nothing() {
+    let saved = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "exact".into());
+    let mut api = ApiAnswers::new(None);
+    assert!(!api.ask_to_disconnect(api.revision), "nothing to remove");
+    api = ApiAnswers::new(Some(saved));
+    let shown = api.revision;
+    assert!(api.ask_to_disconnect(shown));
+    // A question painted for an older draft cannot confirm the new one.
+    assert!(!api.confirms_disconnect(shown.wrapping_add(1)));
+    assert!(
+        !api.confirms_disconnect(shown),
+        "the question was withdrawn"
+    );
+    assert!(api.ask_to_disconnect(shown));
+    assert!(api.confirms_disconnect(shown));
+    assert!(!api.confirms_disconnect(shown), "one question, one removal");
+}
+
+#[test]
+fn the_key_field_hides_while_a_provider_is_chosen() {
+    let mut api = ApiAnswers::new(None);
+    api.open = true;
+    assert!(api.shows_key_field());
+    api.picking = true;
+    assert!(!api.shows_key_field());
+    api.picking = false;
+    api.status = Status::Loading;
+    assert!(!api.shows_key_field());
+}
+
+#[test]
+fn a_label_too_long_for_its_column_stands_over_the_field() {
+    for (language, short) in [
+        (
+            MeetingLanguage::English,
+            ["Server address", "Speech language"],
+        ),
+        (MeetingLanguage::Russian, ["Адрес сервера", "Язык речи"]),
+    ] {
+        assert!(short.into_iter().all(fits_label_column));
+        assert!(fits_label_column(search_label(false, language)));
+        // It names both things the field is for, so it is never cut.
+        assert!(!fits_label_column(search_label(true, language)));
+    }
 }

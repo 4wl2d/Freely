@@ -33,9 +33,9 @@ impl Meeting {
             return Err(ScreenContextError::Stale);
         }
         let _runtime = runtime.enter();
-        self.revoke_screen(runtime);
+        self.review_screen(runtime);
         let scope = self.screen.select_source(source, crop)?;
-        let intent = self.coordinator.prepare_screen_selection(Some(scope));
+        let intent = self.coordinator.prepare_screen_review(Some(scope));
         if !self.coordinator.commit_screen_intent(intent) {
             self.revoke_screen(runtime);
             return Err(ScreenContextError::Stale);
@@ -158,7 +158,7 @@ impl Meeting {
             Arc::clone(&available),
             Arc::clone(&upload),
         )?;
-        let selection = self.coordinator.prepare_screen_selection(Some(scope));
+        let selection = self.coordinator.prepare_screen_review(Some(scope));
         if !self.coordinator.commit_screen_intent(selection) {
             self.revoke_screen(runtime);
             return Err(ScreenContextError::Stale);
@@ -221,6 +221,16 @@ impl Meeting {
             )
     }
 
+    /// Give up the picture under review and an answer still being written
+    /// from one. Finished answers from approved pictures stay. Turning
+    /// automatic pictures off takes back everything they showed.
+    pub fn review_screen(&self, runtime: &Handle) {
+        let _runtime = runtime.enter();
+        let intent = self.coordinator.prepare_screen_review(None);
+        self.coordinator.commit_screen_intent(intent);
+    }
+
+    /// Withdraw screen context together with everything pictures showed.
     pub fn revoke_screen(&self, runtime: &Handle) {
         let _runtime = runtime.enter();
         self.coordinator.set_screen_mode(ScreenContextMode::Off);

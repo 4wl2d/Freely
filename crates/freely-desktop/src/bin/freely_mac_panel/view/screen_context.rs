@@ -1,19 +1,25 @@
-//! Consent state and bounded preview decoding for screen questions.
-//! Preview editing and layout are isolated in controls.rs.
+//! Consent state and bounded preview decoding for screen questions. Its
+//! pages are in steps.rs, the picture and the choice of a part of it in
+//! picture.rs, and what the meeting says about it in controls.rs.
 mod controls;
+mod picture;
+mod steps;
 #[cfg(test)]
 mod tests;
 
-pub(super) use controls::render;
+use super::{AnswerRequest, PanelView};
+pub(super) use controls::{automatic_note, hidden_note};
+use freely_mac_host::protocol::Route;
 use freely_mac_host::protocol::{
-    AnswerGenerationId, ScreenContextAction, ScreenContextData, ScreenContextFailure,
-    ScreenContextPreview, ScreenContextReply, ScreenContextRequest, ScreenContextRoute,
-    ScreenContextSource, MAX_SCREEN_PREVIEW_PNG_BYTES,
+    AnswerGenerationId, MeetingLanguage, ScreenContextAction, ScreenContextData,
+    ScreenContextFailure, ScreenContextPreview, ScreenContextReply, ScreenContextRequest,
+    ScreenContextRoute, ScreenContextSource, MAX_SCREEN_PREVIEW_PNG_BYTES,
 };
 use gpui::{point, px, App, Image, ImageFormat, RenderImage, ScrollHandle, Window};
 use objc2::AnyThread;
 use objc2_foundation::{NSData, NSDataBase64DecodingOptions, NSString};
 use std::sync::Arc;
+pub(super) use steps::render;
 
 #[derive(Clone, PartialEq)]
 pub enum Action {
@@ -24,13 +30,32 @@ pub enum Action {
     Preview(String),
     ChooseRegion(String),
     CancelRegion(String),
-    PreviewRegion { preview: String, crop: [i32; 4] },
+    /// Leaves the picture for the list, which is read again.
+    ChooseAnother,
+    PreviewRegion {
+        preview: String,
+        crop: [i32; 4],
+    },
     SendOnce(String),
     RetryOnce(String),
     ReviewAutomatic(String),
     CancelAutomaticReview,
     EnableAutomatic(String),
+    /// Opens Privacy & Security at Screen Recording. Handled by the runtime.
+    OpenPrivacySettings,
+    /// Dismisses the notice that Hide turned automatic screen context off.
+    DismissNotice,
     Close,
+}
+
+/// Automatic screen context as the meeting shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutomaticState {
+    On,
+    /// A revoke is on its way. Show progress, not Retry.
+    TurningOff,
+    /// The last revoke failed. Offer Retry.
+    Failed,
 }
 
 #[derive(Default)]
@@ -38,7 +63,10 @@ pub(crate) struct ScreenPicker {
     next_request: u64,
     picker: Option<Picker>,
     automatic: Option<Automatic>,
-    pub(super) scroll: ScrollHandle,
+    scroll: ScrollHandle,
+    /// Hide turned automatic screen context off for this meeting. Shown
+    /// once, until dismissed or the picker opens again.
+    hidden_notice: Option<ScreenContextRoute>,
 }
 
 struct Picker {
@@ -50,11 +78,14 @@ struct Picker {
     region: Option<Region>,
     review_automatic: bool,
     error: Option<ScreenContextFailure>,
+    /// The words that went out with the picture.
+    asked: Option<String>,
 }
 
 struct Automatic {
     route: ScreenContextRoute,
     disabling: Option<u64>,
+    failed: bool,
 }
 
 struct Pending {
@@ -122,6 +153,20 @@ impl Region {
         (!self.dragging && rect[2] >= 8 && rect[3] >= 8).then_some(rect)
     }
 
+    /// Describe the region in words for the editor and VoiceOver.
+    fn describe(&self, language: MeetingLanguage) -> String {
+        let [x, y, width, height] = self.rect();
+        let [display_width, display_height] = self.extent;
+        match language {
+            MeetingLanguage::Russian => format!(
+                "Область {width} × {height} точек: {x} от левого края и {y} от верхнего на дисплее {display_width} × {display_height}"
+            ),
+            _ => format!(
+                "Region {width} × {height} points, {x} from the left and {y} from the top of a {display_width} × {display_height} display"
+            ),
+        }
+    }
+
     fn move_or_resize(&mut self, delta: [i32; 2], resize: bool) -> bool {
         let Some([x, y, width, height]) = self.accepted_crop() else {
             return false;
@@ -161,9 +206,13 @@ impl Picker {
         }
     }
 
+    fn expected(&self) -> Option<&Expected> {
+        self.pending.as_ref().map(|pending| &pending.expected)
+    }
+
     fn sources_available(&self) -> bool {
         !matches!(
-            self.pending.as_ref().map(|pending| &pending.expected),
+            self.expected(),
             Some(Expected::Sources | Expected::Permission | Expected::Sent | Expected::Automatic)
         )
     }
@@ -184,13 +233,71 @@ impl ScreenPicker {
     /// screen access in the meeting helper. The old view cannot receive a
     /// revoke receipt. Retain only the request counter to fence late work.
     pub(crate) fn retire_visibility(&mut self) -> Option<Arc<RenderImage>> {
-        self.automatic = None;
-        self.scroll.set_offset(point(px(0.), px(0.)));
+        if let Some(automatic) = self.automatic.take() {
+            if automatic.disabling.is_none() {
+                self.hidden_notice = Some(automatic.route);
+            }
+        }
+        self.reset_scroll();
         self.picker.take()?.preview.map(|preview| preview.image)
+    }
+
+    fn reset_scroll(&self) {
+        self.scroll.set_offset(point(px(0.), px(0.)));
     }
 
     pub(crate) fn is_open(&self) -> bool {
         self.picker.is_some()
+    }
+
+    pub(crate) fn automatic_state(&self) -> Option<AutomaticState> {
+        let automatic = self.automatic.as_ref()?;
+        Some(match automatic.disabling {
+            None => AutomaticState::On,
+            Some(_) if automatic.failed => AutomaticState::Failed,
+            Some(_) => AutomaticState::TurningOff,
+        })
+    }
+
+    /// Escape and Back step back inside the picker before they close it: from
+    /// a region or the automatic review to the picture, from there to the
+    /// list, then Close and revoke.
+    pub(crate) fn back_action(&self) -> Action {
+        let Some(picker) = &self.picker else {
+            return Action::Close;
+        };
+        match (&picker.preview, &picker.region) {
+            (Some(preview), Some(_)) => Action::CancelRegion(preview.id.clone()),
+            // An approval on its way can only be revoked.
+            _ if matches!(
+                picker.expected(),
+                Some(Expected::Sent | Expected::Automatic)
+            ) =>
+            {
+                Action::Close
+            }
+            _ if picker.review_automatic => Action::CancelAutomaticReview,
+            (Some(_), None) => Action::ChooseAnother,
+            _ if matches!(
+                picker.expected(),
+                Some(Expected::Preview { crop: Some(_), .. })
+            ) =>
+            {
+                Action::ChooseAnother
+            }
+            _ => Action::Close,
+        }
+    }
+
+    /// Whether an approved picture is on its way with a question.
+    pub(crate) fn is_sending(&self) -> bool {
+        let expected = self.picker.as_ref().and_then(Picker::expected);
+        matches!(expected, Some(Expected::Sent))
+    }
+
+    /// The words that went out with the picture. None for a repeated answer.
+    pub(crate) fn asked(&self) -> Option<&str> {
+        self.picker.as_ref()?.asked.as_deref()
     }
 
     pub(crate) fn has_automatic(&self) -> bool {
@@ -231,6 +338,9 @@ impl ScreenPicker {
             self.automatic = None;
             return revoke;
         }
+        if self.hidden_notice.as_ref() != route {
+            self.hidden_notice = None;
+        }
         None
     }
 
@@ -251,12 +361,13 @@ impl ScreenPicker {
         } else {
             (self.automatic.take()?.route, true)
         };
-        self.scroll.set_offset(point(px(0.0), px(0.0)));
+        self.reset_scroll();
         let request_id = self.increment_request();
         if was_automatic {
             self.automatic = Some(Automatic {
                 route: route.clone(),
                 disabling: Some(request_id),
+                failed: false,
             });
         }
         Some(ScreenContextRequest {
@@ -300,8 +411,14 @@ impl ScreenPicker {
         question: Option<String>,
         window: &mut Window,
     ) -> Option<ScreenContextRequest> {
-        if matches!(action, Action::Close) {
-            return self.close(window);
+        match action {
+            Action::Close => return self.close(window),
+            Action::DismissNotice => {
+                self.hidden_notice = None;
+                return None;
+            }
+            Action::OpenPrivacySettings => return None,
+            _ => {}
         }
         let route = route?;
         let retry = match &action {
@@ -316,6 +433,8 @@ impl ScreenPicker {
             _ => None,
         };
         if let Some(retry) = retry.filter(|_| self.picker.is_none()) {
+            self.hidden_notice = None;
+            self.reset_scroll();
             self.picker = Some(Picker {
                 route: route.clone(),
                 retry,
@@ -325,6 +444,7 @@ impl ScreenPicker {
                 region: None,
                 review_automatic: false,
                 error: None,
+                asked: None,
             });
             return self.request(ScreenContextAction::List, Expected::Sources);
         }
@@ -338,6 +458,14 @@ impl ScreenPicker {
                 picker.sources.clear();
                 self.request(ScreenContextAction::List, Expected::Sources)
             }
+            // The list revokes the picture at the host too.
+            Action::ChooseAnother
+                if matches!(picker.expected(), None | Some(Expected::Preview { .. })) =>
+            {
+                picker.clear_preview(window);
+                self.reset_scroll();
+                self.request(ScreenContextAction::List, Expected::Sources)
+            }
             Action::RequestPermission
                 if picker.pending.is_none()
                     && picker.error == Some(ScreenContextFailure::PermissionRequired) =>
@@ -349,7 +477,7 @@ impl ScreenPicker {
                     && picker.sources_available() =>
             {
                 picker.clear_preview(window);
-                self.scroll.set_offset(point(px(0.0), px(0.0)));
+                self.reset_scroll();
                 self.request(
                     ScreenContextAction::Preview {
                         source_id: source_id.clone(),
@@ -396,7 +524,7 @@ impl ScreenPicker {
                     .source
                     .clone();
                 picker.clear_preview(window);
-                self.scroll.set_offset(point(px(0.0), px(0.0)));
+                self.reset_scroll();
                 self.request(
                     ScreenContextAction::Preview {
                         source_id: source.clone(),
@@ -415,7 +543,7 @@ impl ScreenPicker {
                     picker.error = Some(ScreenContextFailure::EmptyQuestion);
                     return None;
                 };
-                picker.clear_preview(window);
+                picker.asked = Some(question.clone());
                 self.request(
                     ScreenContextAction::SendOnce {
                         preview_id,
@@ -426,7 +554,6 @@ impl ScreenPicker {
             }
             Action::RetryOnce(preview_id) if picker.can_send(&preview_id) => {
                 let generation = picker.retry?;
-                picker.clear_preview(window);
                 self.request(
                     ScreenContextAction::RetryOnce {
                         preview_id,
@@ -462,7 +589,6 @@ impl ScreenPicker {
                         .as_ref()
                         .is_some_and(|preview| preview.id == preview_id) =>
             {
-                picker.clear_preview(window);
                 self.request(
                     ScreenContextAction::EnableAutomatic { preview_id },
                     Expected::Automatic,
@@ -499,34 +625,51 @@ impl ScreenPicker {
                 .picker
                 .as_mut()
                 .filter(|picker| picker.route == reply.route)?;
-            if matches!(
-                picker.pending.as_ref().map(|pending| &pending.expected),
-                Some(Expected::Automatic)
-            ) {
+            if matches!(picker.expected(), Some(Expected::Automatic)) {
                 // Host may deliver an invalidation before a buffered enable acknowledgement.
                 // Revoke the route and drop the pending request before that acknowledgement arrives.
                 return self.close(window);
             }
             picker.clear_preview(window);
-            if picker.pending.is_none() {
-                picker.sources.clear();
+            if picker.pending.is_some() {
+                return None;
+            }
+            picker.sources.clear();
+            // The list comes back by itself, together with the reason.
+            let list = (error != ScreenContextFailure::PermissionRequired)
+                .then(|| self.request(ScreenContextAction::List, Expected::Sources))
+                .flatten();
+            if let Some(picker) = &mut self.picker {
                 picker.error = Some(error);
             }
-            return None;
+            return list;
         }
-        if self.automatic.as_ref().is_some_and(|automatic| {
-            automatic.route == reply.route && automatic.disabling == Some(reply.request_id)
-        }) {
-            if matches!(reply.result, Ok(ScreenContextData::Revoked)) {
-                self.automatic = None;
-            }
+        if self.revoke_answered(
+            &reply.route,
+            reply.request_id,
+            matches!(reply.result, Ok(ScreenContextData::Revoked)),
+        ) {
             return None;
         }
         let picker = self.picker.as_mut()?;
         let expected = picker.take_expected(&reply)?;
-        picker.error = None;
+        if !matches!(expected, Expected::Sources) {
+            picker.error = None;
+        }
+        // An approval uses its picture up, whatever becomes of it. Only an
+        // empty question is refused before that.
+        if matches!(expected, Expected::Sent | Expected::Automatic)
+            && !matches!(reply.result, Err(ScreenContextFailure::EmptyQuestion))
+        {
+            picker.clear_preview(window);
+        }
         match (expected, reply.result) {
-            (_, Err(error)) => picker.error = Some(error),
+            (expected, Err(error)) => {
+                if matches!(expected, Expected::Sources) {
+                    picker.sources.clear();
+                }
+                picker.error = Some(error);
+            }
             (Expected::Sources, Ok(ScreenContextData::Sources(sources))) => {
                 if picker.retry.is_some() {
                     // A new list revokes the previous native screen approval.
@@ -559,19 +702,41 @@ impl ScreenPicker {
             }
             (Expected::Sent, Ok(ScreenContextData::Sent)) => {
                 self.picker = None;
-                self.scroll.set_offset(point(px(0.0), px(0.0)));
+                self.reset_scroll();
             }
             (Expected::Automatic, Ok(ScreenContextData::AutomaticEnabled)) => {
                 self.picker = None;
                 self.automatic = Some(Automatic {
                     route: reply.route,
                     disabling: None,
+                    failed: false,
                 });
-                self.scroll.set_offset(point(px(0.0), px(0.0)));
+                self.reset_scroll();
             }
             _ => picker.error = Some(ScreenContextFailure::Stale),
         }
         None
+    }
+
+    /// The answer to turning automatic screen context off. A failure keeps
+    /// it on and offers Retry; success removes it.
+    fn revoke_answered(
+        &mut self,
+        route: &ScreenContextRoute,
+        request_id: u64,
+        revoked: bool,
+    ) -> bool {
+        let Some(automatic) = self.automatic.as_mut().filter(|automatic| {
+            &automatic.route == route && automatic.disabling == Some(request_id)
+        }) else {
+            return false;
+        };
+        if revoked {
+            self.automatic = None;
+        } else {
+            automatic.failed = true;
+        }
+        true
     }
 
     fn edit_region(&mut self, preview_id: &str, edit: impl FnOnce(&mut Region) -> bool) -> bool {
@@ -635,4 +800,39 @@ fn check_png_header(png: &[u8], width: u32, height: u32) -> Result<(), ScreenCon
         return Err(ScreenContextFailure::PreviewTooLarge);
     }
     Ok(())
+}
+
+impl PanelView {
+    /// A question went out with an approved picture, so its answer has a name
+    /// and a refusal brings the words back.
+    pub(crate) fn note_screen_request(&mut self, action: &ScreenContextAction) {
+        let request = match action {
+            ScreenContextAction::SendOnce { question, .. } => {
+                self.page.sent(question.clone(), &self.session);
+                Some(AnswerRequest::Screen(question.trim().to_owned()))
+            }
+            ScreenContextAction::RetryOnce { generation, .. } => {
+                self.answer_request(*generation).cloned()
+            }
+            _ => return,
+        };
+        self.note_answer_request(request);
+    }
+
+    /// The approval was refused or called off before an answer began. The
+    /// words never left the editor.
+    pub(crate) fn note_screen_refusal(&mut self) {
+        self.note_answer_request(None);
+        if self.screen_picker.asked().is_some() {
+            self.page.unsent();
+        }
+    }
+
+    /// Whether the Answer tab shows as selected. The screen context picker
+    /// and the Presentation sheet replace the answer while they are open.
+    pub(crate) fn answer_tab_selected(&self) -> bool {
+        matches!(self.route, Route::Answer)
+            && !self.screen_picker.is_open()
+            && !self.presentation_picker.is_open()
+    }
 }

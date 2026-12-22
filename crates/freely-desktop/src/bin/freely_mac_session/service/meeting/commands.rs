@@ -130,8 +130,16 @@ impl Meeting<'_> {
             SessionCommand::Ask { .. }
             | SessionCommand::QuickAction { .. }
             | SessionCommand::RetryAnswer { .. }
-                if self.power.interrupted() || self.latest.transcription_only => {}
-            SessionCommand::EditAnswer { .. } if self.visuals_blocked() => {}
+                if self.power.interrupted() || self.latest.transcription_only =>
+            {
+                // The panel stops waiting for an answer that never starts.
+                coordinator.refuse_answer_request();
+            }
+            SessionCommand::EditAnswer { edit, .. } if self.visuals_blocked() => {
+                if edit == AnswerEdit::Detailed {
+                    coordinator.refuse_answer_request();
+                }
+            }
             SessionCommand::Ask { question } => coordinator.answer_now(&question, false, false),
             SessionCommand::QuickAction { action } => coordinator.quick_action(match action {
                 MeetingQuickAction::Hint => QuickAction::Hint,
@@ -180,7 +188,7 @@ impl Meeting<'_> {
         export: TranscriptExport,
     ) -> io::Result<ControlFlow<()>> {
         let result = if DESKTOP_RELEASE && !self.ui.hidden_for_display_share() {
-            transcript_export::save(&self.coordinator.slices, &export)
+            transcript_export::save(&self.coordinator.slices, self.started, &export)
         } else {
             Err(TranscriptExportError::Unavailable)
         };

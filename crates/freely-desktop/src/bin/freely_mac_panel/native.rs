@@ -7,32 +7,28 @@ pub(super) mod meeting_context_editor;
 pub(super) mod provider_fields;
 
 use self::api_key_field::ApiKeyField;
-use crate::appearance::{
-    EDITOR_HEIGHT, ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, HEADER_HEIGHT, PANEL_GAP,
-    PANEL_INSET, PROFILE_ROW_HEIGHT, QUESTION_ACTIONS,
-};
+use crate::appearance::{question_actions, EDITOR_HEIGHT, HEADER_HEIGHT, PANEL_GAP, PANEL_INSET};
 use crate::placement::{DragHeader, PanelDrag};
+use crate::view::meeting_context::MeetingNoteField;
 use crate::view::text;
 use crate::Message;
 use anyhow::{bail, ensure, Context as _};
 use freely_desktop::macos_question_input::QuestionInput;
-use freely_mac_host::protocol::MeetingLanguage;
+use freely_mac_host::protocol::{MeetingLanguage, MeetingStartContext};
 use freely_platform_mac::panel::{
     configure_floating_panel, frontmost_app_pid, restore_frontmost_app, show_passive,
 };
 use gpui::Window;
-use input::{FieldRole, LocalMonitor};
+use input::LocalMonitor;
 use meeting_accessibility::MeetingAccessibility;
-use meeting_context_editor::{
-    MeetingContextEditor, INSTRUCTIONS_HEIGHT, INSTRUCTIONS_LABEL_HEIGHT,
-};
+use meeting_context_editor::{InstructionsSlot, MeetingContextEditor};
 use objc2::rc::{Retained, Weak};
 use objc2_app_kit::{
-    NSAccessibility, NSAutoresizingMaskOptions, NSColor, NSFont, NSTextField, NSTextInputClient,
-    NSTextView, NSView, NSWindow, NSWindowAnimationBehavior, NSWindowOrderingMode,
+    NSAccessibility, NSColor, NSFont, NSTextField, NSTextInputClient, NSTextView, NSView, NSWindow,
+    NSWindowAnimationBehavior,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
-use provider_fields::{Field, ProviderFields};
+use provider_fields::{text_of, Field, ModelSearch, ProviderFields, TextWatch};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -42,23 +38,38 @@ const MARGIN: f64 = PANEL_INSET as f64;
 const GAP: f64 = PANEL_GAP as f64;
 const HEADER: f64 = HEADER_HEIGHT as f64;
 const EDITOR_TOP: f64 = MARGIN + HEADER + GAP;
-const ENDPOINT_TOP: f64 = EDITOR_TOP + PROFILE_ROW_HEIGHT as f64 + GAP;
-const SPEECH_KEY_TOP: f64 = ENDPOINT_TOP + ENDPOINT_FIELD_HEIGHT as f64 + GAP;
-const SPEECH_ROUTE_DETAIL_TOP: f64 = SPEECH_KEY_TOP + ENDPOINT_FIELD_HEIGHT as f64 + GAP;
-const SPEECH_PROJECT_TOP: f64 = SPEECH_ROUTE_DETAIL_TOP + ENDPOINT_FIELD_HEIGHT as f64 + GAP;
-const CONTEXT_INSTRUCTIONS_TOP: f64 = ENDPOINT_TOP + INSTRUCTIONS_LABEL_HEIGHT as f64 + GAP;
 const MIN_WIDTH: f64 = 520.0;
 const MIN_EXPANDED_HEIGHT: f64 = 360.0;
 const COMPACT_HEIGHT: f64 = 128.0;
 pub(super) const COMPACT_DRAG_HEIGHT: f32 = 16.0;
 pub(super) const RESIZE_EDGE: f32 = 6.0;
 
+/// The Settings window's field for instructions and profiles. `limit` is what
+/// the field can keep, in UTF-8 bytes. A name has only one line.
 pub(crate) trait InstructionsHost {
-    fn show_meeting_instructions(&self, instructions: &str, label: &str);
+    fn show_meeting_instructions(
+        &self,
+        instructions: &str,
+        label: &str,
+        limit: usize,
+        one_line: bool,
+    );
     fn hide_meeting_instructions(&self);
     fn meeting_instructions(&self) -> Option<String>;
     fn set_meeting_instructions_editable(&self, editable: bool);
     fn focus_meeting_instructions(&self);
+    /// Focuses the text with all of it selected.
+    fn select_meeting_instructions(&self);
+}
+
+/// The panel's two fields for what a meeting should know.
+pub(crate) trait NotesHost {
+    fn show_notes(&self, notes: &MeetingStartContext, language: MeetingLanguage);
+    fn hide_notes(&self);
+    /// The notes as typed, with any text still being composed.
+    fn notes(&self) -> MeetingStartContext;
+    fn composing_notes(&self) -> bool;
+    fn focus_note(&self, field: MeetingNoteField);
 }
 
 struct PanelInputState {
@@ -84,12 +95,21 @@ pub struct NativePanel {
     local_answer_endpoint: Option<Retained<NSTextField>>,
     api_key: Option<ApiKeyField>,
     speech_model: Option<Retained<NSTextField>>,
+    /// The field for a model's name stands over a long list of models.
+    searching: Cell<bool>,
+    /// The fields tell what is typed, since what is missing is said beside
+    /// the page's next step.
+    _typed: Vec<TextWatch>,
     speech_key: Option<ApiKeyField>,
     speech_route_detail: Option<Retained<NSTextField>>,
     speech_project: Option<Retained<NSTextField>>,
     pub(super) provider_fields: ProviderFields,
-    meeting_context_editor: Option<MeetingContextEditor>,
+    notes: Option<[MeetingContextEditor; 2]>,
     expanded_size: Cell<NSSize>,
+    /// The text scale and the language the question editor is laid out for.
+    layout: Cell<(f64, MeetingLanguage)>,
+    /// The question had the keyboard when a page took its place.
+    question_waits: Cell<bool>,
     input_state: Rc<PanelInputState>,
 }
 
@@ -134,66 +154,51 @@ impl NativePanel {
                 let _ = submit.send(Message::SubmitDraft(owner.get(), Some(question)));
             },
         );
+        let watch = send.clone();
+        question.editor.watch(move |state| {
+            let _ = watch.send(Message::QuestionEditor(state));
+        });
         let text_color = NSColor::labelColor();
         question.editor.setTextColor(Some(&text_color));
         question.editor.setInsertionPointColor(Some(&text_color));
         let accessibility =
             desktop.then(|| MeetingAccessibility::install(&content, view, mtm, send.clone()));
-        let local_answer_endpoint =
-            desktop.then(|| install_text_field(&content, view, mtm, ENDPOINT_TOP));
-        let api_key = desktop.then(|| {
-            ApiKeyField::install(
-                &content,
-                view,
-                mtm,
-                NSPoint::new(MARGIN + ENDPOINT_LABEL_WIDTH as f64, ENDPOINT_TOP),
-                MARGIN,
-                ENDPOINT_FIELD_HEIGHT as f64,
-            )
-        });
-        let speech_model = desktop.then(|| {
-            let field = install_text_field(&content, view, mtm, ENDPOINT_TOP);
-            field.setUsesSingleLineMode(true);
-            field
-        });
-        let speech_key = desktop.then(|| {
-            ApiKeyField::install(
-                &content,
-                view,
-                mtm,
-                NSPoint::new(MARGIN + ENDPOINT_LABEL_WIDTH as f64, SPEECH_KEY_TOP),
-                MARGIN,
-                ENDPOINT_FIELD_HEIGHT as f64,
-            )
-        });
-        let speech_route_detail = desktop.then(|| {
-            let field = install_text_field(&content, view, mtm, SPEECH_ROUTE_DETAIL_TOP);
-            field.setUsesSingleLineMode(true);
-            field
-        });
-        let speech_project = desktop.then(|| {
-            let field = install_text_field(&content, view, mtm, SPEECH_PROJECT_TOP);
-            field.setUsesSingleLineMode(true);
-            field
-        });
-        let provider_fields = ProviderFields::install(
-            &content,
-            view,
-            [
-                speech_model.as_deref(),
-                speech_key.as_ref().map(ApiKeyField::control),
-                speech_route_detail.as_deref(),
-                speech_project.as_deref(),
-            ],
-            mtm,
-        );
-        let meeting_context_editor = desktop.then(|| {
-            MeetingContextEditor::install(
-                &content,
-                view,
-                mtm,
-                NSSize::new(MARGIN, CONTEXT_INSTRUCTIONS_TOP),
-            )
+        let text_field = || desktop.then(|| install_text_field(mtm));
+        let key_field = || desktop.then(|| ApiKeyField::install(mtm));
+        let (local_answer_endpoint, api_key) = (text_field(), key_field());
+        let (speech_model, speech_key) = (text_field(), key_field());
+        let (speech_route_detail, speech_project) = (text_field(), text_field());
+        // In the order of `Field`.
+        let fields = [
+            (speech_model.as_deref(), Field::Model),
+            (speech_key.as_ref().map(ApiKeyField::control), Field::Key),
+            (speech_route_detail.as_deref(), Field::Route),
+            (speech_project.as_deref(), Field::Project),
+            (local_answer_endpoint.as_deref(), Field::LocalEndpoint),
+            (api_key.as_ref().map(ApiKeyField::control), Field::ApiKey),
+        ];
+        let typed = fields
+            .into_iter()
+            .filter_map(|(field, row)| Some(TextWatch::start(row, field?, send.clone())))
+            .collect();
+        let provider_fields =
+            ProviderFields::install(&content, view, fields.map(|(field, _)| field), mtm);
+        let notes = desktop.then(|| {
+            let install = |field: MeetingNoteField| {
+                let send = send.clone();
+                let editor = MeetingContextEditor::install(&content, view, mtm, move || {
+                    let _ = send.send(Message::ContextText);
+                });
+                editor
+                    .text
+                    .setAccessibilityIdentifier(Some(&NSString::from_str(field.identifier())));
+                editor
+            };
+            // Each one goes in right over the page, under those before it,
+            // and VoiceOver reads them from the bottom up.
+            let [notes, facts] = MeetingNoteField::ALL;
+            let facts = install(facts);
+            [install(notes), facts]
         });
 
         let input_state = Rc::new(PanelInputState {
@@ -213,27 +218,9 @@ impl NativePanel {
         let local_monitor = LocalMonitor::install(
             &window,
             view,
-            [
-                (local_answer_endpoint.as_deref(), FieldRole::LocalEndpoint),
-                (
-                    api_key.as_ref().map(ApiKeyField::control),
-                    FieldRole::ApiKey,
-                ),
-                (speech_model.as_deref(), FieldRole::Provider(Field::Model)),
-                (
-                    speech_key.as_ref().map(ApiKeyField::control),
-                    FieldRole::Provider(Field::Key),
-                ),
-                (
-                    speech_route_detail.as_deref(),
-                    FieldRole::Provider(Field::Route),
-                ),
-                (
-                    speech_project.as_deref(),
-                    FieldRole::Provider(Field::Project),
-                ),
-            ],
-            meeting_context_editor.as_ref(),
+            fields,
+            provider_fields.clone(),
+            notes.as_ref(),
             mtm,
             input_state.clone(),
             send,
@@ -248,12 +235,16 @@ impl NativePanel {
             local_answer_endpoint,
             api_key,
             speech_model,
+            searching: Cell::new(false),
+            _typed: typed,
             speech_key,
             speech_route_detail,
             speech_project,
             provider_fields,
-            meeting_context_editor,
+            notes,
             expanded_size,
+            layout: Cell::new((1.0, MeetingLanguage::English)),
+            question_waits: Cell::new(false),
             input_state,
             _local_monitor: local_monitor,
         })
@@ -265,56 +256,46 @@ impl NativePanel {
         Ok(())
     }
 
-    pub(super) fn set_text_scale(&self, scale: f64) {
-        let Some(content) = self.window.contentView() else {
+    /// Puts the question editor beside its button. AppKit keeps the distance
+    /// to the panel's edges when the panel changes its size.
+    fn place_question(&self) {
+        let (scale, language) = self.layout.get();
+        let (Some(content), Some(scroll)) = (
+            self.window.contentView(),
+            self.question.editor.enclosingScrollView(),
+        ) else {
             return;
         };
-        let bounds = content.bounds();
-        let editor_top = MARGIN + HEADER * scale + GAP;
+        let mut editor = content.bounds();
+        editor.size.width -= f64::from(question_actions(language, scale as f32)) * scale;
+        let top = MARGIN + HEADER * scale + GAP;
+        place_control(&scroll, editor, MARGIN, top, EDITOR_HEIGHT);
+    }
+
+    pub(super) fn set_text_scale(&self, scale: f64) {
+        self.layout.set((scale, self.layout.get().1));
+        self.place_question();
         let editor_font = NSFont::systemFontOfSize(14.0 * scale);
-        if let Some(scroll) = self.question.editor.enclosingScrollView() {
-            let mut editor = bounds;
-            editor.size.width -= f64::from(QUESTION_ACTIONS) * scale;
-            place_control(&scroll, editor, MARGIN, editor_top, EDITOR_HEIGHT);
-        }
         set_editor_font(&self.question.editor, &editor_font);
+        self.question.editor.fit_line();
 
-        let endpoint_top = editor_top + f64::from(PROFILE_ROW_HEIGHT) * scale + GAP;
-        if let Some(context) = &self.meeting_context_editor {
-            let top = endpoint_top + f64::from(INSTRUCTIONS_LABEL_HEIGHT) * scale + GAP;
-            place_control(
-                &context.scroll,
-                bounds,
-                MARGIN,
-                top,
-                f64::from(INSTRUCTIONS_HEIGHT),
-            );
-            set_editor_font(&context.text, &editor_font);
+        for note in self.notes.iter().flatten() {
+            set_editor_font(&note.text, &editor_font);
         }
 
-        let field_font = NSFont::systemFontOfSize(NSFont::systemFontSize() * scale);
-        let field_height = f64::from(ENDPOINT_FIELD_HEIGHT) * scale;
-        let left = MARGIN + f64::from(ENDPOINT_LABEL_WIDTH) * scale;
+        // The rows around these fields say where they are.
         for field in [
+            self.speech_model.as_deref(),
+            self.speech_key.as_ref().map(ApiKeyField::control),
+            self.speech_route_detail.as_deref(),
+            self.speech_project.as_deref(),
             self.local_answer_endpoint.as_deref(),
             self.api_key.as_ref().map(ApiKeyField::control),
         ]
         .into_iter()
         .flatten()
         {
-            place_control(field, bounds, left, endpoint_top, field_height);
-            field.setFont(Some(&field_font));
-        }
-        for field in [
-            self.speech_model.as_deref(),
-            self.speech_key.as_ref().map(ApiKeyField::control),
-            self.speech_route_detail.as_deref(),
-            self.speech_project.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            field.setFont(Some(&field_font));
+            field.setFont(Some(&editor_font));
         }
     }
 
@@ -327,13 +308,6 @@ impl NativePanel {
         if self.question_session.get() != session {
             self.question
                 .editor
-                .setAccessibilityPlaceholderValue(Some(&NSString::from_str(text(
-                    language,
-                    "Ask a question…",
-                    "Задайте вопрос…",
-                ))));
-            self.question
-                .editor
                 .setAccessibilityLabel(Some(&NSString::from_str(text(
                     language,
                     "Question draft",
@@ -341,6 +315,11 @@ impl NativePanel {
                 ))));
         }
         self.question_session.set(session);
+        let (scale, laid_out) = self.layout.get();
+        if laid_out != language {
+            self.layout.set((scale, language));
+            self.place_question();
+        }
         if self
             .input_state
             .transcription_only
@@ -349,6 +328,16 @@ impl NativePanel {
             && transcription_only
         {
             self.set_editor_visible(false);
+        }
+    }
+
+    /// What the empty question editor says, and its short form for a narrow
+    /// one.
+    pub(super) fn set_question_prompt(&self, [whole, short]: &[String; 2]) {
+        let editor = &self.question.editor;
+        let shown = editor.accessibilityPlaceholderValue();
+        if shown.is_none_or(|shown| shown.to_string() != *whole) {
+            editor.set_prompt(whole, short);
         }
     }
 
@@ -361,6 +350,29 @@ impl NativePanel {
                 self.window.makeKeyWindow();
                 self.window.makeFirstResponder(Some(&view));
             }
+        }
+    }
+
+    /// A native text of the panel is being written in.
+    pub(super) fn field_has_keyboard(&self) -> bool {
+        self.window
+            .firstResponder()
+            .is_some_and(|responder| responder.downcast::<NSTextView>().is_ok())
+    }
+
+    /// AppKit leaves the keyboard with the window when the native field that
+    /// had it goes with its page. The drawn page takes it back.
+    pub(super) fn return_keyboard_to_page(&self) {
+        if self.input_state.actions.get() || !self.window.isKeyWindow() {
+            return;
+        }
+        let held = self.window.firstResponder().is_some_and(|responder| {
+            responder
+                .downcast::<NSView>()
+                .is_ok_and(|view| !view.isHiddenOrHasHiddenAncestor())
+        });
+        if let Some(view) = self.gpui_view.load().filter(|_| !held) {
+            self.window.makeFirstResponder(Some(&view));
         }
     }
 
@@ -448,12 +460,7 @@ impl NativePanel {
     }
 
     pub(super) fn begin_actions(&self) -> bool {
-        let question: &objc2_app_kit::NSResponder = &self.question.editor;
-        let restore = self
-            .window
-            .firstResponder()
-            .as_deref()
-            .is_some_and(|responder| std::ptr::eq(responder, question));
+        let restore = self.question_has_keyboard();
         self.window.makeKeyWindow();
         self.input_state.actions.set(true);
         self.window.makeFirstResponder(None);
@@ -477,7 +484,51 @@ impl NativePanel {
         let visible = visible && !self.input_state.transcription_only.get();
         self.input_state.editor_visible.set(visible);
         if let Some(scroll) = self.question.editor.enclosingScrollView() {
-            scroll.setHidden(!visible);
+            self.keep_keyboard(|| scroll.setHidden(!visible));
+        }
+    }
+
+    /// Hides the question while a page stands in the place of the meeting.
+    pub(super) fn cover_question(&self) {
+        self.question_waits.set(self.question_has_keyboard());
+        self.set_editor_visible(false);
+    }
+
+    /// Shows the question again, with the keyboard if it was typed in when
+    /// the page came.
+    pub(super) fn uncover_question(&self) {
+        self.set_editor_visible(true);
+        if self.question_waits.take() && self.input_state.editor_visible.get() {
+            self.window.makeFirstResponder(Some(&self.question.editor));
+        }
+    }
+
+    fn question_has_keyboard(&self) -> bool {
+        let question: &objc2_app_kit::NSResponder = &self.question.editor;
+        self.window
+            .firstResponder()
+            .as_deref()
+            .is_some_and(|responder| std::ptr::eq(responder, question))
+    }
+
+    /// Whether a native text input that can be seen has the keyboard. Every
+    /// one of them is a text view, also the editor inside a text field.
+    fn input_has_keyboard(&self) -> bool {
+        self.window
+            .firstResponder()
+            .and_then(|responder| responder.downcast::<NSTextView>().ok())
+            .is_some_and(|input| input.window().is_some() && !input.isHiddenOrHasHiddenAncestor())
+    }
+
+    /// Runs `change`. If that takes the input away that had the keyboard,
+    /// the page gets it, so Tab, Return and the shortcuts go on working.
+    fn keep_keyboard(&self, change: impl FnOnce()) {
+        let typing = self.input_has_keyboard();
+        change();
+        if typing && !self.input_has_keyboard() {
+            if let Some(view) = self.gpui_view.load() {
+                self.window.makeFirstResponder(Some(&view));
+            }
         }
     }
 
@@ -496,16 +547,6 @@ impl NativePanel {
         let mut frame = self.window.frame();
         let top = frame.origin.y + frame.size.height;
         let min_height = if compact {
-            let question: &objc2_app_kit::NSResponder = &self.question.editor;
-            if self.window.isKeyWindow()
-                && self
-                    .window
-                    .firstResponder()
-                    .as_deref()
-                    .is_some_and(|responder| std::ptr::eq(responder, question))
-            {
-                self.window.makeFirstResponder(None);
-            }
             self.set_editor_visible(false);
             self.expanded_size.set(frame.size);
             let scale = f64::from(text_size_percent) / 100.0;
@@ -530,27 +571,27 @@ impl NativePanel {
 
     pub fn show_local_answer_endpoint(&self, visible: bool) {
         if let Some(field) = self.local_answer_endpoint.as_ref() {
-            field.setHidden(!visible);
+            self.appear(Field::LocalEndpoint, field, visible);
+            self.keep_keyboard(|| field.setHidden(!visible));
+        }
+    }
+
+    /// A field that comes into sight belongs to a page that starts at its
+    /// top. One that goes out of sight takes its place with it.
+    fn appear(&self, row: Field, field: &NSTextField, visible: bool) {
+        if !visible {
+            self.provider_fields.hide(row);
+        } else if field.isHidden() {
+            self.provider_fields.to_top();
         }
     }
 
     pub fn local_answer_endpoint(&self) -> String {
-        self.local_answer_endpoint
-            .as_ref()
-            .map(|field| {
-                field.currentEditor().map_or_else(
-                    || field.stringValue().to_string(),
-                    |editor| editor.string().to_string(),
-                )
-            })
-            .unwrap_or_default()
+        text_field_value(self.local_answer_endpoint.as_deref())
     }
 
     pub fn focus_local_answer_endpoint(&self) {
-        if let Some(field) = self.local_answer_endpoint.as_ref() {
-            self.window.makeKeyWindow();
-            self.window.makeFirstResponder(Some(field));
-        }
+        self.focus_field(self.local_answer_endpoint.as_deref(), Field::LocalEndpoint);
     }
 
     pub fn set_local_answer_endpoint(&self, endpoint: &str, language: MeetingLanguage) {
@@ -574,7 +615,8 @@ impl NativePanel {
 
     pub fn show_api_key(&self, visible: bool) {
         if let Some(field) = &self.api_key {
-            field.set_visible(visible);
+            self.appear(Field::ApiKey, field.control(), visible);
+            self.keep_keyboard(|| field.set_visible(visible));
         }
     }
 
@@ -585,13 +627,10 @@ impl NativePanel {
     }
 
     pub fn focus_api_key(&self) {
-        if let Some(field) = &self.api_key {
-            field.focus();
-        }
-    }
-
-    pub fn has_api_key_input(&self) -> bool {
-        self.api_key.as_ref().is_some_and(ApiKeyField::has_input)
+        self.focus_field(
+            self.api_key.as_ref().map(ApiKeyField::control),
+            Field::ApiKey,
+        );
     }
 
     pub fn read_and_clear_api_key(&self) -> String {
@@ -616,12 +655,37 @@ impl NativePanel {
         text_field_value(self.speech_model.as_deref())
     }
 
+    /// Shows the field over a list of models, or takes it away once the list
+    /// is gone. The editors that always have the field are left alone.
+    pub fn show_model_search(&self, search: Option<ModelSearch>) {
+        let Some(field) = &self.speech_model else {
+            return;
+        };
+        match search {
+            Some(search) => {
+                if !self.searching.replace(true) {
+                    set_text_field(field, &search.typed, search.label, search.label);
+                }
+                if field.isHidden() || field.isEditable() != search.editable {
+                    self.keep_keyboard(|| show_text_field(field, true, search.editable));
+                }
+            }
+            None if self.searching.replace(false) => {
+                self.provider_fields.hide(Field::Model);
+                self.keep_keyboard(|| field.setHidden(true));
+                field.abortEditing();
+                field.setStringValue(ns_string!(""));
+            }
+            None => {}
+        }
+    }
+
     pub fn focus_speech_model(&self) {
-        self.focus_speech_field(self.speech_model.as_deref(), Field::Model);
+        self.focus_field(self.speech_model.as_deref(), Field::Model);
     }
 
     pub fn focus_speech_key(&self) {
-        self.focus_speech_field(
+        self.focus_field(
             self.speech_key.as_ref().map(ApiKeyField::control),
             Field::Key,
         );
@@ -646,7 +710,7 @@ impl NativePanel {
 
     pub fn clear_speech_key(&self) {
         if let Some(field) = &self.speech_key {
-            field.set_visible(false);
+            self.keep_keyboard(|| field.set_visible(false));
         }
     }
 
@@ -654,12 +718,14 @@ impl NativePanel {
         if !show_model && !show_key {
             self.provider_fields.reset();
         }
-        if let Some(field) = &self.speech_model {
-            show_text_field(field, show_model, editable);
-        }
-        if let Some(field) = &self.speech_key {
-            field.set_visible(show_key && editable);
-        }
+        self.keep_keyboard(|| {
+            if let Some(field) = &self.speech_model {
+                show_text_field(field, show_model, editable);
+            }
+            if let Some(field) = &self.speech_key {
+                field.set_visible(show_key && editable);
+            }
+        });
     }
 
     pub fn set_speech_route_detail(&self, value: &str, label: &str, placeholder: &str) {
@@ -673,12 +739,12 @@ impl NativePanel {
     }
 
     pub fn focus_speech_route_detail(&self) {
-        self.focus_speech_field(self.speech_route_detail.as_deref(), Field::Route);
+        self.focus_field(self.speech_route_detail.as_deref(), Field::Route);
     }
 
     pub fn show_speech_route_detail(&self, visible: bool, editable: bool) {
         if let Some(field) = &self.speech_route_detail {
-            show_text_field(field, visible, editable);
+            self.keep_keyboard(|| show_text_field(field, visible, editable));
         }
     }
 
@@ -693,16 +759,33 @@ impl NativePanel {
     }
 
     pub fn focus_speech_project(&self) {
-        self.focus_speech_field(self.speech_project.as_deref(), Field::Project);
+        self.focus_field(self.speech_project.as_deref(), Field::Project);
     }
 
     pub fn show_speech_project(&self, visible: bool, editable: bool) {
         if let Some(field) = &self.speech_project {
-            show_text_field(field, visible, editable);
+            self.keep_keyboard(|| show_text_field(field, visible, editable));
         }
     }
 
-    fn focus_speech_field(&self, field: Option<&NSTextField>, row: Field) {
+    /// Empties the shared text fields once their editor is closed. Until then
+    /// a hidden field keeps its text: its page comes back after a question, a
+    /// test or a step to choose something.
+    pub fn forget_speech_text(&self) {
+        for field in [
+            &self.speech_model,
+            &self.speech_route_detail,
+            &self.speech_project,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            field.abortEditing();
+            field.setStringValue(ns_string!(""));
+        }
+    }
+
+    fn focus_field(&self, field: Option<&NSTextField>, row: Field) {
         if field.is_some_and(|field| !field.isHidden() && field.isEditable()) {
             self.window.makeKeyWindow();
             self.provider_fields.focus(row);
@@ -718,13 +801,18 @@ impl NativePanel {
         self.show_speech_fields(false, false, false);
         self.show_speech_route_detail(false, false);
         self.show_speech_project(false, false);
-        self.hide_meeting_instructions();
+        self.forget_speech_text();
+        self.hide_notes();
         self.conceal()
     }
 
     /// Order out without erasing the compact layout or the current edit.
     pub fn conceal(&self) -> anyhow::Result<()> {
         self.cancel_drag();
+        // A key that was typed is never kept where nobody sees it.
+        for key in [&self.api_key, &self.speech_key].into_iter().flatten() {
+            key.clear();
+        }
         let own_pid = std::process::id() as i32;
         let before = frontmost_app_pid();
         let previous = self.input_state.previous_frontmost.get();
@@ -749,41 +837,58 @@ impl NativePanel {
     }
 }
 
-impl InstructionsHost for NativePanel {
-    fn show_meeting_instructions(&self, instructions: &str, label: &str) {
-        if let Some(editor) = &self.meeting_context_editor {
-            editor
-                .text
-                .setTextColor(self.question.editor.textColor().as_deref());
-            editor
-                .text
-                .setInsertionPointColor(Some(&self.question.editor.insertionPointColor()));
-            editor.show(instructions, label);
+impl NotesHost for NativePanel {
+    fn show_notes(&self, notes: &MeetingStartContext, language: MeetingLanguage) {
+        for (field, editor) in self.note_editors() {
+            editor.show(
+                field.content(notes),
+                field.label(language),
+                MeetingStartContext::MAX_FIELD_BYTES,
+                false,
+            );
         }
+        self.focus_note(MeetingNoteField::Notes);
     }
 
-    fn hide_meeting_instructions(&self) {
-        if let Some(editor) = &self.meeting_context_editor {
-            editor.hide();
-        }
+    fn hide_notes(&self) {
+        self.keep_keyboard(|| {
+            for (_, editor) in self.note_editors() {
+                editor.hide();
+            }
+        });
     }
 
-    fn meeting_instructions(&self) -> Option<String> {
-        let editor = self.meeting_context_editor.as_ref()?;
-        (!editor.scroll.isHidden() && !editor.text.hasMarkedText())
-            .then(|| editor.text.string().to_string())
+    fn notes(&self) -> MeetingStartContext {
+        let mut notes = MeetingStartContext::default();
+        for (field, editor) in self.note_editors() {
+            field.replace(&mut notes, editor.text.string().to_string());
+        }
+        notes
     }
 
-    fn set_meeting_instructions_editable(&self, editable: bool) {
-        if let Some(editor) = &self.meeting_context_editor {
-            editor.text.setEditable(editable);
-        }
+    fn composing_notes(&self) -> bool {
+        self.note_editors().any(|(_, editor)| editor.composing())
     }
 
-    fn focus_meeting_instructions(&self) {
-        if let Some(editor) = &self.meeting_context_editor {
-            editor.focus(&self.window);
+    fn focus_note(&self, field: MeetingNoteField) {
+        if let Some((_, editor)) = self.note_editors().find(|(at, _)| *at == field) {
+            editor.focus();
         }
+    }
+}
+
+impl NativePanel {
+    fn note_editors(&self) -> impl Iterator<Item = (MeetingNoteField, &MeetingContextEditor)> {
+        MeetingNoteField::ALL
+            .into_iter()
+            .zip(self.notes.iter().flatten())
+    }
+
+    /// The places of the notes and the facts, for the page that draws them.
+    pub(super) fn note_slots(&self) -> Option<[InstructionsSlot; 2]> {
+        self.notes
+            .as_ref()
+            .map(|notes| notes.each_ref().map(MeetingContextEditor::slot))
     }
 }
 
@@ -795,22 +900,23 @@ fn set_text_field(field: &NSTextField, value: &str, label: &str, placeholder: &s
 }
 
 fn text_field_value(field: Option<&NSTextField>) -> String {
-    field.map_or_else(String::new, |field| {
-        field.currentEditor().map_or_else(
-            || field.stringValue().to_string(),
-            |editor| editor.string().to_string(),
-        )
-    })
+    field.map_or_else(String::new, |field| text_of(field).to_string())
 }
 
 fn show_text_field(field: &NSTextField, visible: bool, editable: bool) {
-    if !visible || !editable {
+    if (!visible || !editable) && field.currentEditor().is_some() {
+        // Ending an edit drops what was typed in it, so that is put back.
+        let typed = text_field_value(Some(field));
         field.abortEditing();
-    }
-    if !visible {
-        field.setStringValue(ns_string!(""));
+        field.setStringValue(&NSString::from_str(&typed));
     }
     field.setEditable(editable);
+    let ink = if editable {
+        NSColor::labelColor()
+    } else {
+        NSColor::secondaryLabelColor()
+    };
+    field.setTextColor(Some(&ink));
     field.setHidden(!visible);
 }
 
@@ -849,28 +955,8 @@ fn set_editor_font(editor: &NSTextView, font: &NSFont) {
     }
 }
 
-fn install_text_field(
-    content: &NSView,
-    gpui_view: &NSView,
-    mtm: MainThreadMarker,
-    top: f64,
-) -> Retained<NSTextField> {
-    let endpoint = NSTextField::textFieldWithString(ns_string!(""), mtm);
-    let bounds = content.bounds();
-    let height = ENDPOINT_FIELD_HEIGHT as f64;
-    let x = MARGIN + ENDPOINT_LABEL_WIDTH as f64;
-    endpoint.setFrame(NSRect::new(
-        NSPoint::new(x, bounds.size.height - top - height),
-        NSSize::new((bounds.size.width - x - MARGIN).max(0.0), height),
-    ));
-    endpoint.setAutoresizingMask(
-        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
-    );
-    endpoint.setHidden(true);
-    content.addSubview_positioned_relativeTo(
-        &endpoint,
-        NSWindowOrderingMode::Above,
-        Some(gpui_view),
-    );
-    endpoint
+fn install_text_field(mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let field = NSTextField::textFieldWithString(ns_string!(""), mtm);
+    field.setHidden(true);
+    field
 }

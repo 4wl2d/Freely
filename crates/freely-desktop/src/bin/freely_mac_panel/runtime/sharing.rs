@@ -3,8 +3,10 @@
 use super::{publish, PanelRuntime};
 use crate::view::presentation::Action as PresentationPickerAction;
 use crate::view::screen_context::Action as ScreenPickerAction;
+use crate::view::MeetingUiAction;
 use freely_mac_host::protocol::{
-    AnswerRetry, PanelEvent, PresentationReply, Route, ScreenContextReply, ScreenContextRequest,
+    AnswerRetry, MeetingAudioSource, PanelEvent, PresentationReply, Route, ScreenContextReply,
+    ScreenContextRequest,
 };
 use gpui::AsyncApp;
 use objc2_app_kit::NSTextInputClient;
@@ -16,6 +18,15 @@ impl PanelRuntime {
         cx: &mut AsyncApp,
         action: ScreenPickerAction,
     ) -> anyhow::Result<()> {
+        if matches!(action, ScreenPickerAction::OpenPrivacySettings) {
+            if self
+                .window
+                .update(cx, |view, _, _| view.screen_picker.is_open())?
+            {
+                open_screen_recording_settings();
+            }
+            return Ok(());
+        }
         let request = self.window.update(cx, |view, window, cx| {
             if let ScreenPickerAction::OpenForRetry(generation) = &action {
                 if !view.can_retry_answer(AnswerRetry::Screen(*generation)) {
@@ -40,9 +51,16 @@ impl PanelRuntime {
                 }
                 _ => None,
             };
+            if view.screen_picker.is_sending() && matches!(action, ScreenPickerAction::Close) {
+                view.note_screen_refusal();
+            }
             let request = view
                 .screen_picker
                 .action(action, route.as_ref(), question, window);
+            if let Some(request) = &request {
+                view.note_screen_request(&request.action);
+            }
+            view.note_answer_seen();
             cx.notify();
             request
         })?;
@@ -55,18 +73,35 @@ impl PanelRuntime {
         cx: &mut AsyncApp,
         reply: ScreenContextReply,
     ) -> anyhow::Result<()> {
+        let mut sent = None;
         let follow_up = self.window.update(cx, |view, window, cx| {
             let route = view.screen_context_route().cloned();
             let was_open = view.screen_picker.is_open();
+            let sending = view.screen_picker.is_sending();
+            let asked = view.screen_picker.asked().map(str::to_owned);
             let request = view
                 .screen_picker
                 .received(reply, route.as_ref(), window, cx);
             if was_open && !view.screen_picker.is_open() {
                 view.reset_scroll();
+                if sending {
+                    view.show_requested_answer();
+                    sent = asked;
+                }
+                view.note_answer_seen();
+            } else if sending && !view.screen_picker.is_sending() {
+                view.note_screen_refusal();
             }
             cx.notify();
             request
         })?;
+        // The field is free for the next question once this one is on its
+        // way. New words in it stay.
+        let editor = &self.panel.question.editor;
+        if sent.is_some_and(|asked| !editor.hasMarkedText() && editor.string().to_string() == asked)
+        {
+            self.panel.question.clear();
+        }
         publish_screen_request(follow_up)?;
         Ok(())
     }
@@ -76,6 +111,15 @@ impl PanelRuntime {
         cx: &mut AsyncApp,
         action: PresentationPickerAction,
     ) -> anyhow::Result<()> {
+        if matches!(action, PresentationPickerAction::OpenPrivacySettings) {
+            if self
+                .window
+                .read_with(cx, |view, _| view.presentation_picker.is_open())?
+            {
+                open_screen_recording_settings();
+            }
+            return Ok(());
+        }
         let (revoke, request) = self.window.update(cx, |view, window, cx| {
             let status = view.presentation_status().cloned();
             let revoke = if matches!(&action, PresentationPickerAction::Open)
@@ -89,9 +133,15 @@ impl PanelRuntime {
                 None
             };
             let visible_answer = view.presentation_answer_id().map(str::to_owned);
+            let was_open = view.presentation_picker.is_open();
             let request =
                 view.presentation_picker
                     .action(action, status.as_ref(), visible_answer.as_deref());
+            if was_open && !view.presentation_picker.is_open() {
+                // Its page scrolls where the answer does.
+                view.reset_scroll();
+            }
+            view.note_answer_seen();
             cx.notify();
             (revoke, request)
         })?;
@@ -110,6 +160,7 @@ impl PanelRuntime {
         let follow_up = self.window.update(cx, |view, _, cx| {
             let status = view.presentation_status().cloned();
             let request = view.presentation_picker.received(reply, status.as_ref());
+            view.note_answer_seen();
             cx.notify();
             request
         })?;
@@ -118,6 +169,14 @@ impl PanelRuntime {
         }
         Ok(())
     }
+}
+
+/// Privacy & Security at Screen & System Audio Recording, where the user
+/// turns on Freely after a denial.
+fn open_screen_recording_settings() {
+    super::open_url(MeetingUiAction::privacy_url(
+        MeetingAudioSource::SystemAudio,
+    ));
 }
 
 pub(super) fn publish_screen_request(request: Option<ScreenContextRequest>) -> io::Result<()> {

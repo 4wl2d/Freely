@@ -7,7 +7,9 @@ mod events;
 mod replies;
 
 use super::child::Shutdown;
-use super::settings::{desktop_shortcuts, last_panel_placement, meeting_preparation};
+use super::settings::{
+    desktop_shortcuts, last_panel_placement, meeting_preparation, system_audio_reset,
+};
 use super::{Event, Helper, Host, Role, HIDE_TIMEOUT};
 use crate::host::child::Delivery;
 use freely_mac_host::local::{PanelExit, DESKTOP_RELEASE};
@@ -371,6 +373,7 @@ impl Host {
             probe_passive: false,
             meeting_context: desktop.then(|| MeetingContextSettings::from_preferences(preferences)),
             preparation: desktop.then(|| meeting_preparation(&settings)),
+            system_audio_reset: desktop && system_audio_reset(&settings),
             answer_language: desktop.then_some(settings.preferences.ai.answer_language),
             local_answer: settings.local_answer,
             api_answer: settings.api_answer,

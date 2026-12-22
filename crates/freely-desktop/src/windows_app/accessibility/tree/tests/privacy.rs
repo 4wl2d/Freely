@@ -9,6 +9,7 @@ fn button(choice: Choice) -> Vec<(Option<Choice>, Sample)> {
             bounds: Rect::new(1., 1., 100., 30.),
             label: "Control".into(),
             value: None,
+            state: State::default(),
         },
     )]
 }

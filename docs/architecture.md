@@ -125,7 +125,10 @@ flowchart LR
    space for the completion and any approved image. A request carries the
    selected evidence's identity. [Stream handling](../crates/freely-app/src/generation/stream.rs)
    rechecks it against corrections and cancellation before publishing text.
-   The UI can freeze an answer while its replacement streams separately.
+   More speech does not disturb a request. When its words are corrected
+   before the answer is done, the request starts again once on the final
+   words. If they change again, it ends with the reason and can be retried.
+   The UI can pin an answer while its replacement streams separately.
 
 ### A slow local decoder
 

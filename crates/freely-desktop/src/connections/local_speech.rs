@@ -120,7 +120,7 @@ impl ResolvedLocalSpeech {
         let directory = installer.installation_path();
         anyhow::ensure!(
             model.manifest().files.iter().all(|file| directory.join(&file.path).is_file()),
-            "Install the selected Whisper model {} in Speech settings before starting a local session.",
+            "Install the selected Whisper model {} in the transcription settings before starting a local session.",
             model.manifest().id
         );
         freely_platform_mac::MacSpeechProcessEngine::new_whisper(
@@ -130,7 +130,7 @@ impl ResolvedLocalSpeech {
             speech_language,
         )
         .context(
-            "Choose a supported language or automatic detection for Whisper in Speech settings.",
+            "Choose a supported language or automatic detection for Whisper in the transcription settings.",
         )
     }
 }

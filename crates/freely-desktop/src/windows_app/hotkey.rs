@@ -278,7 +278,7 @@ impl SetupWindow {
                     live.has_answers
                         && !live.confirm_end
                         && !live.saving
-                        && !live.screen_control.blocks_questions()
+                        && !live.screen_blocks()
                         && !live
                             .question
                             .as_ref()
@@ -336,10 +336,7 @@ impl SetupWindow {
         let Some(desktop) = self.desktop.as_mut().filter(|desktop| {
             !desktop.stopping
                 && desktop.meeting.as_ref().is_none_or(|live| {
-                    live.has_answers
-                        && !live.confirm_end
-                        && !live.saving
-                        && !live.screen_control.blocks_questions()
+                    live.has_answers && !live.confirm_end && !live.saving && !live.screen_blocks()
                 })
         }) else {
             return;

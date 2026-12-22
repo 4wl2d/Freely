@@ -13,6 +13,7 @@ use objc2_core_audio::{
     kAudioObjectSystemObject, AudioObjectGetPropertyData, AudioObjectID,
     AudioObjectPropertyAddress,
 };
+use objc2_foundation::NSString;
 use std::mem::size_of;
 use std::ptr::NonNull;
 
@@ -60,6 +61,18 @@ pub fn list_audio_applications() -> Vec<AudioApplication> {
     })
 }
 
+/// The name of an installed app, running or not.
+pub fn application_name(bundle_id: &str) -> Option<String> {
+    autoreleasepool(|_| {
+        let file = NSWorkspace::sharedWorkspace()
+            .URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))?
+            .lastPathComponent()?
+            .to_string();
+        let name = file.strip_suffix(".app").unwrap_or(&file);
+        (!name.is_empty()).then(|| name.to_owned())
+    })
+}
+
 pub fn microphone_authorization_status() -> AVAuthorizationStatus {
     // This query never starts the device or presents a permission prompt.
     unsafe {
@@ -104,6 +117,15 @@ pub fn list_microphones() -> Vec<MicrophoneDevice> {
             name: read_device_name(device).unwrap_or_default(),
         })
         .collect()
+}
+
+/// The input macOS uses by default, with the name people know it by.
+pub fn default_microphone() -> Option<MicrophoneDevice> {
+    let device = default_input_device_id()?;
+    Some(MicrophoneDevice {
+        id: read_device_uid(device).unwrap_or_default(),
+        name: read_device_name(device).unwrap_or_default(),
+    })
 }
 
 pub fn default_input_device_id() -> Option<AudioObjectID> {

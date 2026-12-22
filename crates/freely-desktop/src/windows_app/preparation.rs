@@ -1,17 +1,138 @@
-//! Local speech model selection and background readiness checks.
+//! The pages behind the rows of Prepare, local speech model selection and
+//! background readiness checks.
 use super::{
     session::{prepare_models, LocalModelPreparation},
-    ModelState, SetupWindow, UpdateCheck,
+    Desktop, ModelState, SetupWindow, SourceChooser, UpdateCheck,
 };
 use freely_desktop::updates;
-use freely_storage::{DesktopLocalSpeechModel, DesktopSettings};
+use freely_storage::{DesktopLocalSpeechModel, DesktopSettings, InterfaceLanguage};
 use freely_stt::ModelInstallError;
 use gpui::{Context, Window};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// A decision behind a row of Prepare. Its page takes the window until Done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Part {
+    Audio,
+    Transcription,
+    Answers,
+    Notes,
+}
+
+impl Part {
+    /// The words of its row.
+    pub(super) fn title(self, russian: bool) -> &'static str {
+        match (self, russian) {
+            (Self::Audio, false) => "Audio",
+            (Self::Audio, true) => "Звук",
+            (Self::Transcription, false) => "Transcription",
+            (Self::Transcription, true) => "Расшифровка",
+            (Self::Answers, false) => "AI answers",
+            (Self::Answers, true) => "Ответы ИИ",
+            (Self::Notes, false) => "Meeting notes",
+            (Self::Notes, true) => "Заметки встречи",
+        }
+    }
+}
+
+impl Desktop {
+    /// The chosen local model is on its way, and nobody stopped it.
+    pub(super) fn model_arriving(&self) -> bool {
+        let model = &self.local_model;
+        self.settings.cloud_speech.is_none()
+            && model.selection == self.settings.local_speech
+            && matches!(model.state, ModelState::Downloading)
+            && model
+                .cancel
+                .as_ref()
+                .is_some_and(|cancel| !cancel.load(Ordering::Acquire))
+    }
+
+    /// Nothing is left to do about transcription. A download goes on by
+    /// itself, so it never holds the setup up: only Start waits for it.
+    pub(super) fn speech_settled(&self) -> bool {
+        self.speech_ready() || self.model_arriving()
+    }
+
+    /// Another model would stop the download of the chosen one. The files
+    /// that arrived stay, but only the answer to the question stops it, never
+    /// a second press of the same row.
+    fn asks_before_switching(&mut self, other: &DesktopLocalSpeechModel, answered: bool) -> bool {
+        let asks = self.model_arriving() && !answered;
+        if asks {
+            self.local_model.waiting = Some(other.clone());
+        }
+        asks
+    }
+}
+
 impl SetupWindow {
+    /// Opens the page behind a row of Prepare.
+    pub(super) fn open_part(&mut self, part: Part, cx: &mut Context<Self>) {
+        if self.display_ui_hidden()
+            || self
+                .desktop
+                .as_ref()
+                .is_none_or(|desktop| !desktop.is_idle() || desktop.guide().is_some())
+        {
+            return;
+        }
+        self.show_part(Some(part), cx);
+        if part == Part::Notes {
+            self.open_meeting_context_draft(cx);
+            if let Some(draft) = &self.meeting_context_draft {
+                draft.focus(cx);
+            }
+        }
+    }
+
+    /// Goes back to the rows. Their choices are saved already.
+    pub(super) fn close_part(&mut self, cx: &mut Context<Self>) {
+        if self.prepare_part.is_some() && !self.display_ui_hidden() {
+            self.show_part(None, cx);
+        }
+    }
+
+    /// Lists that were open on the page it leaves do not stay open.
+    fn show_part(&mut self, part: Option<Part>, cx: &mut Context<Self>) {
+        self.prepare_part = part;
+        self.local_model_options_open = false;
+        if let Some(desktop) = self.desktop.as_mut() {
+            desktop.more_connections = Default::default();
+            desktop.chooser = None;
+            desktop.local_model.waiting = None;
+        }
+        cx.notify();
+    }
+
+    /// Whether the text of this meeting's notes is entered, so a start takes
+    /// what the person sees.
+    pub(super) fn notes_committed(&self, cx: &Context<Self>) -> bool {
+        self.meeting_context_draft
+            .as_ref()
+            .is_none_or(|draft| draft.snapshot(cx).is_some())
+    }
+
+    /// Whether Start meeting would start one now.
+    pub(super) fn ready_to_start(&self, cx: &Context<Self>) -> bool {
+        self.desktop
+            .as_ref()
+            .is_some_and(|desktop| desktop.can_start(self.transcription_only))
+            && self.notes_committed(cx)
+    }
+
+    /// Puts the failure on screen away.
+    pub(super) fn dismiss_failure(&mut self, cx: &mut Context<Self>) {
+        if let Some(desktop) = self.desktop.as_mut() {
+            if desktop.error.take().is_some() {
+                desktop.start_error = None;
+                cx.notify();
+            }
+        }
+    }
+
     pub(super) fn check_updates(&mut self, cx: &mut Context<Self>) {
         let Some(desktop) = self.desktop.as_mut().filter(|desktop| {
             desktop.is_idle() && !matches!(desktop.update_check, UpdateCheck::Checking)
@@ -41,6 +162,15 @@ impl SetupWindow {
         selection: DesktopLocalSpeechModel,
         cx: &mut Context<Self>,
     ) {
+        self.use_local_model(selection, false, cx);
+    }
+
+    fn use_local_model(
+        &mut self,
+        selection: DesktopLocalSpeechModel,
+        may_stop_download: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.display_ui_hidden()
             || self.pending_plan_start.is_some()
             || self.speech_consent.is_some()
@@ -58,11 +188,25 @@ impl SetupWindow {
             return;
         }
         if desktop.settings.local_speech != selection {
+            if desktop.asks_before_switching(&selection, may_stop_download) {
+                cx.notify();
+                return;
+            }
             let chosen = LocalModelPreparation::new(selection.clone(), &desktop.model_root);
             // The catalog only exposes linked, bundled variants. Recheck at the action
             // boundary before replacing the saved selection.
             if chosen.installation.is_none() {
-                desktop.error = Some("The selected local speech model is unavailable.".into());
+                desktop.error = Some(
+                    match desktop.settings.interface_language {
+                        InterfaceLanguage::English => {
+                            "This speech model is not included in this version of Freely. Choose another model."
+                        }
+                        InterfaceLanguage::Russian => {
+                            "Эта модель речи не входит в эту версию Freely. Выберите другую модель."
+                        }
+                    }
+                    .into(),
+                );
                 cx.notify();
                 return;
             }
@@ -74,7 +218,10 @@ impl SetupWindow {
             }
             desktop.local_model = chosen;
         }
-        self.local_model_options_open = false;
+        desktop.local_model.waiting = None;
+        if self.settings_window.is_some() {
+            self.local_model_options_open = false;
+        }
         desktop.error = None;
         if desktop
             .local_model
@@ -86,11 +233,39 @@ impl SetupWindow {
         self.prepare_model(false, cx);
     }
 
+    /// The answer that the download may stop for the other model.
+    pub(super) fn switch_model(&mut self, cx: &mut Context<Self>) {
+        let waiting = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.local_model.waiting.clone());
+        if let Some(model) = waiting {
+            self.use_local_model(model, true, cx);
+        }
+    }
+
+    pub(super) fn keep_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(desktop) = self.desktop.as_mut() {
+            desktop.local_model.waiting = None;
+        }
+        cx.notify();
+    }
+
+    /// Opens or closes the choice of another model. On the Transcription
+    /// page of Prepare the models are listed already, and this shows every
+    /// variant of them.
     pub(super) fn toggle_local_model_options(&mut self, cx: &mut Context<Self>) {
         if self.display_ui_hidden() {
             return;
         }
+        if self.prepare_part.is_some() {
+            return self.toggle_chooser(SourceChooser::Models, cx);
+        }
         self.local_model_options_open = !self.local_model_options_open;
+        if let Some(desktop) = self.desktop.as_mut() {
+            desktop.chooser = None;
+            desktop.local_model.waiting = None;
+        }
         cx.notify();
     }
 
@@ -154,6 +329,7 @@ impl SetupWindow {
                         return;
                     }
                     model.cancel = None;
+                    model.waiting = None;
                     if model.selection != desktop.settings.local_speech {
                         return;
                     }
@@ -198,7 +374,6 @@ impl SetupWindow {
                 .edit_settings(edit)
                 .err()
                 .map(|error| error.to_string());
-            desktop.chooser = None;
             cx.notify();
         }
     }
@@ -216,5 +391,44 @@ impl SetupWindow {
             self.transcription_only = !self.transcription_only;
             cx.notify();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_download_never_holds_the_setup_up_until_it_is_cancelled() {
+        let root = tempfile::tempdir().unwrap();
+        let mut desktop = Desktop::load(
+            root.path().to_owned(),
+            tokio::runtime::Handle::current(),
+            Default::default(),
+        )
+        .unwrap();
+        assert!(!desktop.speech_settled());
+        let cancel = Arc::<AtomicBool>::default();
+        desktop.local_model.state = ModelState::Downloading;
+        desktop.local_model.cancel = Some(cancel.clone());
+        assert!(desktop.speech_settled());
+        // Only a meeting has to wait for it.
+        assert!(!desktop.speech_ready());
+        cancel.store(true, Ordering::Release);
+        assert!(!desktop.speech_settled());
+        // Pressing another model twice is not the answer that stops it.
+        let other = DesktopLocalSpeechModel::Whisper {
+            model_id: "whisper-base-q5_1".into(),
+        };
+        assert!(!desktop.asks_before_switching(&other, false));
+        cancel.store(false, Ordering::Release);
+        for _ in 0..2 {
+            assert!(desktop.asks_before_switching(&other, false));
+            assert!(desktop.local_model.waiting.as_ref() == Some(&other));
+        }
+        assert!(!desktop.asks_before_switching(&other, true));
+        // The files of another model settle nothing.
+        desktop.settings.local_speech = other;
+        assert!(!desktop.speech_settled());
     }
 }

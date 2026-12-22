@@ -1,14 +1,18 @@
-use super::accessibility::{Frame, Target};
+use super::accessibility::{invoke_setup, Frame, Target};
 use super::session::diagnostics::OwnedRecording;
-use super::settings_window::Section;
+use super::settings_window::{parts, rows, Section};
 use super::view::Style;
 use super::SetupWindow;
 use freely_app::SessionStatusSlice;
 use freely_core::{SessionPhase, SourceStatus};
 use freely_desktop::export_file::publish_new_file;
+use freely_desktop::icons::Icon;
+use freely_desktop::kit::{self, Role};
+use freely_desktop::page::stack;
+use freely_desktop::theme::{space, text, Tone};
 use freely_diag::{DiagnosticReport, DiagnosticValue, FREELY_LOG};
 use freely_storage::{export_destination_is_managed, DesktopSettingsStore};
-use gpui::{div, prelude::*, Context, Div, FontWeight, Window};
+use gpui::{div, prelude::*, px, Context, Div, Window};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
@@ -206,6 +210,12 @@ struct WindowsDiagnosticReport {
     owned_meeting_recording: Option<OwnedRecording>,
 }
 
+/// Freely never writes over a file, also when Windows asked about it.
+pub(super) const NAME_TAKEN: (&str, &str) = (
+    "A file with this name is already there. Choose a new name.",
+    "Файл с таким именем уже есть. Выберите новое имя.",
+);
+
 fn publish_report(path: &Path, bytes: &[u8]) -> Result<(), ExportFailure> {
     publish_new_file(path, bytes).map_err(|error| match error.kind() {
         io::ErrorKind::AlreadyExists => ExportFailure::DestinationExists,
@@ -213,6 +223,125 @@ fn publish_report(path: &Path, bytes: &[u8]) -> Result<(), ExportFailure> {
     })
 }
 
+/// What the report holds and leaves out. `DiagnosticReport::new`,
+/// `report_state` and the recording of the meeting's own process fill it.
+fn contents(style: Style) -> ([&'static str; 3], [&'static str; 3]) {
+    (
+        [
+            style.t(
+                "Freely's version, the processor type and count, and memory use.",
+                "Версия Freely, тип и число процессоров, расход памяти.",
+            ),
+            style.t(
+                "What each part of Freely was doing, with counts and timings.",
+                "Что делала каждая часть Freely, со счётчиками и замерами времени.",
+            ),
+            style.t(
+                "Kinds of errors, linked by random numbers instead of names.",
+                "Виды ошибок, связанные случайными номерами вместо названий.",
+            ),
+        ],
+        [
+            style.t(
+                "Audio, transcripts, answers, screenshots or anything you typed.",
+                "Звук, транскрипты, ответы, снимки экрана и всё, что вы ввели.",
+            ),
+            style.t(
+                "Passwords, keys or account details.",
+                "Пароли, ключи и данные учётных записей.",
+            ),
+            style.t(
+                "Device names, app and window titles, or file locations.",
+                "Названия устройств, приложений, окон и расположение файлов.",
+            ),
+        ],
+    )
+}
+
+fn export_status(export: Export, style: Style) -> Option<(Tone, &'static str)> {
+    Some(match export {
+        Export::Idle => return None,
+        Export::Saving => (Tone::Neutral, style.t("Saving report…", "Сохраняем отчёт…")),
+        Export::Saved => (
+            Tone::Success,
+            style.t("Diagnostic report saved.", "Отчёт о диагностике сохранён."),
+        ),
+        Export::Failed(ExportFailure::Picker) => (
+            Tone::Danger,
+            style.t(
+                "Windows could not open the save dialog.",
+                "Windows не удалось открыть диалог сохранения.",
+            ),
+        ),
+        Export::Failed(ExportFailure::ManagedDestination) => (
+            Tone::Warning,
+            style.t(
+                "Freely keeps its own data in that folder. Choose another one.",
+                "В этой папке Freely хранит свои данные. Выберите другую.",
+            ),
+        ),
+        Export::Failed(ExportFailure::DestinationExists) => {
+            (Tone::Warning, style.t(NAME_TAKEN.0, NAME_TAKEN.1))
+        }
+        Export::Failed(ExportFailure::Save) => (
+            Tone::Danger,
+            style.t(
+                "Could not save the diagnostic report. Try another folder.",
+                "Не удалось сохранить отчёт о диагностике. Попробуйте другую папку.",
+            ),
+        ),
+    })
+}
+
+/// The button that saves the report and what came of it.
+fn save_controls(
+    view: &SetupWindow,
+    accessibility: Option<&Frame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    let theme = style.theme;
+    let save = style.t("Save diagnostics…", "Сохранить диагностику…");
+    let target = Target::SaveDiagnosticReport;
+    let ready = view.can_save_diagnostic_report();
+    let button = kit::button("save-diagnostic-report", save)
+        .icon(Icon::Export)
+        .role(Role::Secondary)
+        .disabled(!ready)
+        .build(theme);
+    let button = if ready {
+        parts::marked(
+            parts::on_activate(button, cx, move |view, window, cx| {
+                invoke_setup(target, view, window, cx)
+            }),
+            accessibility,
+            target,
+            save,
+        )
+    } else {
+        button
+            .relative()
+            .children(accessibility.map(|frame| frame.disabled_marker(target, save.to_owned())))
+    };
+    let status = export_status(view.diagnostic_export, style).map(|(tone, status)| {
+        let line = if view.diagnostic_export.busy() {
+            kit::working_line(theme, "diagnostic-report-saving", status)
+        } else {
+            kit::status_line(theme, tone, status)
+        };
+        parts::marked(line, accessibility, Target::DiagnosticReportStatus, status)
+    });
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(space::M))
+        .child(rows::fitting(button))
+        .children(status)
+}
+
+/// The report during a meeting, when Settings cannot open: one line and the
+/// button.
 pub(super) fn render(
     view: &SetupWindow,
     accessibility: Option<&Frame>,
@@ -220,66 +349,72 @@ pub(super) fn render(
     cx: &Context<SetupWindow>,
 ) -> Div {
     let disclosure = style.t(
-        "The JSON report contains versions, states, timings and error codes.",
-        "В отчёт JSON входят версии, состояния, тайминги и коды ошибок.",
+        "A diagnostic report says what Freely was doing. It holds no audio, text or names, and Freely never sends it.",
+        "Отчёт о диагностике показывает, что делал Freely. В нём нет звука, текста и названий, и Freely никуда его не отправляет.",
     );
-    let status = match view.diagnostic_export {
-        Export::Idle => None,
-        Export::Saving => Some(style.t("Saving report…", "Сохраняем отчёт…")),
-        Export::Saved => Some(style.t("Diagnostic report saved.", "Отчёт о диагностике сохранён.")),
-        Export::Failed(ExportFailure::Picker) => Some(style.t(
-            "Windows could not open the save dialog.",
-            "Windows не удалось открыть диалог сохранения.",
-        )),
-        Export::Failed(ExportFailure::ManagedDestination) => Some(style.t(
-            "Choose a folder outside Freely’s managed data folders.",
-            "Выберите папку вне служебных каталогов Freely.",
-        )),
-        Export::Failed(ExportFailure::DestinationExists) => {
-            Some(style.t("Choose a new file name.", "Выберите новое имя файла."))
-        }
-        Export::Failed(ExportFailure::Save) => Some(style.t(
-            "Could not save the diagnostic report.",
-            "Не удалось сохранить отчёт о диагностике.",
-        )),
-    };
-    style
-        .card()
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(style.t("Diagnostics", "Диагностика")),
+    stack()
+        .gap(px(space::M))
+        .child(parts::marked(
+            kit::help(style.theme, disclosure),
+            accessibility,
+            Target::DiagnosticReportDisclosure,
+            disclosure,
+        ))
+        .child(save_controls(view, accessibility, style, cx))
+}
+
+/// The Diagnostics page: what the report holds, what it never holds, and the
+/// button that saves it.
+pub(super) fn render_page(
+    view: &SetupWindow,
+    accessibility: Option<&Frame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    let theme = style.theme;
+    let (included, excluded) = contents(style);
+    let (holds, never) = (
+        style.t("What the report contains", "Что входит в отчёт"),
+        style.t("Never included", "Никогда не входит"),
+    );
+    let promise = style.t(
+        "Freely saves the report only where you choose and never sends it. Attach it yourself when you report a problem.",
+        "Freely сохраняет отчёт только туда, куда вы укажете, и никуда его не отправляет. Приложите его сами, когда сообщаете о проблеме.",
+    );
+    let spoken = format!(
+        "{holds}: {} {never}: {}",
+        included.join(" "),
+        excluded.join(" ")
+    );
+    rows::untitled()
+        .row(parts::marked(
+            rows::list(
+                theme,
+                holds,
+                included,
+                Icon::Check,
+                theme.palette.tone(Tone::Success),
+            ),
+            accessibility,
+            Target::DiagnosticReportDisclosure,
+            &spoken,
+        ))
+        .row(rows::list(
+            theme,
+            never,
+            excluded,
+            Icon::Close,
+            theme.palette.muted,
+        ))
+        .row(
+            rows::row()
+                .child(
+                    parts::readable(style.muted(promise), accessibility, promise)
+                        .text_size(text::body()),
+                )
+                .child(save_controls(view, accessibility, style, cx)),
         )
-        .child(
-            style
-                .muted(disclosure)
-                .when_some(accessibility, |row, frame| {
-                    row.relative().child(frame.marker(
-                        Target::DiagnosticReportDisclosure,
-                        disclosure.into(),
-                        None,
-                    ))
-                }),
-        )
-        .when(view.can_save_diagnostic_report(), |card| {
-            card.child(style.setup_control(
-                cx,
-                accessibility,
-                Target::SaveDiagnosticReport,
-                "save-diagnostic-report",
-                style.t("Save diagnostic report", "Сохранить отчёт о диагностике"),
-                false,
-            ))
-        })
-        .when_some(status, |card, status| {
-            card.child(style.muted(status).when_some(accessibility, |row, frame| {
-                row.relative().child(frame.marker(
-                    Target::DiagnosticReportStatus,
-                    status.into(),
-                    None,
-                ))
-            }))
-        })
+        .build(theme)
 }
 
 #[cfg(test)]

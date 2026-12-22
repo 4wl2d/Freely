@@ -3,10 +3,52 @@
 
 use super::{eligible_answer, ApprovedText, NativeStatus, PresentationBridge};
 use freely_core::GenerationIdentity;
+use freely_desktop::answer_text::{blocks, without_marks, Part};
 use freely_mac_host::protocol::PresentationPhase;
 use freely_platform_mac::presentation_stream::{PresentationStream, PresentationStreamEvent};
-use freely_platform_mac::presentation_window::PresentationWindow;
+use freely_platform_mac::presentation_window::{Passage, PassageKind, PresentationWindow};
 use objc2_foundation::MainThreadMarker;
+
+/// An answer as the panel sets it, for the window that others see.
+pub(in crate::service) fn passages(answer: &str) -> Vec<Passage> {
+    let mut passages: Vec<Passage> = Vec::new();
+    for block in blocks(answer) {
+        let text = &answer[block.marker.end..block.range.end];
+        let kind = match block.part {
+            Part::Lead => PassageKind::Lead,
+            Part::Body => PassageKind::Body,
+            Part::Item => {
+                let marker = answer[block.marker.clone()].trim_end();
+                let numbered = marker.starts_with(|first: char| first.is_ascii_digit());
+                PassageKind::Point(numbered.then(|| marker.to_owned()))
+            }
+            // The fences are marks for the panel, not words.
+            Part::Code if text.trim_start().starts_with("```") => continue,
+            Part::Code => PassageKind::Code,
+        };
+        let text = if kind == PassageKind::Code {
+            text.to_owned()
+        } else {
+            without_marks(text)
+        };
+        // A line that only draws a table or a rule has no words.
+        if kind != PassageKind::Code && text.trim().is_empty() {
+            continue;
+        }
+        let apart = block.apart
+            || (kind == PassageKind::Code && passages.last().is_some_and(|last| last.kind != kind));
+        passages.push(Passage { text, kind, apart });
+    }
+    if passages.is_empty() {
+        // Nothing but marks was approved, and others see what was approved.
+        passages.push(Passage {
+            kind: PassageKind::Body,
+            text: answer.trim().to_owned(),
+            apart: false,
+        });
+    }
+    passages
+}
 
 pub(crate) struct PresentationDriver {
     stream: PresentationStream,
@@ -44,6 +86,7 @@ impl PresentationDriver {
         mtm: MainThreadMarker,
         bridge: &PresentationBridge,
         visibility_revision: Option<u64>,
+        russian: bool,
     ) {
         self.stream.retry_failed_stop();
         let (status, invalidate_approval) = {
@@ -102,6 +145,13 @@ impl PresentationDriver {
             self.apply_answer(verified);
             if selection.is_some() {
                 self.draw(mtm);
+            }
+            if let Some(window) = &self.window {
+                window.set_empty_words(if russian {
+                    "Сейчас ничего не показывается"
+                } else {
+                    "Nothing is shown right now"
+                });
             }
             let invalidate = approval
                 .filter(|_| verified.is_none() || self.phase != PresentationPhase::Live)
@@ -167,7 +217,7 @@ impl PresentationDriver {
         let identity = approval.map(|approval| approval.identity);
         if self.shown_answer != identity {
             if let Some(window) = &self.window {
-                window.set_approved_answer(approval.map(|approval| &*approval.text));
+                window.set_approved_answer(approval.map(|approval| passages(&approval.text)));
             }
             self.shown_answer = identity;
         }
@@ -190,5 +240,30 @@ impl PresentationDriver {
         self.generation = None;
         self.shown_answer = None;
         self.stream.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn others_see_an_answer_in_the_parts_the_panel_shows() {
+        let answer = "Ten minutes.\n\nBoth run side by side.\n\n1. Compare\n2. Switch\n\n```sh\nfreely check\n```";
+        let seen: Vec<_> = passages(answer)
+            .into_iter()
+            .map(|passage| (passage.kind, passage.text, passage.apart))
+            .collect();
+        let point = |number: &str| PassageKind::Point(Some(number.into()));
+        assert_eq!(
+            seen,
+            [
+                (PassageKind::Lead, "Ten minutes.".into(), false),
+                (PassageKind::Body, "Both run side by side.".into(), true),
+                (point("1."), "Compare".into(), true),
+                (point("2."), "Switch".into(), false),
+                (PassageKind::Code, "freely check".into(), true),
+            ]
+        );
     }
 }

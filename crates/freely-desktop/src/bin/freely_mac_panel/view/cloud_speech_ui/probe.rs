@@ -2,7 +2,7 @@
 //! cannot commit settings after an editor has been cancelled or replaced.
 use super::{
     can_reuse_credential, read_desktop_settings, CloudSpeechSettingsRequest, Failure,
-    PendingChunkedProbe, ProbeCompletion, ProbeCredential, ProbeMode,
+    PendingChunkedProbe, ProbeCompletion, ProbeCredential, ProbeMode, TestFile,
 };
 use crate::provider_store;
 use freely_desktop::cloud_speech::{
@@ -87,10 +87,12 @@ pub(super) async fn probe(
         let details = chunked_speech_details(settings).map_err(Failure::Connection)?;
         return Ok(ProbeCompletion::AzureCredentials(Box::new(
             PendingChunkedProbe {
-                settings: settings.clone(),
+                test: TestFile {
+                    settings: settings.clone(),
+                    details,
+                    verified_language: language.to_owned(),
+                },
                 credential: ProbeCredential::Entered(credential),
-                details,
-                verified_language: language.to_owned(),
             },
         )));
     }

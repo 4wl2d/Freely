@@ -74,10 +74,10 @@ pub(super) fn select_turns<'a>(
 }
 
 fn eligible(task: ContextTask, turn: &ConversationTurn) -> bool {
+    // Help with what is being said now needs the sentence that is being said.
+    // A summary keeps to whole final turns of its period.
     !turn.text.trim().is_empty()
-        && (task == ContextTask::Answer
-            || (turn.is_final
-                && task
-                    .period()
-                    .is_none_or(|period| period.contains(turn.start_time, turn.end_time))))
+        && task
+            .period()
+            .is_none_or(|period| turn.is_final && period.contains(turn.start_time, turn.end_time))
 }

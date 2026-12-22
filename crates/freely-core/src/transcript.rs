@@ -119,6 +119,9 @@ pub struct TranscriptStore {
     context_limited: bool,
     gaps: Vec<AudioDiscontinuity>,
     earlier_interruptions: HashSet<SegmentId>,
+    /// Sentences that ended because somebody stopped listening. Their words
+    /// are as good as any others, but half a sentence asks nothing by itself.
+    cut_off: HashSet<SegmentId>,
     entries: HashMap<SegmentId, TranscriptSegment>,
     tombstones: HashMap<SegmentId, SegmentVersion>,
     tombstone_order: VecDeque<SegmentId>,
@@ -141,6 +144,7 @@ impl TranscriptStore {
             context_limited: false,
             gaps: Vec::new(),
             earlier_interruptions: HashSet::new(),
+            cut_off: HashSet::new(),
             entries: HashMap::new(),
             tombstones: HashMap::new(),
             tombstone_order: VecDeque::new(),
@@ -184,6 +188,23 @@ impl TranscriptStore {
                 .iter()
                 .any(|id| self.earlier_interruptions.contains(id));
         }
+    }
+
+    /// Keep the unfinished words of a source as they stand, because no
+    /// recognizer will ever finish them.
+    pub(crate) fn cut_off_live_speech(&mut self, source: AudioSource) {
+        self.cut_off.retain(|id| self.entries.contains_key(id));
+        for segment in self.entries.values_mut() {
+            if segment.source == source && segment.finality == TranscriptFinality::Partial {
+                segment.finality = TranscriptFinality::Final;
+                segment.revision = segment.revision.wrapping_add(1);
+                self.cut_off.insert(segment.id);
+            }
+        }
+    }
+
+    pub(crate) fn is_cut_off(&self, turn: &crate::ConversationTurn) -> bool {
+        turn.segment_ids.iter().any(|id| self.cut_off.contains(id))
     }
 
     pub fn segments(&self) -> Vec<TranscriptSegment> {

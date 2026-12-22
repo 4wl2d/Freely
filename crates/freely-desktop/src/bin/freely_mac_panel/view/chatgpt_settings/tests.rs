@@ -1,3 +1,4 @@
+use super::editor::PAGE_SIZE;
 use super::*;
 
 const AUTHORIZATION: &str = "https://auth.openai.com/api/accounts/authorize?state=example";
@@ -100,7 +101,7 @@ fn only_the_visible_current_sign_in_opens_the_browser_once() {
         Received::Ignored
     ));
     assert!(matches!(
-        panel.action(Action::Close),
+        panel.action(Action::Back),
         Some(PanelEvent::CloseChatGptSettings)
     ));
     assert!(matches!(
@@ -223,8 +224,6 @@ fn changing_pages_cannot_test_a_model_from_the_previous_page() {
         open: true,
         focused_account: Some("account".into()),
         profile: Some(Profile {
-            display_name: None,
-            email: None,
             permission: true,
             approved: true,
         }),
@@ -239,7 +238,7 @@ fn changing_pages_cannot_test_a_model_from_the_previous_page() {
         ..Default::default()
     };
     let scoped = |action| Action::ForAccount("account".into(), action);
-    // On a reload, scroll to the page that contains the saved selection.
+    // After a reload the saved selection leads the list.
     let models = panel.catalog.take().unwrap();
     panel.selected = Some(ChatGptSettingsSelection {
         account_id: "account".into(),
@@ -258,9 +257,8 @@ fn changing_pages_cannot_test_a_model_from_the_previous_page() {
         },
         true,
     );
-    assert_eq!(panel.page, 1);
+    assert!(panel.on_current_page(&format!("model-{PAGE_SIZE}")));
     assert_eq!(panel.model, Some(format!("model-{PAGE_SIZE}")));
-    panel.action(scoped(AccountAction::Page(0)));
     panel.action(scoped(AccountAction::Model("model-0".into())));
     panel.action(scoped(AccountAction::Page(1)));
     assert!(panel.model.is_none());
@@ -269,7 +267,7 @@ fn changing_pages_cannot_test_a_model_from_the_previous_page() {
     assert!(panel
         .action(scoped(AccountAction::Verify("model-0".into())))
         .is_none());
-    let slug = format!("model-{PAGE_SIZE}");
+    let slug = format!("model-{}", PAGE_SIZE - 1);
     panel.action(scoped(AccountAction::Model(slug.clone())));
     assert!(matches!(
         panel.action(scoped(AccountAction::Verify(slug.clone()))),
@@ -285,8 +283,6 @@ fn delayed_plan_verification_cannot_switch_the_approved_model() {
         open: true,
         focused_account: Some("account".into()),
         profile: Some(Profile {
-            display_name: None,
-            email: None,
             permission: true,
             approved: true,
         }),
@@ -317,8 +313,6 @@ fn retained_plan_approval_cannot_switch_accounts() {
         open: true,
         focused_account: Some("first".into()),
         profile: Some(Profile {
-            display_name: None,
-            email: None,
             permission: true,
             approved: false,
         }),
@@ -348,8 +342,6 @@ fn rejected_plan_stops_offering_stale_verification_but_keeps_reconnect() {
             }),
             focused_account: Some(id.into()),
             profile: Some(Profile {
-                display_name: None,
-                email: None,
                 permission: true,
                 approved: true,
             }),
@@ -488,10 +480,12 @@ fn selecting_a_model_requires_the_account_approval_and_its_exact_catalog_entry()
     };
     let catalog = |account_id: &str| Event::Catalog {
         account_id: account_id.into(),
-        models: vec![ChatGptSettingsModel {
-            slug: slug.into(),
-            display_name: "Meeting".into(),
-        }],
+        models: [slug, "another"]
+            .map(|slug| ChatGptSettingsModel {
+                slug: slug.into(),
+                display_name: "Meeting".into(),
+            })
+            .to_vec(),
     };
     assert!(matches!(
         panel.received(request_id, catalog("other-account"), true),
@@ -501,11 +495,14 @@ fn selecting_a_model_requires_the_account_approval_and_its_exact_catalog_entry()
         panel.received(request_id, catalog(id), true),
         Received::Updated
     ));
+    // The model ChatGPT lists first is chosen, and only a listed one can
+    // take its place.
+    assert_eq!(panel.model.as_deref(), Some(slug));
     panel.action(scoped(AccountAction::Model("plan:Meeting/v1".into())));
+    assert_eq!(panel.model.as_deref(), Some(slug));
     assert!(panel
-        .action(scoped(AccountAction::Verify(slug.into())))
+        .action(scoped(AccountAction::Verify("another".into())))
         .is_none());
-    panel.action(scoped(AccountAction::Model(slug.into())));
     let Some(PanelEvent::ChatGptSettings {
         request_id,
         command:
@@ -520,7 +517,7 @@ fn selecting_a_model_requires_the_account_approval_and_its_exact_catalog_entry()
     assert_eq!(account_id, id);
     assert_eq!(model_slug.as_bytes(), slug.as_bytes());
     assert!(
-        panel.action(Action::Close).is_none(),
+        panel.action(Action::Back).is_none(),
         "Back cannot drop a pending save receipt"
     );
     assert!(matches!(
@@ -558,4 +555,239 @@ fn selecting_a_model_requires_the_account_approval_and_its_exact_catalog_entry()
     assert_eq!(panel.selected().unwrap().model_slug, slug);
     assert!(!panel.rejected());
     assert!(matches!(panel.notice, Some(Notice::CleanupWarning)));
+    // The warning stands beside the new connection, not over the old list.
+    assert_eq!(panel.step(), Step::Connection);
+}
+
+#[test]
+fn disconnect_asks_first_and_names_only_the_focused_account() {
+    let mut panel = ChatGptSettingsPanel {
+        open: true,
+        accounts: vec!["first".into(), "second".into()],
+        focused_account: Some("first".into()),
+        ..Default::default()
+    };
+    let act = |id: &str, action| Action::ForAccount(id.into(), action);
+    assert!(
+        panel
+            .action(act("first", AccountAction::ConfirmDisconnect))
+            .is_none(),
+        "nothing was asked"
+    );
+    assert!(panel
+        .action(act("first", AccountAction::Disconnect))
+        .is_none());
+    assert!(panel
+        .action(act("first", AccountAction::CancelDisconnect))
+        .is_none());
+    assert!(
+        panel
+            .action(act("first", AccountAction::ConfirmDisconnect))
+            .is_none(),
+        "the question was withdrawn"
+    );
+    panel.action(act("first", AccountAction::Disconnect));
+    panel.focused_account = Some("second".into());
+    assert!(
+        panel
+            .action(act("second", AccountAction::ConfirmDisconnect))
+            .is_none(),
+        "the question named another account"
+    );
+    panel.focused_account = Some("first".into());
+    panel.action(act("first", AccountAction::Disconnect));
+    assert!(matches!(
+        panel.action(act("first", AccountAction::ConfirmDisconnect)),
+        Some(PanelEvent::ChatGptSettings {
+            command: Command::Disconnect { account_id }, ..
+        }) if account_id == "first"
+    ));
+}
+
+#[test]
+fn accounts_show_a_cached_name_or_a_numbered_fallback() {
+    use freely_mac_host::protocol::MeetingLanguage;
+    let mut panel = ChatGptSettingsPanel::default();
+    assert_eq!(
+        panel.account_label(0, "first", MeetingLanguage::English),
+        ("Account 1".to_owned(), Some("first".to_owned()))
+    );
+    assert_eq!(
+        panel.account_label(1, "second-account-id", MeetingLanguage::Russian),
+        ("Аккаунт 2".to_owned(), Some("second-a".to_owned()))
+    );
+    panel.names.insert(
+        "first".into(),
+        AccountName {
+            display_name: None,
+            email: Some("person@example.com".into()),
+        },
+    );
+    assert_eq!(
+        panel.account_label(0, "first", MeetingLanguage::English),
+        ("person@example.com".to_owned(), None)
+    );
+    panel.names.insert(
+        "first".into(),
+        AccountName {
+            display_name: Some("Person".into()),
+            email: Some("person@example.com".into()),
+        },
+    );
+    assert_eq!(
+        panel.account_label(0, "first", MeetingLanguage::English),
+        ("Person".to_owned(), Some("person@example.com".to_owned()))
+    );
+}
+
+/// A saved connection whose account was read and approved.
+fn connected() -> ChatGptSettingsPanel {
+    let id = "one";
+    ChatGptSettingsPanel {
+        open: true,
+        accounts: vec![id.into(), "two".into()],
+        selected: Some(ChatGptSettingsSelection {
+            account_id: id.into(),
+            model_slug: "saved".into(),
+        }),
+        focused_account: Some(id.into()),
+        profile: Some(Profile {
+            permission: true,
+            approved: true,
+        }),
+        ..Default::default()
+    }
+}
+
+fn models() -> Option<Vec<ChatGptSettingsModel>> {
+    Some(vec![ChatGptSettingsModel {
+        slug: "saved".into(),
+        display_name: "Saved".into(),
+    }])
+}
+
+#[test]
+fn back_undoes_one_step_and_leaves_at_the_first() {
+    let mut panel = connected();
+    assert_eq!(panel.step(), Step::Connection);
+    assert!(!panel.step_back(), "nothing comes before the connection");
+    panel.catalog = models();
+    assert_eq!(panel.step(), Step::Models);
+    assert!(panel.step_back());
+    assert_eq!(panel.step(), Step::Connection);
+    // Another account leads back to the list, and the list to what is saved.
+    panel.focused_account = Some("two".into());
+    panel.profile = Some(Profile {
+        permission: true,
+        approved: false,
+    });
+    assert_eq!(panel.step(), Step::Approve);
+    assert!(panel.step_back());
+    assert_eq!(panel.step(), Step::Accounts);
+    assert!(panel.step_back());
+    assert_eq!(panel.step(), Step::Connection);
+    // With nothing saved the list is the first page.
+    let mut fresh = ChatGptSettingsPanel {
+        selected: None,
+        focused_account: None,
+        profile: None,
+        ..connected()
+    };
+    assert_eq!(fresh.step(), Step::Accounts);
+    assert!(!fresh.step_back());
+}
+
+#[test]
+fn a_locked_or_expired_sign_in_has_its_own_page() {
+    let mut panel = connected();
+    panel.profile = None;
+    panel.notice = Some(Notice::Failed(Failure::Vault));
+    assert_eq!(panel.step(), Step::Keychain);
+    panel.notice = None;
+    panel.focused_account = Some("two".into());
+    panel.profile = Some(Profile {
+        permission: false,
+        approved: false,
+    });
+    assert_eq!(panel.step(), Step::SignInAgain);
+    panel.signed_build_required = true;
+    assert_eq!(panel.step(), Step::Blocked);
+    let (panel, _) = signing_in();
+    assert_eq!(panel.step(), Step::Browser);
+}
+
+#[test]
+fn only_a_used_or_a_removed_connection_closes_the_editor() {
+    let mut panel = connected();
+    assert!(!panel.settled());
+    panel.notice = Some(Notice::CleanupWarning);
+    assert!(!panel.settled(), "a warning has to be read first");
+    panel.notice = Some(Notice::Selected);
+    assert!(panel.settled());
+    panel.notice = Some(Notice::Disconnected(true));
+    assert!(!panel.settled(), "other accounts can still be chosen");
+    panel.left = true;
+    assert!(panel.settled());
+    panel.open = false;
+    assert!(!panel.settled());
+}
+
+#[test]
+fn an_approved_plan_asks_for_its_models_once() {
+    let mut panel = connected();
+    panel.notice = Some(Notice::Failed(Failure::Connection));
+    assert!(panel.load_models().is_none(), "a failure waits for a retry");
+    panel.notice = None;
+    assert!(matches!(
+        panel.load_models(),
+        Some(PanelEvent::ChatGptSettings {
+            command: Command::Catalog { account_id }, ..
+        }) if account_id == "one"
+    ));
+    assert!(panel.load_models().is_none(), "one request is on its way");
+    let mut listed = connected();
+    listed.catalog = models();
+    assert!(listed.load_models().is_none());
+    let mut unapproved = connected();
+    unapproved.profile = Some(Profile {
+        permission: true,
+        approved: false,
+    });
+    assert!(unapproved.load_models().is_none());
+}
+
+#[test]
+fn a_model_shows_its_exact_name_only_when_that_tells_more() {
+    use controls::exact_name;
+    assert_eq!(exact_name("GPT-6.1 mini", "gpt-6.1-mini"), None);
+    assert_eq!(
+        exact_name("Thinking", "gpt-6.1-thinking").as_deref(),
+        Some("gpt-6.1-thinking")
+    );
+    assert_eq!(exact_name("GPT-61", "gpt-6.1").as_deref(), Some("gpt-6.1"));
+}
+
+#[test]
+fn a_lost_model_is_replaced_without_another_sign_in() {
+    let verify = Action::ForAccount("one".into(), AccountAction::Verify("saved".into()));
+    for (failure, lost) in [
+        (WireFailure::ModelUnavailable, true),
+        (WireFailure::AccessDenied, true),
+        (WireFailure::SessionExpired, false),
+    ] {
+        let mut panel = connected();
+        panel.catalog = models();
+        panel.model = Some("saved".into());
+        let Some(PanelEvent::ChatGptSettings { request_id, .. }) = panel.action(verify.clone())
+        else {
+            panic!("expected a verification request")
+        };
+        let scrolled = gpui::point(gpui::px(0.), gpui::px(-80.));
+        panel.list.set_offset(scrolled);
+        panel.received(request_id, Event::Failed { message: failure }, true);
+        assert!(panel.rejected());
+        assert_eq!(panel.model_lost(), lost);
+        // The reason stands at the top of the list.
+        assert_eq!(panel.list.offset(), gpui::Point::default());
+    }
 }

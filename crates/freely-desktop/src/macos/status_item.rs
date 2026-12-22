@@ -24,11 +24,17 @@ define_class!(
     }
 );
 
+/// Menu entries that are not commands carry this tag, so `itemWithTag`
+/// never confuses them with the command at index 0.
+const NOTE_TAG: isize = -1;
+
 pub struct StatusItem {
     bar: Retained<NSStatusBar>,
     item: Retained<NSStatusItem>,
     target: Retained<FreelyStatusMenuTarget>,
     toggle_note: Option<Retained<NSMenuItem>>,
+    /// A disabled first line with the current state and its separator.
+    state_line: Option<(Retained<NSMenuItem>, Retained<NSMenuItem>)>,
     title: Retained<NSString>,
 }
 
@@ -83,7 +89,43 @@ impl StatusItem {
                 )
             };
             note.setEnabled(false);
+            note.setTag(NOTE_TAG);
             self.toggle_note = Some(note);
+        }
+    }
+
+    /// Shows a disabled first line such as "Listening · 12:34" above the
+    /// commands, or removes it with `None`.
+    pub fn set_state_line(&mut self, label: Option<&str>) {
+        let mtm = self.target.mtm();
+        match (&self.state_line, label) {
+            (Some((line, separator)), label) => {
+                line.setHidden(label.is_none());
+                separator.setHidden(label.is_none());
+                if let Some(label) = label {
+                    line.setTitle(&NSString::from_str(label));
+                }
+            }
+            (None, Some(label)) => {
+                let Some(menu) = self.item.menu(mtm) else {
+                    return;
+                };
+                let line = unsafe {
+                    menu.insertItemWithTitle_action_keyEquivalent_atIndex(
+                        &NSString::from_str(label),
+                        None,
+                        ns_string!(""),
+                        0,
+                    )
+                };
+                line.setEnabled(false);
+                line.setTag(NOTE_TAG);
+                let separator = NSMenuItem::separatorItem(mtm);
+                separator.setTag(NOTE_TAG);
+                menu.insertItem_atIndex(&separator, 1);
+                self.state_line = Some((line, separator));
+            }
+            (None, None) => {}
         }
     }
 
@@ -103,7 +145,9 @@ impl StatusItem {
         }
         let (menu, target) = Self::menu(mtm, items, handle);
         if separate_last && items.len() > 1 {
-            menu.insertItem_atIndex(&NSMenuItem::separatorItem(mtm), items.len() as isize - 1);
+            let separator = NSMenuItem::separatorItem(mtm);
+            separator.setTag(NOTE_TAG);
+            menu.insertItem_atIndex(&separator, items.len() as isize - 1);
         }
         item.setMenu(Some(&menu));
         let status = Self {
@@ -111,6 +155,7 @@ impl StatusItem {
             item,
             target,
             toggle_note: None,
+            state_line: None,
             title: NSString::from_str(title),
         };
         status.set_capture_privacy(freely_platform_mac::capture_privacy::enabled(mtm));

@@ -1,14 +1,16 @@
 use crate::Message;
 use block2::RcBlock;
-use freely_desktop::backdrop::Backdrop;
+use freely_desktop::backdrop::Shade;
+use freely_desktop::horizon::{self, Phase};
+use freely_desktop::theme::{motion, Theme};
+use freely_mac_host::protocol::MeetingLanguage;
 use freely_platform_mac::panel::{
-    query_accessibility_display_prefs, set_floating_panel_background,
+    query_accessibility_display_prefs, set_panel_glass, set_panel_light, Band, Glass, Reach, Tint,
 };
-use gpui::{point, prelude::*, px, rgb, BoxShadow, Div, Rgba, Stateful};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_app_kit::{
-    NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSColor, NSWindow,
+    NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSWindow,
     NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
 use objc2_foundation::{MainThreadMarker, NSArray, NSNotification, NSNotificationCenter};
@@ -17,17 +19,24 @@ use std::ptr::NonNull;
 use tokio::sync::mpsc::UnboundedSender;
 
 const PREVIEW_OPACITY: f64 = freely_storage::DEFAULT_PANEL_OPACITY;
-pub(super) const PANEL_INSET: f32 = 16.0;
+pub(super) use freely_desktop::page::PANEL_INSET;
 pub(super) const PANEL_GAP: f32 = 12.0;
 pub(super) const HEADER_HEIGHT: f32 = 26.0;
 pub(super) const EDITOR_HEIGHT: f64 = 62.0;
-// A fixed-width column beside the native editor stays clear of its scroller.
-pub(super) const QUESTION_ACTIONS: f32 = 112.0;
+/// The column beside the native question editor, in points at 100%. Its one
+/// button stays clear of the editor's scroller. The Russian words are longer,
+/// and with very large text the question needs their room more.
+pub(super) fn question_actions(language: MeetingLanguage, scale: f32) -> f32 {
+    if language == MeetingLanguage::Russian && scale <= 1.5 {
+        144.0
+    } else {
+        112.0
+    }
+}
 pub(super) const NARROW_WIDTH: f32 = 440.0;
 // Native inputs and their GPUI placeholder rows must share these dimensions.
 pub(super) const ENDPOINT_FIELD_HEIGHT: f32 = 30.0;
 pub(super) const ENDPOINT_LABEL_WIDTH: f32 = 142.0;
-pub(super) const PROFILE_ROW_HEIGHT: f32 = 28.0;
 pub(super) const DEFAULT_REM: f32 = 16.0;
 
 pub(super) fn scaled_length(points: f32) -> gpui::Rems {
@@ -39,6 +48,7 @@ struct Appearance {
     dark: bool,
     contrast: bool,
     force_solid: bool,
+    reduce_motion: bool,
     opacity: f64,
 }
 
@@ -47,104 +57,37 @@ thread_local! {
     static APPEARANCE: Cell<Option<Appearance>> = const { Cell::new(None) };
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Colors {
-    pub panel: u32,
-    pub foreground: u32,
-    pub muted: u32,
-    pub danger: u32,
-    pub editor: u32,
-    pub focus: u32,
-    control: u32,
-    selected: u32,
-    hover: u32,
-    outline: u32,
-    pub force_solid: bool,
-    pub backdrop: Backdrop,
-}
-
 impl Appearance {
-    fn colors(self) -> Colors {
-        let (panel, foreground, muted, danger, editor, focus, control, selected, hover, outline) =
-            match (self.dark, self.contrast) {
-                (true, true) => (
-                    0x111214, 0xffffff, 0xe0e7f3, 0xffc1b4, 0x24262a, 0x9ccaff, 0x24262a, 0x203458,
-                    0x2a3c57, 0x9aa6b6,
-                ),
-                (true, false) => (
-                    0x111317, 0xf2f4f8, 0xccd7e8, 0xffbead, 0x26282d, 0x91bdff, 0x2d2e34, 0x344867,
-                    0x3a3e48, 0x464b56,
-                ),
-                (false, true) => (
-                    0xffffff, 0x070a10, 0x303847, 0x721b0e, 0xf0f2f8, 0x003c8f, 0xf0f2f8, 0xd8e7ff,
-                    0xdbe7fa, 0x59647a,
-                ),
-                (false, false) => (
-                    0xf3f5f9, 0x141923, 0x374255, 0x821c12, 0xe9edf5, 0x0b438b, 0xe4e9f2, 0xd6e6ff,
-                    0xd6e1f5, 0xc1cad9,
-                ),
-            };
-        Colors {
-            panel,
-            foreground,
-            muted,
-            danger,
-            editor,
-            focus,
-            control,
-            selected,
-            hover,
-            outline,
-            force_solid: self.force_solid,
-            backdrop: Backdrop::new(panel, self.opacity),
-        }
+    fn theme(self) -> Theme {
+        Theme::new(
+            self.dark,
+            self.contrast,
+            self.opacity,
+            self.force_solid,
+            self.reduce_motion,
+        )
+        .on_native_glass()
     }
 }
 
-pub(super) fn colors() -> Colors {
+fn current() -> Appearance {
     APPEARANCE.with(|current| {
-        current
-            .get()
-            .unwrap_or(Appearance {
-                dark: true,
-                contrast: false,
-                force_solid: false,
-                opacity: PREVIEW_OPACITY,
-            })
-            .colors()
+        current.get().unwrap_or(Appearance {
+            dark: true,
+            contrast: false,
+            force_solid: false,
+            reduce_motion: false,
+            opacity: PREVIEW_OPACITY,
+        })
     })
 }
 
-impl Colors {
-    pub fn card(self) -> Rgba {
-        self.backdrop.card(self.editor)
-    }
-
-    pub fn style_control(self, control: Stateful<Div>, selected: bool) -> Stateful<Div> {
-        let outline = rgb(if selected { self.focus } else { self.outline });
-        control
-            .bg(rgb(if selected {
-                self.selected
-            } else {
-                self.control
-            }))
-            .border_1()
-            .border_color(outline)
-            .hover(|style| style.bg(rgb(if selected { self.selected } else { self.hover })))
-            .focus(|style| style.shadow(self.focus_ring()))
-    }
-
-    pub fn focus_ring(self) -> Vec<BoxShadow> {
-        vec![BoxShadow {
-            color: rgb(self.focus).into(),
-            offset: point(px(0.0), px(0.0)),
-            blur_radius: px(0.0),
-            spread_radius: px(2.0),
-        }]
-    }
+/// The shared theme for the current appearance and accessibility settings.
+pub(super) fn theme() -> Theme {
+    current().theme()
 }
 
-pub(super) fn refresh(window: &NSWindow, mtm: MainThreadMarker, saved: Option<f64>) -> bool {
+pub(super) fn refresh(window: &NSWindow, saved: Option<f64>) -> bool {
     let preferences = query_accessibility_display_prefs();
     // Rank the base tones through AppKit, including the high-contrast Aqua variants.
     let names = unsafe { [NSAppearanceNameAqua, NSAppearanceNameDarkAqua] };
@@ -156,21 +99,105 @@ pub(super) fn refresh(window: &NSWindow, mtm: MainThreadMarker, saved: Option<f6
         dark: matched.as_deref() == Some(names[1]),
         contrast: preferences.increase_contrast,
         force_solid,
+        reduce_motion: preferences.reduce_motion,
         opacity: effective_opacity(saved, force_solid),
     };
     let changed = APPEARANCE.with(|current| current.replace(Some(appearance)) != Some(appearance));
     if changed {
-        apply_backdrop(window, mtm);
+        LANDSCAPE.with(|drawn| drawn.set(None));
     }
     changed
 }
 
-pub(super) fn apply_backdrop(window: &NSWindow, mtm: MainThreadMarker) {
-    let palette = colors();
-    let component = |shift: u32| f64::from((palette.panel >> shift) & 0xff) / 255.;
-    let background =
-        NSColor::colorWithSRGBRed_green_blue_alpha(component(16), component(8), component(0), 1.);
-    set_floating_panel_background(window, palette.backdrop.fill.a < 1., &background, mtm);
+/// Whether macOS asks for a solid panel, whatever Freely's own setting says.
+pub(super) fn force_solid() -> bool {
+    current().force_solid
+}
+
+/// The glass behind the panel: where its waterline lies and what the light
+/// is doing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Landscape {
+    pub phase: Phase,
+    /// Points from the foot of the panel to the waterline.
+    pub water: f32,
+}
+
+thread_local! {
+    /// What the panel's native glass shows now.
+    static LANDSCAPE: Cell<Option<Landscape>> = const { Cell::new(None) };
+}
+
+/// Brings the glass behind the panel up to date. A new waterline or theme
+/// redraws it at once; a new phase only moves the light.
+pub(super) fn show_landscape(window: &NSWindow, next: Landscape, mtm: MainThreadMarker) {
+    let drawn = LANDSCAPE.with(|drawn| drawn.replace(Some(next)));
+    if drawn == Some(next) {
+        return;
+    }
+    let theme = theme();
+    let daylight = next.phase.daylight();
+    let strengths = [daylight.sky, daylight.warm, daylight.water].map(f64::from);
+    if drawn.is_some_and(|drawn| drawn.water == next.water) {
+        let seconds = if theme.reduce_motion {
+            0.
+        } else {
+            motion::DAWN as f64 / 1000.
+        };
+        set_panel_light(window, &strengths, seconds);
+        return;
+    }
+    let scene = theme.scene();
+    let above = |shade: Shade, height: f32| Band {
+        reach: Reach::Above(f64::from(height)),
+        top: tint(shade.at(0.)),
+        foot: tint(shade),
+    };
+    let sky = [above(scene.sky, horizon::SKY)];
+    let warm = [
+        above(scene.dusk, horizon::SKY),
+        above(scene.dawn, horizon::DAWN),
+        above(scene.first_light, horizon::FIRST_LIGHT),
+    ];
+    let water = [Band {
+        reach: Reach::Below,
+        top: tint(scene.water[0]),
+        foot: tint(scene.water[1]),
+    }];
+    let lights: [&[Band]; 3] = [&sky, &warm, &water];
+    set_panel_glass(
+        window,
+        &Glass {
+            canvas: theme.palette.canvas,
+            opacity: f64::from(theme.backdrop.fill.a),
+            waterline: f64::from(next.water),
+            // High contrast draws its own flat page and a plain line.
+            lights: if theme.contrast { &[] } else { &lights },
+        },
+        mtm,
+    );
+    set_panel_light(window, &strengths, 0.);
+}
+
+fn tint(shade: Shade) -> Tint {
+    Tint {
+        color: shade.color,
+        alpha: f64::from(shade.alpha),
+    }
+}
+
+/// A plain page, for Settings: long reading needs no desktop behind it.
+pub(super) fn apply_page(window: &NSWindow, mtm: MainThreadMarker) {
+    set_panel_glass(
+        window,
+        &Glass {
+            canvas: theme().palette.canvas,
+            opacity: 1.,
+            waterline: 0.,
+            lights: &[],
+        },
+        mtm,
+    );
 }
 
 fn effective_opacity(saved: Option<f64>, force_solid: bool) -> f64 {
@@ -189,12 +216,15 @@ fn system_opacity_override_preserves_the_saved_backdrop() {
         dark: false,
         contrast: false,
         force_solid,
+        reduce_motion: false,
         opacity: effective_opacity(saved, force_solid),
     };
-    assert_eq!(selected(false).colors().backdrop.fill.a, 0.35);
-    assert_eq!(selected(true).colors().backdrop.fill.a, 1.);
-    assert_eq!(selected(true).colors().card().a, 1.);
-    assert_eq!(selected(false).colors().backdrop.fill.a, 0.35);
+    // The saved 35% stays saved, but words keep the lightest choice's tint.
+    let lightest = freely_storage::DEFAULT_PANEL_OPACITY as f32;
+    assert_eq!(selected(false).opacity, 0.35);
+    assert_eq!(selected(false).theme().backdrop.fill.a, lightest);
+    assert_eq!(selected(true).theme().backdrop.fill.a, 1.);
+    assert_eq!(selected(false).theme().backdrop.fill.a, lightest);
 }
 
 pub(super) struct DisplayOptionsWatch {

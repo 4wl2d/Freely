@@ -49,14 +49,17 @@ fn legacy_snapshots_have_no_denial_and_current_refusals_round_trip() {
     let old = serde_json::to_value(&snapshot).unwrap();
     assert!(old.get("answer_access_denied").is_none());
     assert!(old.get("rejected_speech_route").is_none());
+    assert!(old.get("refusal_revision").is_none());
     assert_eq!(
         serde_json::from_value::<SessionSnapshot>(old).unwrap(),
         snapshot
     );
     snapshot.answer_access_denied = true;
     snapshot.rejected_speech_route = Some([7; 32]);
+    snapshot.refusal_revision = 3;
     let new = serde_json::to_value(&snapshot).unwrap();
     assert_eq!(new["answer_access_denied"], true);
+    assert_eq!(new["refusal_revision"], 3);
     assert_eq!(
         serde_json::from_value::<SessionSnapshot>(new).unwrap(),
         snapshot
@@ -143,18 +146,20 @@ fn export_defaults_to_transcript_and_fences_replaced_summaries() {
         snapshot.export_session_id(&ExportDocument::Transcript),
         Some("fixture-session")
     );
-    assert_eq!(
-        snapshot.export_session_id(&ExportDocument::Summary {
-            answer_id: "current-summary".into()
-        }),
-        Some("fixture-session")
-    );
-    assert_eq!(
-        snapshot.export_session_id(&ExportDocument::Summary {
-            answer_id: "previous-summary".into()
-        }),
-        None
-    );
+    for (answer_id, session) in [
+        ("current-summary", Some("fixture-session")),
+        ("previous-summary", None),
+    ] {
+        let answer_id = answer_id.to_string();
+        for document in [
+            ExportDocument::Summary {
+                answer_id: answer_id.clone(),
+            },
+            ExportDocument::TranscriptWithSummary { answer_id },
+        ] {
+            assert_eq!(snapshot.export_session_id(&document), session);
+        }
+    }
 }
 
 #[test]

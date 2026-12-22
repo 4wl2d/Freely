@@ -354,6 +354,7 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
         $proof.stage = 'revokeCloudAudio'
         if ($Checkpoint) { & $Checkpoint 'ownedRevokeCloudAudio' }
         Invoke-FreelyHostedMeetingAction $Probe $initial 'stop-cloud-audio' $proof
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'confirm-stop-cloud-audio' $proof
         Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-cloud-audio-stopped' $proof
         if ($child.HasExited -or $job.ProcessIds() -notcontains $child.Id) {
             throw 'The installed session process did not survive cloud audio revocation.'
@@ -392,6 +393,9 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
             $job.ProcessIds() -notcontains $panel.Id -or !$panel.CloseMainWindow()) {
             throw 'Could not open the exact panel End confirmation.'
         }
+        # A transcript makes Save and end the default, which opens a file
+        # dialog. Choose Don't save so the end writes nothing.
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'choose-end-without-saving' $proof
         $endAction = [Diagnostics.Stopwatch]::StartNew()
         Invoke-FreelyHostedMeetingAction $Probe $initial 'confirm-end' $proof
         if (!$child.WaitForExit(15000) -or $child.ExitCode -ne 0) {

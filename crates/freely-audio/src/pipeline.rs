@@ -18,6 +18,14 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 mod capture;
+
+/// What a source reports when its transcription stopped. The panels look
+/// these up to show them in the user's language.
+pub const STREAMING_FAILED: &str =
+    "Streaming transcription failed. Resume this source to reconnect.";
+pub const LOCAL_DECODER_FAILED: &str =
+    "Local transcription failed. Resume this source to reload its decoder.";
+
 mod streaming;
 mod transcriber;
 mod windowed;

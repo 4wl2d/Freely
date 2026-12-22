@@ -1,23 +1,35 @@
-use super::PanelView;
-use crate::view::{option, text};
-use crate::Message;
+//! Answers through the Grok plan. The official Grok Build client owns the
+//! sign-in, and Freely only asks it for models, a test and answers.
+mod controls;
+
+use super::api_answers::editor;
+pub(crate) use controls::render;
 use freely_mac_host::protocol::{
     GrokBuildSettingsCommand as Command, GrokBuildSettingsEvent as Event,
-    GrokBuildSettingsFailure as Failure, MeetingLanguage, PanelEvent,
+    GrokBuildSettingsFailure as Failure, PanelEvent,
 };
 use freely_storage::{ApiAnswerSettings, CustomAnswerSettings, GrokBuildAnswerSettings};
-use gpui::{div, prelude::*, rgb, Context, Div, ElementId, SharedString, Stateful};
+use gpui::ScrollHandle;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Action {
     Open,
     Close,
+    /// Undoes one step, and closes at the first one.
+    Back,
     SignIn(Option<GrokBuildAnswerSettings>),
     Catalog,
     Model(String),
-    Acknowledge { model: String, accepted: bool },
+    Acknowledge {
+        model: String,
+        accepted: bool,
+    },
     Verify(String),
     Disconnect(GrokBuildAnswerSettings),
+    ConfirmDisconnect(GrokBuildAnswerSettings),
+    /// Confirms "Disconnect and sign in again" for the model it named.
+    ConfirmSignInAgain(GrokBuildAnswerSettings),
+    CancelDisconnect,
 }
 
 pub(crate) enum Received {
@@ -36,6 +48,18 @@ struct Pending {
     sign_in_after_disconnect: bool,
 }
 
+/// The page of the editor. Each asks one thing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Nothing is connected yet.
+    Start,
+    Browser,
+    Models,
+    /// The saved connection and what can change about it.
+    Connection,
+    Question,
+}
+
 #[derive(Default)]
 pub(crate) struct GrokBuildSettingsPanel {
     pub(crate) open: bool,
@@ -45,9 +69,26 @@ pub(crate) struct GrokBuildSettingsPanel {
     pending: Option<Pending>,
     models: Option<Vec<String>>,
     model: Option<String>,
+    /// Where the list of models stands. What went wrong is said at its top.
+    list: ScrollHandle,
     acknowledged: bool,
     failure: Option<Failure>,
     pub(crate) retirement_warning: bool,
+    pub(crate) origin: editor::Origin,
+    /// The disconnect question that is showing, if any.
+    confirming: Option<Question>,
+    /// The last test passed and saved its model.
+    verified: bool,
+    /// The saved connection is gone, and so is the reason to stay.
+    left: bool,
+}
+
+/// A question before the saved model is removed.
+#[derive(Clone, PartialEq)]
+struct Question {
+    saved: GrokBuildAnswerSettings,
+    /// A new sign-in follows the disconnect.
+    sign_in: bool,
 }
 
 impl GrokBuildSettingsPanel {
@@ -66,6 +107,7 @@ impl GrokBuildSettingsPanel {
         Self {
             sequence: self.sequence,
             rejected: self.rejected() && self.selected == saved,
+            origin: self.origin,
             ..Self::new(saved)
         }
     }
@@ -105,11 +147,42 @@ impl GrokBuildSettingsPanel {
         }
         self.open = false;
         self.pending = None;
+        self.confirming = None;
+        self.verified = false;
+        self.left = false;
         self.clear_catalog();
         if !self.needs_reload() {
             self.failure = None;
         }
         true
+    }
+
+    fn step(&self) -> Step {
+        match self.pending.as_ref().map(|pending| &pending.command) {
+            Some(Command::SignIn) => Step::Browser,
+            Some(Command::Disconnect { .. }) => Step::Question,
+            _ if self.confirming.is_some() => Step::Question,
+            _ if self.models.is_some() => Step::Models,
+            // An unconfirmed save still shows what it is about.
+            _ if self.selected.is_some() => Step::Connection,
+            _ => Step::Start,
+        }
+    }
+
+    /// The client answers, but nobody is signed in to it.
+    fn needs_sign_in(&self) -> bool {
+        matches!(
+            self.failure,
+            Some(Failure::SignInRequired | Failure::SignInFailed | Failure::SignInCancelled)
+        )
+    }
+
+    /// Nothing is left to do or to read here.
+    pub(crate) fn settled(&self) -> bool {
+        self.open
+            && !self.retirement_warning
+            && self.failure.is_none()
+            && (self.verified || self.left)
     }
 
     fn clear_catalog(&mut self) {
@@ -119,6 +192,22 @@ impl GrokBuildSettingsPanel {
     }
 
     pub(crate) fn action(&mut self, action: Action) -> Option<PanelEvent> {
+        let asking = self.confirming.is_some();
+        // Any other step withdraws an open disconnect question.
+        if !matches!(
+            action,
+            Action::Disconnect(_)
+                | Action::ConfirmDisconnect(_)
+                | Action::SignIn(Some(_))
+                | Action::ConfirmSignInAgain(_)
+        ) {
+            self.confirming = None;
+        }
+        // The next step replaces the last test result.
+        if !matches!(action, Action::Open) {
+            self.verified = false;
+            self.left = false;
+        }
         match action {
             Action::Open => {
                 self.open = true;
@@ -127,19 +216,38 @@ impl GrokBuildSettingsPanel {
             Action::Close if !self.saving() => {
                 return self.close().then_some(PanelEvent::CloseGrokBuildSettings);
             }
+            Action::Back if !self.saving() => {
+                if asking {
+                    return None;
+                }
+                // A request that is on its way can only be dropped with the
+                // editor.
+                if self.pending.is_none() && self.step() == Step::Models {
+                    self.clear_catalog();
+                    self.failure = None;
+                    return None;
+                }
+                return self.close().then_some(PanelEvent::CloseGrokBuildSettings);
+            }
             _ => {}
         }
         if !self.open || self.needs_reload() || self.pending.is_some() {
             return None;
         }
-        let sign_in_after_disconnect = matches!(&action, Action::SignIn(Some(_)));
+        let sign_in_after_disconnect = matches!(&action, Action::ConfirmSignInAgain(_));
         let command = match action {
-            Action::SignIn(expected) if self.selected() == expected.as_ref() => {
+            // Signing in again removes the saved model first, so it asks.
+            Action::SignIn(Some(saved)) => {
+                self.ask(saved, true);
+                return None;
+            }
+            Action::SignIn(None) if self.selected().is_none() => {
                 self.clear_catalog();
-                match expected {
-                    Some(expected) => Command::Disconnect { expected },
-                    None => Command::SignIn,
-                }
+                Command::SignIn
+            }
+            Action::ConfirmSignInAgain(expected) if self.confirms(&expected, true) => {
+                self.clear_catalog();
+                Command::Disconnect { expected }
             }
             Action::Catalog => {
                 self.clear_catalog();
@@ -155,6 +263,7 @@ impl GrokBuildSettingsPanel {
                     self.model = Some(model);
                     self.acknowledged = false;
                     self.failure = None;
+                    self.show_consent();
                 }
                 return None;
             }
@@ -166,7 +275,11 @@ impl GrokBuildSettingsPanel {
                 self.acknowledged = false;
                 Command::Verify { model }
             }
-            Action::Disconnect(expected) if self.selected() == Some(&expected) => {
+            Action::Disconnect(saved) => {
+                self.ask(saved, false);
+                return None;
+            }
+            Action::ConfirmDisconnect(expected) if self.confirms(&expected, false) => {
                 Command::Disconnect { expected }
             }
             _ => return None,
@@ -185,6 +298,20 @@ impl GrokBuildSettingsPanel {
         })
     }
 
+    /// Asks before removing the saved model. A stale button asks nothing.
+    fn ask(&mut self, saved: GrokBuildAnswerSettings, sign_in: bool) {
+        self.confirming = Some(Question { saved, sign_in })
+            .filter(|question| self.selected() == Some(&question.saved));
+    }
+
+    /// True once, when the visible question still names the saved model.
+    fn confirms(&mut self, expected: &GrokBuildAnswerSettings, sign_in: bool) -> bool {
+        self.confirming
+            .take()
+            .is_some_and(|question| question.sign_in == sign_in && &question.saved == expected)
+            && self.selected() == Some(expected)
+    }
+
     pub(crate) fn received(&mut self, request_id: u64, event: Event) -> Received {
         let Some(pending) = self.pending.take_if(|pending| pending.id == request_id) else {
             return Received::Ignored;
@@ -197,6 +324,12 @@ impl GrokBuildSettingsPanel {
                         self.rejected = true;
                     }
                 }
+                // The saved model is the one to keep. Otherwise Grok Build
+                // lists its default first.
+                self.model = match &self.selected {
+                    Some(saved) => Some(saved.model.clone()).filter(|id| models.contains(id)),
+                    None => models.first().cloned(),
+                };
                 self.models = Some(models);
             }
             (
@@ -209,7 +342,8 @@ impl GrokBuildSettingsPanel {
             ) if saved.model == model => {
                 self.selected = Some(saved);
                 self.rejected = false;
-                self.model = None;
+                self.clear_catalog();
+                self.verified = true;
                 return Received::Selected {
                     retired_api_answer,
                     retired_custom_answer,
@@ -218,6 +352,7 @@ impl GrokBuildSettingsPanel {
             (Command::Disconnect { .. }, Event::Disconnected) => {
                 self.clear_selected();
                 self.clear_catalog();
+                self.left = !pending.sign_in_after_disconnect;
                 // Only the helper's durable disconnect receipt may begin the
                 // replacement login. A failed login then leaves no active model.
                 if pending.sign_in_after_disconnect {
@@ -250,129 +385,23 @@ impl GrokBuildSettingsPanel {
             }
             _ => self.failure = Some(Failure::Unavailable),
         }
+        // What went wrong stands first.
+        if self.failure.is_some() {
+            editor::to_top(&self.list);
+        } else {
+            self.show_consent();
+        }
         Received::Updated
     }
-}
 
-pub(crate) fn control(
-    cx: &Context<PanelView>,
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    selected: bool,
-    action: Action,
-) -> Stateful<Div> {
-    option(id, label, selected).on_click(cx.listener(move |view, _, _, _| {
-        let _ = view.send.send(Message::GrokBuildSettings(action.clone()));
-    }))
-}
-
-pub(super) fn render(
-    settings: &GrokBuildSettingsPanel,
-    language: MeetingLanguage,
-    cx: &Context<PanelView>,
-) -> Div {
-    let tr = |english, russian| text(language, english, russian);
-    let button = |id, label, selected, action| control(cx, id, label, selected, action);
-    let idle = settings.pending.is_none() && !settings.needs_reload();
-    div()
-        .flex().flex_col().flex_1().min_h_0().gap_3()
-        .tab_group()
-        .on_key_down(crate::view::navigate_tab)
-        .child(div().id("grok-build-settings-content")
-            .flex().flex_col().flex_1().min_h_0().gap_3().overflow_y_scroll()
-            .child(tr(
-                "The official Grok Build client manages a separate sign-in for Freely.",
-                "Официальный клиент Grok Build управляет отдельным входом для Freely.",
-            ))
-            .when(settings.selected.is_none() && !settings.needs_reload(), |body| body.child(div().text_sm().child(tr(
-                "No Grok Build model is enabled. Approve usage and verify a model to connect.",
-                "Модель Grok Build не подключена. Подтвердите расход лимита и проверьте модель.",
-            ))))
-            .when_some(settings.selected(), |body, selected| {
-                let label = if settings.rejected() {
-                    tr("Verify again", "Проверьте снова")
-                } else {
-                    tr("Saved model", "Сохранённая модель")
-                };
-                body.child(format!("{label} · {}", selected.model))
-                    .child(div().text_sm().child(tr(
-                        "Signing in again disconnects this model first. Approve usage and verify a model to reconnect.",
-                        "Повторный вход сначала отключит модель. Для подключения подтвердите расход лимита и проверьте модель.",
-                    )))
-            })
-            .when_some(settings.pending.as_ref(), |body, pending| {
-                body.child(match pending.command {
-                    Command::SignIn => tr("Complete sign-in in the page opened by Grok Build.", "Завершите вход на странице, которую открыл Grok Build."),
-                    Command::Catalog => tr("Loading models from Grok Build…", "Загружаем модели Grok Build…"),
-                    Command::Verify { .. } => tr("Verifying and enabling the selected model…", "Проверяем и подключаем выбранную модель…"),
-                    Command::Disconnect { .. } => tr("Disconnecting Grok Build from Freely…", "Отключаем Grok Build от Freely…"),
-                })
-            })
-            .when_some(settings.failure.as_ref(), |body, failure| {
-                body.child(div().text_sm().text_color(rgb(crate::appearance::colors().muted)).child(failure_label(failure, language)))
-            })
-            .when(settings.retirement_warning, |body| body.child(div().text_sm().child(tr(
-                "The previous answer API key may still be stored in Keychain.",
-                "Прежний ключ API ответов может оставаться в Связке ключей.",
-            ))))
-            .when(idle, |body| {
-                body.child(div().flex().flex_wrap().gap_2()
-                    .child(button("grok-build-catalog", tr("Load account models", "Загрузить модели аккаунта"), true, Action::Catalog))
-                    .child(button("grok-build-sign-in", if settings.selected().is_some() {
-                        tr("Disconnect and sign in again", "Отключить и войти снова")
-                    } else {
-                        tr("Sign in through Grok Build", "Войти через Grok Build")
-                    }, false, Action::SignIn(settings.selected().cloned()))))
-                    .when_some(settings.models.as_ref(), |body, models| {
-                        if models.is_empty() {
-                            body.child(tr("This account has no supported models.", "У этого аккаунта нет поддерживаемых моделей."))
-                        } else {
-                            body.child(tr("Models available to this account", "Модели, доступные аккаунту"))
-                                .child(div().flex().flex_wrap().gap_2().children(models.iter().enumerate().map(|(index, model)| {
-                                    control(cx, ("grok-build-model", index), model.clone(), settings.model.as_ref() == Some(model), Action::Model(model.clone()))
-                                })))
-                        }
-                    })
-                    .when_some(settings.model.as_ref(), |body, model| {
-                        body.child(div().text_sm().child(tr(
-                            "Verification sends a short test prompt. After enabling, Freely can send questions and meeting text to the selected model. Both use your Grok plan and may incur additional charges based on your account’s billing settings.",
-                            "Проверка отправляет короткий тестовый запрос. После подключения Freely может отправлять выбранной модели вопросы и текст встречи. Эти запросы расходуют лимит плана Grok и могут повлечь дополнительные списания по настройкам оплаты аккаунта.",
-                        )))
-                        .child(button("grok-build-acknowledge", if settings.acknowledged {
-                            tr("Plan usage and possible charges accepted", "Расход лимита и возможные списания подтверждены")
-                        } else {
-                            tr("Accept plan usage and possible charges", "Подтвердить расход лимита и возможные списания")
-                        }, settings.acknowledged, Action::Acknowledge { model: model.clone(), accepted: !settings.acknowledged }))
-                        .when(settings.acknowledged, |body| body.child(button(
-                            "grok-build-verify", tr("Verify and enable", "Проверить и подключить"), true, Action::Verify(model.clone()),
-                        )))
-                    })
-            }))
-        .child(div().flex().flex_wrap().gap_2()
-            .when_some(settings.selected().filter(|_| idle), |actions, saved| actions.child(button(
-                "grok-build-disconnect", tr("Disconnect from Freely", "Отключить от Freely"), false, Action::Disconnect(saved.clone()),
-            )))
-            .when(!settings.saving(), |actions| {
-                let signing_in = settings.pending.as_ref().is_some_and(|pending| matches!(pending.command, Command::SignIn));
-                let label = if signing_in { tr("Cancel sign-in", "Отменить вход") } else { tr("Back", "Назад") };
-                actions.child(button("grok-build-back", label, false, Action::Close))
-            }))
-}
-
-fn failure_label(failure: &Failure, language: MeetingLanguage) -> &'static str {
-    let tr = |english, russian| text(language, english, russian);
-    match failure {
-        Failure::NotInstalled => tr("Install the official Grok Build client and try again.", "Установите официальный клиент Grok Build и повторите попытку."),
-        Failure::SignInRequired => tr("Sign in through Grok Build to load the account’s models.", "Войдите через Grok Build, чтобы загрузить модели аккаунта."),
-        Failure::SignInFailed => tr("Grok Build could not complete sign-in.", "Grok Build не смог завершить вход."),
-        Failure::SignInCancelled => tr("Sign-in was cancelled when Freely was hidden. Sign in again to continue.", "Вход отменён при скрытии Freely. Чтобы продолжить, войдите снова."),
-        Failure::ModelUnavailable => tr("The selected model is unavailable to this account. Reload the model list.", "Выбранная модель недоступна этому аккаунту. Обновите список моделей."),
-        Failure::IncompatibleRuntime => tr("Update the official Grok Build client and try again.", "Обновите официальный клиент Grok Build и повторите попытку."),
-        Failure::TimedOut => tr("Grok Build did not respond in time. Try again.", "Grok Build не ответил вовремя. Повторите попытку."),
-        Failure::VerificationFailed => tr("Grok Build could not complete the test. Check your account limits or choose another connection.", "Grok Build не смог завершить проверку. Проверьте лимиты аккаунта или выберите другое подключение."),
-        Failure::SelectionChanged | Failure::ReloadRequired => tr("Hide and reopen Freely to review the saved answer connection.", "Скройте и снова откройте Freely, чтобы проверить сохранённое подключение."),
-        Failure::Rejected => tr("Could not save the Grok Build connection.", "Не удалось сохранить подключение Grok Build."),
-        Failure::Unavailable => tr("Grok Build is currently unavailable.", "Grok Build сейчас недоступен."),
+    /// The box to tick stands last, so a long page moves to its end once a
+    /// model is chosen. Otherwise the page would ask for a box nobody sees.
+    fn show_consent(&self) {
+        if self.model.is_some() {
+            self.list.scroll_to_bottom();
+        } else {
+            editor::to_top(&self.list);
+        }
     }
 }
 
@@ -395,8 +424,13 @@ mod tests {
         let old_sequence = panel.sequence;
         panel = panel.reload(Some(saved.clone()));
         panel.action(Action::Open);
-        assert!(matches!(panel.action(Action::SignIn(Some(saved.clone()))),
-            Some(PanelEvent::GrokBuildSettings {command:Command::Disconnect {expected},..}) if expected==saved));
+        // Signing in again asks first, then disconnects the model it named.
+        assert!(panel.action(Action::SignIn(Some(saved.clone()))).is_none());
+        assert_eq!(panel.sequence, old_sequence);
+        assert!(
+            matches!(panel.action(Action::ConfirmSignInAgain(saved.clone())),
+            Some(PanelEvent::GrokBuildSettings {command:Command::Disconnect {expected},..}) if expected==saved)
+        );
         assert!(panel.sequence > old_sequence);
         assert!(panel.rejected());
         let Received::Send(event) = panel.received(panel.sequence, Event::Disconnected) else {
@@ -444,13 +478,15 @@ mod tests {
         let mut panel = GrokBuildSettingsPanel::new(Some(saved.clone()));
         panel.action(Action::Open);
         panel.action(Action::SignIn(Some(saved.clone())));
+        panel.action(Action::ConfirmSignInAgain(saved.clone()));
         assert!(matches!(
             panel.received(panel.sequence, Event::Failed(Failure::Rejected)),
             Received::Updated
         ));
         assert_eq!(panel.selected(), Some(&saved));
         assert!(panel.pending.is_none());
-        panel.action(Action::SignIn(Some(saved)));
+        panel.action(Action::SignIn(Some(saved.clone())));
+        panel.action(Action::ConfirmSignInAgain(saved));
         assert!(matches!(
             panel.received(panel.sequence, Event::Disconnected),
             Received::Send(_)
@@ -472,12 +508,123 @@ mod tests {
         panel.action(Action::Open);
         let old_button = Action::Disconnect(panel.selected().unwrap().clone());
         let stale_login = Action::SignIn(panel.selected().cloned());
+        let old_confirmation = Action::ConfirmSignInAgain(panel.selected().unwrap().clone());
+        panel.action(stale_login.clone());
         panel.selected = Some(GrokBuildAnswerSettings {
             model: "grok-4.7".into(),
         });
+        assert!(panel.action(old_confirmation).is_none());
         assert!(panel.action(old_button).is_none());
         assert!(panel.action(stale_login).is_none());
+        assert!(panel.confirming.is_none());
         assert!(panel.action(Action::SignIn(None)).is_none());
+    }
+
+    #[test]
+    fn disconnect_asks_first_and_only_removes_the_model_it_named() {
+        let saved = GrokBuildAnswerSettings {
+            model: "grok-4.6".into(),
+        };
+        let mut panel = GrokBuildSettingsPanel::new(Some(saved.clone()));
+        panel.action(Action::Open);
+        assert!(
+            panel
+                .action(Action::ConfirmDisconnect(saved.clone()))
+                .is_none(),
+            "nothing was asked"
+        );
+        assert!(panel.action(Action::Disconnect(saved.clone())).is_none());
+        assert!(panel
+            .confirming
+            .as_ref()
+            .is_some_and(|question| question.saved == saved && !question.sign_in));
+        assert!(
+            panel
+                .action(Action::ConfirmSignInAgain(saved.clone()))
+                .is_none(),
+            "a plain disconnect question never starts a sign-in"
+        );
+        panel.action(Action::Disconnect(saved.clone()));
+        assert!(panel.action(Action::CancelDisconnect).is_none());
+        assert!(panel.confirming.is_none());
+        panel.action(Action::Disconnect(saved.clone()));
+        panel.selected = Some(GrokBuildAnswerSettings {
+            model: "grok-4.7".into(),
+        });
+        assert!(
+            panel
+                .action(Action::ConfirmDisconnect(saved.clone()))
+                .is_none(),
+            "the question named the replaced model"
+        );
+        panel.selected = Some(saved.clone());
+        panel.action(Action::Disconnect(saved.clone()));
+        assert!(matches!(
+            panel.action(Action::ConfirmDisconnect(saved.clone())),
+            Some(PanelEvent::GrokBuildSettings {
+                command: Command::Disconnect { expected },
+                ..
+            }) if expected == saved
+        ));
+    }
+
+    #[test]
+    fn a_passed_test_reports_until_the_next_step() {
+        let model = "grok-4.7".to_owned();
+        let mut panel = GrokBuildSettingsPanel {
+            open: true,
+            models: Some(vec![model.clone()]),
+            ..GrokBuildSettingsPanel::default()
+        };
+        panel.action(Action::Model(model.clone()));
+        panel.action(Action::Acknowledge {
+            model: model.clone(),
+            accepted: true,
+        });
+        panel.action(Action::Verify(model.clone())).unwrap();
+        assert!(!panel.verified);
+        panel.received(
+            panel.sequence,
+            Event::Selected {
+                saved: GrokBuildAnswerSettings { model },
+                retired_api_answer: None,
+                retired_custom_answer: None,
+            },
+        );
+        assert!(panel.verified);
+        panel.action(Action::Catalog);
+        assert!(!panel.verified, "a new step replaces the result");
+    }
+
+    #[test]
+    fn the_first_listed_model_is_suggested_but_never_accepts_charges() {
+        let listed = |saved: Option<&str>| {
+            let mut panel =
+                GrokBuildSettingsPanel::new(saved.map(|model| GrokBuildAnswerSettings {
+                    model: model.into(),
+                }));
+            panel.action(Action::Open);
+            let Some(PanelEvent::GrokBuildSettings { request_id, .. }) =
+                panel.action(Action::Catalog)
+            else {
+                panic!("expected a catalog request");
+            };
+            panel.received(
+                request_id,
+                Event::Catalog {
+                    models: vec!["grok-4.7".into(), "grok-4.7-mini".into()],
+                },
+            );
+            panel
+        };
+        let panel = listed(None);
+        assert_eq!(panel.model.as_deref(), Some("grok-4.7"));
+        assert!(!panel.acknowledged);
+        assert_eq!(
+            listed(Some("grok-4.7-mini")).model.as_deref(),
+            Some("grok-4.7-mini")
+        );
+        assert_eq!(listed(Some("gone")).model, None);
     }
 
     #[test]
@@ -536,6 +683,30 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_test_is_told_where_the_list_begins() {
+        let model = "grok-4.7".to_owned();
+        let mut panel = GrokBuildSettingsPanel {
+            open: true,
+            models: Some(vec![model.clone()]),
+            model: Some(model.clone()),
+            acknowledged: true,
+            ..GrokBuildSettingsPanel::default()
+        };
+        let scrolled = gpui::point(gpui::px(0.), gpui::px(-80.));
+        panel.list.set_offset(scrolled);
+        let Some(PanelEvent::GrokBuildSettings { request_id, .. }) =
+            panel.action(Action::Verify(model))
+        else {
+            panic!("expected a verification request");
+        };
+        // Nothing moves while the test runs, or for a reply to something else.
+        panel.received(request_id + 1, Event::Failed(Failure::Unavailable));
+        assert_eq!(panel.list.offset(), scrolled);
+        panel.received(request_id, Event::Failed(Failure::Unavailable));
+        assert_eq!(panel.list.offset(), gpui::Point::default());
+    }
+
+    #[test]
     fn a_catalog_reply_from_before_close_cannot_restore_old_choices() {
         let mut panel = GrokBuildSettingsPanel::default();
         assert!(panel.action(Action::Open).is_none());
@@ -559,5 +730,62 @@ mod tests {
             Received::Ignored
         ));
         assert!(panel.models.is_none());
+    }
+    #[test]
+    fn a_model_that_was_used_closes_the_editor_and_an_uncertain_save_does_not() {
+        let saved = GrokBuildAnswerSettings {
+            model: "grok-4.7".into(),
+        };
+        let mut panel = GrokBuildSettingsPanel::new(None);
+        panel.action(Action::Open);
+        assert_eq!(panel.step(), Step::Start);
+        panel.action(Action::Catalog);
+        panel.received(
+            panel.sequence,
+            Event::Catalog {
+                models: vec![saved.model.clone()],
+            },
+        );
+        assert_eq!(panel.step(), Step::Models);
+        panel.action(Action::Model(saved.model.clone()));
+        panel.action(Action::Acknowledge {
+            model: saved.model.clone(),
+            accepted: true,
+        });
+        panel.action(Action::Verify(saved.model.clone())).unwrap();
+        assert!(!panel.settled());
+        panel.received(
+            panel.sequence,
+            Event::Selected {
+                saved: saved.clone(),
+                retired_api_answer: None,
+                retired_custom_answer: None,
+            },
+        );
+        assert!(panel.settled());
+        // A leftover key has to be read first, beside the new connection.
+        panel.retirement_warning = true;
+        assert!(!panel.settled());
+        assert_eq!(panel.step(), Step::Connection);
+        panel.retirement_warning = false;
+        panel.failure = Some(Failure::ReloadRequired);
+        assert!(!panel.settled());
+        assert_eq!(panel.step(), Step::Connection, "it says what it is about");
+        assert!(panel.selected().is_none(), "and offers nothing unconfirmed");
+    }
+
+    #[test]
+    fn back_leads_from_the_models_to_the_connection_and_then_out() {
+        let mut panel = GrokBuildSettingsPanel::new(Some(GrokBuildAnswerSettings {
+            model: "grok-4.7".into(),
+        }));
+        panel.action(Action::Open);
+        panel.models = Some(vec!["grok-4.7".into()]);
+        assert_eq!(panel.step(), Step::Models);
+        assert!(panel.action(Action::Back).is_none());
+        assert_eq!(panel.step(), Step::Connection);
+        assert!(panel.open);
+        panel.action(Action::Back);
+        assert!(!panel.open);
     }
 }

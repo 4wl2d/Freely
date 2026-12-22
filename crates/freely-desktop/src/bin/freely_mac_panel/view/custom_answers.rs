@@ -4,11 +4,12 @@ mod controls;
 #[cfg(test)]
 mod tests;
 
+use crate::native::provider_fields::Field;
 use crate::native::NativePanel;
 use crate::provider_store;
 use crate::view::text;
 use crate::Message;
-pub(crate) use controls::{control, render};
+pub(crate) use controls::render;
 use freely_desktop::answer_check::Issue;
 use freely_llm::{
     desktop_custom_answer_keychain, validate_credential, CredentialStoring, CustomAnswerConnection,
@@ -22,7 +23,7 @@ use freely_storage::{CustomAnswerAuth, CustomAnswerEndpoint, CustomAnswerSetting
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use zeroize::Zeroizing;
 
-const MODELS_PER_PAGE: usize = 8;
+use super::api_answers::editor::{self, Shelf};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Authentication {
@@ -45,6 +46,9 @@ pub enum Action {
     ConfirmTest(u64),
     Edit(u64),
     Disconnect(u64),
+    ConfirmDisconnect(u64),
+    CancelDisconnect,
+    RemoveUnusedKey(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -77,7 +81,19 @@ struct Review {
 struct Catalogue {
     endpoint: CustomAnswerEndpoint,
     models: Vec<String>,
-    page: usize,
+    shelf: Shelf,
+    /// The listed model now in the model field.
+    chosen: Option<usize>,
+}
+
+impl Catalogue {
+    /// Marks the model already in the field and puts it first.
+    fn choose(&mut self, model: &str) {
+        self.chosen = self.models.iter().position(|id| id == model);
+        if self.chosen.is_some() {
+            self.shelf.open_at(self.chosen);
+        }
+    }
 }
 
 enum Request {
@@ -96,15 +112,59 @@ enum Status {
     Editing,
     Reviewing(Box<Review>),
     LoadingModels,
-    Verifying,
+    Verifying(Box<CustomAnswerSettings>),
     Saving {
         proposed: Option<CustomAnswerSettings>,
         staged: Option<CustomAnswerEndpoint>,
     },
+    /// The new connection is in use, so the editor has nothing left to say.
     Saved,
-    CleanupWarning,
+    /// The connection is gone, and so is the editor's reason to stay.
+    Disconnected,
+    /// A key that nothing uses could not be deleted. None when it belongs to
+    /// another connection, whose own page removes it.
+    UnusedKey {
+        key: Option<CustomAnswerEndpoint>,
+        again: bool,
+    },
+    KeyRemoved,
     Reload,
     Error(Failure),
+}
+
+impl Status {
+    /// Another model answers a problem with the last one.
+    fn settle_model(&mut self) {
+        if matches!(self, Self::Error(error) if error.part() == Part::Model) {
+            *self = Self::Editing;
+        }
+    }
+}
+
+/// The part of the form a problem is about, so it is said there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    Address,
+    Key,
+    Model,
+    /// Not something the form can settle.
+    Settings,
+}
+
+impl Failure {
+    fn part(self) -> Part {
+        match self {
+            Self::Address | Self::Connection(Issue::Unreachable) => Part::Address,
+            Self::Connection(issue) if issue.access_denied() => Part::Key,
+            Self::Authentication | Self::Key => Part::Key,
+            Self::Connection(_)
+            | Self::Model
+            | Self::ModelUnavailable
+            | Self::Catalogue
+            | Self::Verification => Part::Model,
+            Self::Changed | Self::Vault | Self::Publication | Self::Worker => Part::Settings,
+        }
+    }
 }
 
 pub(crate) struct CustomAnswers {
@@ -121,6 +181,8 @@ pub(crate) struct CustomAnswers {
     status: Status,
     revision: u64,
     cancel: Option<oneshot::Sender<()>>,
+    pub(crate) origin: editor::Origin,
+    confirming: bool,
 }
 
 impl CustomAnswers {
@@ -139,6 +201,8 @@ impl CustomAnswers {
             status: Status::Editing,
             revision: 0,
             cancel: None,
+            origin: editor::Origin::default(),
+            confirming: false,
         }
     }
 
@@ -146,6 +210,7 @@ impl CustomAnswers {
         Self {
             rejected: self.rejected() && self.saved == saved,
             revision: self.revision.wrapping_add(1),
+            origin: self.origin,
             ..Self::new(saved)
         }
     }
@@ -165,28 +230,56 @@ impl CustomAnswers {
     pub(crate) fn busy(&self) -> bool {
         matches!(
             self.status,
-            Status::LoadingModels | Status::Verifying | Status::Saving { .. }
+            Status::LoadingModels | Status::Verifying(_) | Status::Saving { .. }
         )
+    }
+
+    /// Nothing is left to do or to read here.
+    pub(crate) fn settled(&self) -> bool {
+        self.open && matches!(self.status, Status::Saved | Status::Disconnected)
+    }
+
+    /// Who is being asked, from the question until the answer is saved.
+    fn reviewed(&self) -> Option<&CustomAnswerSettings> {
+        match &self.status {
+            Status::Reviewing(review) => Some(&review.settings),
+            Status::Verifying(settings) => Some(settings),
+            Status::Saving { proposed, .. } => proposed.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The answered question stays while the connection is removed.
+    fn disconnecting(&self) -> bool {
+        matches!(self.status, Status::Saving { proposed: None, .. })
     }
 
     pub(crate) fn awaiting_save_receipt(&self) -> bool {
         matches!(self.status, Status::Saving { .. })
     }
 
+    /// Back leaves the editor except while a save is on its way: Settings
+    /// and the other editors stay closed until its result arrives.
+    fn can_go_back(&self) -> bool {
+        !self.awaiting_save_receipt()
+    }
+
     pub(crate) fn close(&mut self, panel: &NativePanel) {
         if self.open {
             self.open = false;
             self.refresh_fields(panel);
+            panel.forget_speech_text();
         }
         self.revision = self.revision.wrapping_add(1);
         self.catalogue = None;
         self.staged = None;
+        self.confirming = false;
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(());
         }
         if !matches!(
             self.status,
-            Status::Saving { .. } | Status::Reload | Status::CleanupWarning
+            Status::Saving { .. } | Status::Reload | Status::UnusedKey { .. }
         ) {
             self.status = Status::Editing;
         }
@@ -204,8 +297,9 @@ impl CustomAnswers {
         self.expected = Some(expected);
         self.open = true;
         self.use_saved_key = true;
+        self.confirming = false;
         let saved = self.saved.as_ref();
-        self.authentication = saved.map(|saved| authentication(&saved.endpoint));
+        self.authentication = Some(initial_authentication(saved));
         self.set_fields(
             saved.map_or("", |saved| saved.endpoint.base_url.as_str()),
             saved.map_or("", |saved| saved.model.as_str()),
@@ -214,6 +308,10 @@ impl CustomAnswers {
         );
         panel.clear_speech_key();
         self.refresh_fields(panel);
+        // A new server starts with its address.
+        if self.saved.is_none() {
+            panel.focus_speech_route_detail();
+        }
     }
 
     pub(crate) fn action(
@@ -223,10 +321,26 @@ impl CustomAnswers {
         language: MeetingLanguage,
         send: UnboundedSender<Message>,
     ) -> Option<PanelEvent> {
+        let asking = self.confirming && self.saved.is_some();
+        // Any other step withdraws an open disconnect question.
+        if !matches!(action, Action::Disconnect(_) | Action::ConfirmDisconnect(_)) {
+            self.confirming = false;
+        }
+        let checks_form = matches!(action, Action::LoadModels | Action::Review);
         match action {
-            Action::Close => {
-                self.close(panel);
+            // Escape sends the same action as Back, which waits for a save.
+            Action::Close if self.can_go_back() => {
+                if !asking && !self.leave_review() {
+                    self.close(panel);
+                }
+                self.refresh_fields(panel);
                 return None;
+            }
+            // The way back from a review also stops the test it started.
+            Action::Edit(revision)
+                if matches!(self.status, Status::Verifying(_)) && revision == self.revision =>
+            {
+                self.leave_review();
             }
             _ if !self.open || self.busy() || self.needs_reload() => return None,
             Action::ConfirmTest(revision) => {
@@ -279,7 +393,7 @@ impl CustomAnswers {
             }
             Action::ChooseModel { revision, index } => {
                 if revision == self.revision {
-                    if let Some(catalogue) = &self.catalogue {
+                    if let Some(catalogue) = &mut self.catalogue {
                         let current = parse_address(&panel.speech_route_detail()).ok();
                         if current
                             .as_ref()
@@ -289,6 +403,8 @@ impl CustomAnswers {
                         {
                             if let Some(model) = catalogue.models.get(index) {
                                 panel.set_speech_model(model, language, false);
+                                catalogue.chosen = Some(index);
+                                self.status.settle_model();
                             }
                         } else {
                             self.catalogue = None;
@@ -298,36 +414,37 @@ impl CustomAnswers {
             }
             Action::PageUp | Action::PageDown => {
                 if let Some(catalogue) = self.catalogue.as_mut() {
-                    let last_page = catalogue
-                        .models
-                        .len()
-                        .div_ceil(MODELS_PER_PAGE)
-                        .saturating_sub(1);
-                    catalogue.page = match action {
-                        Action::PageUp => catalogue.page.saturating_sub(1),
-                        _ => (catalogue.page + 1).min(last_page),
+                    let page = catalogue.shelf.shown(&catalogue.models).page;
+                    let next = match action {
+                        Action::PageUp => page.saturating_sub(1),
+                        _ => page + 1,
                     };
+                    catalogue.shelf.turn(next, &catalogue.models);
                 }
             }
             Action::Review => {
                 let model = panel.speech_model();
-                if !freely_storage::valid_local_model_id(&model) {
-                    self.status = Status::Error(Failure::Model);
-                } else {
-                    match self.prepare_route(panel).and_then(|route| {
-                        let settings = CustomAnswerSettings::new(route.endpoint.clone(), model)
-                            .map_err(|_| Failure::Model)?;
-                        Ok(Review { route, settings })
-                    }) {
-                        Ok(review) => {
-                            self.revision = self.revision.wrapping_add(1);
-                            self.status = Status::Reviewing(Box::new(review));
-                        }
-                        Err(error) => self.status = Status::Error(error),
+                // The first gap from the top of the form is the one to fill.
+                match self.prepare_route(panel).and_then(|route| {
+                    let settings = CustomAnswerSettings::new(route.endpoint.clone(), model)
+                        .map_err(|_| Failure::Model)?;
+                    Ok(Review { route, settings })
+                }) {
+                    Ok(review) => {
+                        self.revision = self.revision.wrapping_add(1);
+                        self.status = Status::Reviewing(Box::new(review));
                     }
+                    Err(error) => self.status = Status::Error(error),
                 }
             }
-            Action::Disconnect(revision) if self.saved.is_some() && self.revision == revision => {
+            Action::RemoveUnusedKey(revision) => self.remove_unused_key(revision, retire_key),
+            Action::Disconnect(revision) => {
+                // The question clears the key field. A replacement that was
+                // typed must not turn into the saved key.
+                self.use_saved_key &= !panel.has_speech_key_input();
+                self.ask_to_disconnect(revision);
+            }
+            Action::ConfirmDisconnect(revision) if self.confirms_disconnect(revision) => {
                 let event = self.begin_save(None, None);
                 self.refresh_fields(panel);
                 return event;
@@ -335,7 +452,76 @@ impl CustomAnswers {
             _ => {}
         }
         self.refresh_fields(panel);
+        // What the form still needs gets the keyboard, and with it a place in
+        // sight. Only the check that found it moves the keyboard there: with
+        // the problem still on the page, every other field stays reachable.
+        if let (true, Status::Error(error)) = (checks_form, &self.status) {
+            show_problem(panel, error.part());
+            match error.part() {
+                Part::Address => panel.focus_speech_route_detail(),
+                Part::Key => panel.focus_speech_key(),
+                Part::Model => panel.focus_speech_model(),
+                Part::Settings => {}
+            }
+        }
         None
+    }
+
+    /// The name of the model is also the way to it in a long list.
+    pub(super) fn find(&mut self, typed: &str) {
+        if self.busy() || !self.open {
+            return;
+        }
+        if let Some(catalogue) = &mut self.catalogue {
+            catalogue.shelf.find(typed);
+            let typed = catalogue.shelf.typed();
+            catalogue.chosen = catalogue.models.iter().position(|model| model == typed);
+        }
+    }
+
+    /// What was wrong with a field is out of date once it changes. Another
+    /// address or key also asks for its own list of models.
+    pub(super) fn typed_in(&mut self, field: Field) {
+        if self.busy() || !self.open {
+            return;
+        }
+        if matches!(field, Field::Route | Field::Key) {
+            self.catalogue = None;
+        }
+        if matches!(&self.status, Status::Error(error) if match error.part() {
+            Part::Address => field == Field::Route,
+            // A server that wants a key may be the wrong server.
+            Part::Key => matches!(field, Field::Route | Field::Key),
+            Part::Model => field == Field::Model,
+            Part::Settings => false,
+        }) {
+            self.status = Status::Editing;
+        }
+    }
+
+    /// The first field from the top of the form that still waits for its
+    /// text. An address that cannot be one is said by the check.
+    fn missing(&self, address: &str, typed_key: bool, model: &str) -> Option<Field> {
+        if address.trim().is_empty() {
+            return Some(Field::Route);
+        }
+        let address = parse_address(address).ok()?;
+        let keyed = self.authentication == Some(Authentication::ApiKey);
+        let held = self.staged_for(&address).is_some() || self.saved_for(&address).is_some();
+        if keyed && !typed_key && !held {
+            return Some(Field::Key);
+        }
+        model.trim().is_empty().then_some(Field::Model)
+    }
+
+    /// Asks before removing the saved server. A stale button asks nothing.
+    fn ask_to_disconnect(&mut self, revision: u64) {
+        self.confirming = self.saved.is_some() && self.revision == revision;
+    }
+
+    /// True once, when the visible question still names the saved server.
+    fn confirms_disconnect(&mut self, revision: u64) -> bool {
+        std::mem::take(&mut self.confirming) && self.saved.is_some() && self.revision == revision
     }
 
     fn prepare_route(&mut self, panel: &NativePanel) -> Result<PreparedRoute, Failure> {
@@ -367,26 +553,48 @@ impl CustomAnswers {
             self.staged = Some(route.clone());
             return Ok(route);
         }
-        if let Some(staged) = self
-            .staged
-            .take()
-            .filter(|slot| slot.endpoint.base_url == address)
-        {
-            self.staged = Some(staged.clone());
-            return Ok(staged);
+        if self.staged_for(&address).is_none() {
+            self.staged = None;
         }
-        self.saved
-            .as_ref()
-            .filter(|saved| {
-                self.use_saved_key
-                    && saved.endpoint.base_url == address
-                    && authentication(&saved.endpoint) == mode
-            })
-            .map(|saved| PreparedRoute {
-                endpoint: saved.endpoint.clone(),
-                key: None,
+        self.staged
+            .clone()
+            .or_else(|| {
+                Some(PreparedRoute {
+                    endpoint: self.saved_for(&address)?.endpoint.clone(),
+                    key: None,
+                })
             })
             .ok_or(Failure::Key)
+    }
+
+    /// The key that was entered for this very address.
+    fn staged_for(&self, address: &str) -> Option<&PreparedRoute> {
+        self.staged
+            .as_ref()
+            .filter(|staged| staged.endpoint.base_url == address)
+    }
+
+    /// The saved server, while its key goes to this very address.
+    fn saved_for(&self, address: &str) -> Option<&CustomAnswerSettings> {
+        self.saved.as_ref().filter(|saved| {
+            self.use_saved_key
+                && saved.endpoint.base_url == address
+                && authentication(&saved.endpoint) == Authentication::ApiKey
+        })
+    }
+
+    /// Back from the review, or from the test it started, to the form. The
+    /// form still has its address and model. False when it already shows.
+    fn leave_review(&mut self) -> bool {
+        if !matches!(self.status, Status::Reviewing(_) | Status::Verifying(_)) {
+            return false;
+        }
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.status = Status::Editing;
+        true
     }
 
     fn take_review(&mut self, revision: u64) -> Option<Review> {
@@ -404,7 +612,10 @@ impl CustomAnswers {
         let revision = self.revision;
         let (status, route) = match &request {
             Request::Catalogue(route) => (Status::LoadingModels, route),
-            Request::Verify(review) => (Status::Verifying, &review.route),
+            Request::Verify(review) => (
+                Status::Verifying(Box::new(review.settings.clone())),
+                &review.route,
+            ),
         };
         self.checking_saved = self
             .saved
@@ -444,13 +655,14 @@ impl CustomAnswers {
     ) -> Option<PanelEvent> {
         if !self.open
             || revision != self.revision
-            || !matches!(self.status, Status::LoadingModels | Status::Verifying)
+            || !matches!(self.status, Status::LoadingModels | Status::Verifying(_))
         {
             return None;
         }
         self.cancel = None;
         let event = match result {
-            Ok(Response::Catalogue(catalogue)) => {
+            Ok(Response::Catalogue(mut catalogue)) => {
+                catalogue.choose(&panel.speech_model());
                 self.catalogue = Some(catalogue);
                 self.status = Status::Editing;
                 None
@@ -468,6 +680,10 @@ impl CustomAnswers {
             }
         };
         self.refresh_fields(panel);
+        // The answer comes on its own, so the keyboard stays where it is.
+        if let Status::Error(error) = &self.status {
+            show_problem(panel, error.part());
+        }
         event
     }
 
@@ -527,8 +743,9 @@ impl CustomAnswers {
         let Status::Saving { proposed, staged } = &self.status else {
             return false;
         };
-        let cleanup_failed = rejected_staged_key(staged.as_ref(), &result)
-            .is_some_and(|endpoint| !delete_key(endpoint));
+        let left = rejected_staged_key(staged.as_ref(), &result)
+            .filter(|endpoint| !delete_key(endpoint))
+            .cloned();
         let selected = match result {
             Ok(update) if update.saved == *proposed => {
                 self.saved = update.saved;
@@ -543,25 +760,32 @@ impl CustomAnswers {
                     grok_build_answer: None,
                     custom_answer: self.saved.clone(),
                 });
-                let retired_key_remains = !update.durability_warning
-                    && update
-                        .retired_custom_answer
-                        .as_ref()
-                        .is_some_and(|retired| !retire_key(&retired.endpoint));
+                let unused = update
+                    .retired_custom_answer
+                    .filter(|_| !update.durability_warning)
+                    .map(|retired| retired.endpoint)
+                    .filter(|key| !retire_key(key));
                 self.status = if update.durability_warning {
                     Status::Reload
-                } else if retired_key_remains || prior_api_cleanup_failed {
-                    Status::CleanupWarning
+                } else if unused.is_some() || prior_api_cleanup_failed {
+                    Status::UnusedKey {
+                        key: unused,
+                        again: false,
+                    }
+                } else if self.saved.is_none() {
+                    Status::Disconnected
                 } else {
                     Status::Saved
                 };
                 self.saved.is_some()
             }
             Err(ApiAnswerSettingsFailure::Rejected(_)) => {
-                self.status = if cleanup_failed {
-                    Status::CleanupWarning
-                } else {
-                    Status::Error(Failure::Publication)
+                self.status = match left {
+                    Some(key) => Status::UnusedKey {
+                        key: Some(key),
+                        again: false,
+                    },
+                    None => Status::Error(Failure::Publication),
                 };
                 false
             }
@@ -586,12 +810,37 @@ impl CustomAnswers {
         durability_warning: bool,
     ) -> bool {
         self.saved = None;
-        let failed =
-            !durability_warning && retired.is_some_and(|retired| !retire_key(&retired.endpoint));
-        if failed && !self.open && !self.busy() {
-            self.status = Status::CleanupWarning;
+        let unused = retired
+            .filter(|_| !durability_warning)
+            .map(|retired| &retired.endpoint)
+            .filter(|key| !retire_key(key));
+        if let Some(key) = unused.filter(|_| !self.open && !self.busy()) {
+            self.status = Status::UnusedKey {
+                key: Some(key.clone()),
+                again: false,
+            };
         }
-        failed
+        unused.is_some()
+    }
+
+    /// `retire` deletes the key, unless a connection uses it again by now.
+    fn remove_unused_key(
+        &mut self,
+        revision: u64,
+        retire: impl FnOnce(&CustomAnswerEndpoint) -> bool,
+    ) {
+        if let Status::UnusedKey {
+            key: Some(key),
+            again,
+        } = &mut self.status
+        {
+            if revision == self.revision {
+                *again = true;
+                if retire(key) {
+                    self.status = Status::KeyRemoved;
+                }
+            }
+        }
     }
 
     fn set_fields(
@@ -604,13 +853,15 @@ impl CustomAnswers {
         let label = text(language, "Server address", "Адрес сервера");
         panel.set_speech_model(model, language, false);
         panel.set_speech_route_detail(address, label, "https://server.example/v1/");
-        let key_label = text(language, "API key", "Ключ API");
-        panel.set_speech_key_label(key_label, key_label);
+        panel.set_speech_key_label(text(language, "API key", "Ключ API"), "");
     }
 
     fn refresh_fields(&self, panel: &NativePanel) {
         // This editor and the speech settings share three AppKit fields.
-        let visible = self.open && !matches!(self.status, Status::Reviewing(_));
+        let visible = self.open
+            && self.reviewed().is_none()
+            && !self.disconnecting()
+            && !(self.confirming && self.saved.is_some());
         let editable = visible && !self.busy() && !self.needs_reload();
         panel.show_speech_fields(
             visible,
@@ -634,10 +885,29 @@ fn rejected_staged_key<'a>(
     }
 }
 
+/// Brings a problem into sight, for a panel too small to show all fields.
+fn show_problem(panel: &NativePanel, part: Part) {
+    let fields = &panel.provider_fields;
+    match part {
+        Part::Address => fields.show(Field::Route),
+        Part::Key => fields.show(Field::Key),
+        Part::Model => fields.show(Field::Model),
+        Part::Settings => fields.to_top(),
+    }
+}
+
 fn parse_address(value: &str) -> Result<String, Failure> {
     CustomAnswerEndpoint::new(value, CustomAnswerAuth::None)
         .map(|endpoint| endpoint.base_url)
         .map_err(|_| Failure::Address)
+}
+
+/// A new connection starts with an API key, the way most servers expect, so
+/// the first test never stops at "Choose how to connect".
+fn initial_authentication(saved: Option<&CustomAnswerSettings>) -> Authentication {
+    saved.map_or(Authentication::ApiKey, |saved| {
+        authentication(&saved.endpoint)
+    })
 }
 
 fn authentication(endpoint: &CustomAnswerEndpoint) -> Authentication {
@@ -713,7 +983,8 @@ async fn check(request: Request) -> Result<Response, Failure> {
             Ok(Response::Catalogue(Catalogue {
                 endpoint: route.endpoint,
                 models,
-                page: 0,
+                shelf: Shelf::default(),
+                chosen: None,
             }))
         }
         Request::Verify(review) => {

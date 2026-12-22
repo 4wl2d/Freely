@@ -23,6 +23,9 @@ PROBE = RESULTS / "probe"
 STATUS_FIELDS = ("host_pid", "panel_pid", "session_pid", "revision", "visible",
                  "desired_visible", "session_status", "transcript_segments",
                  "audio_seconds", "generation_status", "draft_utf16_len", "route")
+# A request waits for its model under one of these. The second one replaces an
+# answer whose transcript was corrected before the first words arrived.
+AWAITING_MODEL = ("Waiting for response", "Selected conversation was corrected · answering again")
 
 
 def require(condition, reason):
@@ -182,6 +185,17 @@ class Journey:
     def control(self, name, timeout=12):
         return wait("Control not available: " + name, lambda: self.controls().get("freely-" + name), timeout)
 
+    def actionable(self, name, failure, timeout=12):
+        # A disabled control keeps its node with AXEnabled false, for
+        # example a row while Freely saves a model. Wait until it can act.
+        node = self.control(name, timeout)
+        if node["enabled"]:
+            return node
+        def enabled():
+            current = self.controls().get("freely-" + name)
+            return current if current and current["enabled"] else None
+        return wait(failure + name, enabled, timeout)
+
     def press(self, name):
         # At a compact display size the controls share the transcript's
         # scroll area. Opening a long transcript jumps to its latest line.
@@ -192,14 +206,12 @@ class Journey:
             probe("scroll-up", int(bounds["X"] + bounds["Width"] * .5),
                   int(bounds["Y"] + bounds["Height"] * .65))
             self.record("scroll-to-meeting-controls", control=name)
-        node = self.control(name)
-        require(node["enabled"], "Disabled action: " + name)
+        node = self.actionable(name, "Disabled action: ")
         probe("press", self.panel, node["id"])
         time.sleep(.15)
 
     def click(self, name):
-        node = self.control(name)
-        require(node["enabled"], "Disabled control: " + name)
+        node = self.actionable(name, "Disabled control: ")
         x, y, width, height = node["frame"]
         require(width > 0 and height > 0, "Missing rendered hit target")
         probe("click", x + width // 2, y + height // 2)
@@ -1028,13 +1040,13 @@ class Journey:
         self.screenshot("04-custom-review")
         require(server.calls == 0, "A chat request preceded explicit approval")
         self.press("custom-answer-send-test")
-        self.control("custom-answer-disconnect")
+        # A connection in use closes its editor.
+        self.control("welcome-continue")
         require(server.calls == 1, "Expected one approved connection test")
         require(b"freely-guest-fixture" not in (PROFILE / "settings.json").read_bytes(),
                 "Credential reached the preferences document")
         self.screenshot("04-provider-verified")
         self.record("custom-verified", key=use_key, rejections=server.rejections)
-        self.press("custom-answer-back")
         self.press("welcome-continue")
 
     def connect(self, stack):
@@ -1067,13 +1079,12 @@ class Journey:
         self.press("local-load")
         self.press("local-model-0")
         self.press("local-verify")
-        self.control("local-disconnect", timeout=90)
+        # A connection in use closes its editor.
+        self.control("welcome-continue", timeout=90)
         self.screenshot("04-provider-verified")
         self.record("connected-after-retry", provider=kind)
         self.transition(False, lambda: self.press("meeting-hide"), "provider-hide")
         self.transition(True, lambda: self.menu(self.show), "provider-menu-show")
-        self.control("local-disconnect")
-        self.press("local-back")
         self.press("welcome-continue")
 
     def start(self):
@@ -1157,9 +1168,9 @@ class Journey:
         self.llama.send_signal(signal.SIGSTOP)
         try:
             self.press("quick-hint")
-            wait("No pending model request", lambda: self.current()["generation_status"] == "Waiting for response")
+            wait("No pending model request", lambda: self.current()["generation_status"] in AWAITING_MODEL)
             hidden = self.transition(False, lambda: probe("toggle"), "streaming-hide")
-            require(hidden["generation_status"] == "Waiting for response", "Pending answer was lost during Hide")
+            require(hidden["generation_status"] in AWAITING_MODEL, "Pending answer was lost during Hide")
             return hidden
         finally:
             self.llama.send_signal(signal.SIGCONT)
@@ -1261,6 +1272,9 @@ class Journey:
                 self.press("end-cancel")
                 self.current()
                 self.press("meeting-end")
+                # The End page suggests Transcript when there is one. Choose
+                # Nothing so the outcome button ends without saving.
+                self.press("end-keep-nothing")
                 self.press("end-without-saving")
                 wait("Meeting did not end", lambda: status()["session_pid"] is None)
                 self.session = None
@@ -1315,7 +1329,7 @@ class Journey:
         probe("activate", self.panel)
         wait("Panel not active", lambda: probe("check")["front"] == "local.freely.app.panel")
         # App activation alone leaves the passive window without key focus.
-        # Click the Prepare your meeting heading before sending Command+K.
+        # Click the page's headline before sending Command+K.
         bounds = self.frame()
         probe("click", int(bounds["X"]) + 76, int(bounds["Y"]) + 74)
         probe("actions")
@@ -1341,7 +1355,7 @@ class Journey:
         require(state["host_pid"] != self.host and state["panel_pid"] != self.panel,
                 "Quit did not retire the old processes")
         self.host, self.panel, self.window = state["host_pid"], state["panel_pid"], None
-        self.control("microphone-off")
+        self.control("preparation-status")
         require("freely-welcome-local" not in self.controls(), "Completed onboarding reappeared")
         self.screenshot("11-next-launch")
         actual = self.frame()
@@ -1360,7 +1374,7 @@ class Journey:
         state = wait("Locked relaunch failed", visible_panel, timeout=30)
         require(state["host_pid"] != self.host and state["panel_pid"] != self.panel, "Old host or panel survived")
         self.host, self.panel, self.window = state["host_pid"], state["panel_pid"], None
-        self.control("microphone-off")
+        self.control("preparation-status")
         require("freely-unlock-position" not in self.controls(), "Guide control appeared after setup")
         require(self.frame() == actual and self.drag(70, 80, precise=True, source="title") == actual,
                 "Relaunch or Option bypassed the position lock")

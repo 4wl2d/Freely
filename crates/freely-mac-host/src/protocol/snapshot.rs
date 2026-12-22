@@ -108,6 +108,11 @@ pub struct SessionSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_source_retries: Vec<AudioSourceRetry>,
     pub error: Option<String>,
+    /// Changes for every answer request refused without an answer, also
+    /// when the refusal repeats the words already in `error`. Zero for
+    /// helpers that do not count refusals.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub refusal_revision: u64,
     pub answer: String,
     #[serde(default, skip_serializing_if = "AnswerControls::is_empty")]
     pub answer_controls: AnswerControls,
@@ -135,6 +140,10 @@ pub struct SessionSnapshot {
     pub cloud_speech_revoked: bool,
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 pub type AnswerGenerationId = [u8; 16];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +158,9 @@ pub struct AnswerControls {
     pub new_answer_available: bool,
     #[serde(default)]
     pub can_detail: bool,
+    /// Nobody asked for the newest answer: it started by itself.
+    #[serde(default)]
+    pub automatic: bool,
 }
 
 impl AnswerControls {
@@ -174,6 +186,22 @@ pub enum AnswerRetry {
 }
 
 impl SessionSnapshot {
+    /// Whether the meeting stopped sending audio for good. It stays paused,
+    /// because nothing listens any more, and its words can still be asked
+    /// about.
+    fn only_answers(&self) -> bool {
+        self.status == SessionStatus::Paused && self.cloud_speech_revoked && !self.system_paused
+    }
+
+    pub fn accepts_questions(&self) -> bool {
+        self.status.accepts_questions() || self.only_answers()
+    }
+
+    /// Paused until somebody resumes it.
+    pub fn is_paused(&self) -> bool {
+        self.status == SessionStatus::Paused && !self.only_answers()
+    }
+
     pub fn source_action(&self, source: MeetingAudioSource) -> Option<MeetingAudioAction> {
         if self.system_paused || self.cloud_speech_revoked || self.active_session_id().is_none() {
             return None;
@@ -199,13 +227,19 @@ impl SessionSnapshot {
     }
 
     pub fn export_session_id(&self, document: &ExportDocument) -> Option<&str> {
-        match document {
-            ExportDocument::Transcript => self.transcript_export_id.as_deref(),
-            ExportDocument::Summary { answer_id } => self
-                .summary_export
+        let transcript = self.transcript_export_id.as_deref();
+        let summary = |answer_id: &String| {
+            self.summary_export
                 .as_ref()
                 .filter(|summary| &summary.answer_id == answer_id)
-                .map(|summary| summary.session_id.as_str()),
+                .map(|summary| summary.session_id.as_str())
+        };
+        match document {
+            ExportDocument::Transcript => transcript,
+            ExportDocument::TranscriptWithSummary { answer_id } => {
+                transcript.filter(|id| summary(answer_id) == Some(*id))
+            }
+            ExportDocument::Summary { answer_id } => summary(answer_id),
         }
     }
 }

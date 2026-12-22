@@ -110,7 +110,7 @@ impl SessionCoordinator {
     ) {
         let epoch = st.lifecycle.epoch();
         st.source_mut(source).desired_running = running;
-        self.advance_source_locked(st, source, epoch);
+        self.retire_source_locked(st, source, epoch, true);
         if !running {
             let elapsed = (monotonic_uptime_seconds() - st.session_origin).max(0.0);
             st.source_mut(source).paused_at.get_or_insert(elapsed);
@@ -127,11 +127,23 @@ impl SessionCoordinator {
         self.launch_source_operation_locked(st, source);
     }
 
+    /// Retire a source that failed or whose meeting ended, together with the
+    /// words that its recognizer had not finished.
     pub(super) fn advance_source_locked(
         &self,
         st: &mut SessionState,
         source: AudioSource,
         epoch: SessionEpoch,
+    ) {
+        self.retire_source_locked(st, source, epoch, false);
+    }
+
+    fn retire_source_locked(
+        &self,
+        st: &mut SessionState,
+        source: AudioSource,
+        epoch: SessionEpoch,
+        keep_live_words: bool,
     ) {
         let capture = st.source_mut(source);
         capture.epoch = SourceEpoch::new(capture.epoch.raw_value().wrapping_add(1));
@@ -144,10 +156,13 @@ impl SessionCoordinator {
                 .cancel_token()
                 .store(true, Ordering::Release);
         }
-        let update = self
-            .conversation
-            .lock()
-            .set_source_epoch(capture.epoch, source, epoch);
+        let mut conversation = self.conversation.lock();
+        let update = if keep_live_words {
+            conversation.pause_source_epoch(capture.epoch, source, epoch)
+        } else {
+            conversation.set_source_epoch(capture.epoch, source, epoch)
+        };
+        drop(conversation);
         if update.result == ReconciliationResult::Accepted {
             // Publish retirements even while paused, without triggering new
             // automatic requests while a capture source is being torn down.

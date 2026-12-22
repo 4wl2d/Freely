@@ -109,7 +109,7 @@ fn stop_cloud_audio_tracks_starting_owner_and_retires_with_layout_phase_or_pendi
         ..recovering
     });
     let target = Target::RevokeCloudSpeech;
-    let samples = || one_sample(target, "Stop cloud audio", Rect::new(1., 2., 160., 24.));
+    let samples = || one_sample(target, "Stop sending audio…", Rect::new(1., 2., 160., 24.));
     let mut published = Published::default();
     published.update(Some(preparing_scope.clone()), samples());
     let id = target.id(published.generation);
@@ -292,6 +292,7 @@ fn starting_a_local_or_cloud_meeting_offers_end_to_its_own_worker_only() {
 #[test]
 fn starting_end_dialog_allows_continue_and_discard_but_never_exports() {
     use crate::windows_app::accessibility::EndDialog;
+    use crate::windows_app::meeting_layout::EndCopy;
     let worker = Meeting::surface_fixture();
     let replacement = Meeting::surface_fixture();
     let dialog = EndDialog {
@@ -302,6 +303,8 @@ fn starting_end_dialog_allows_continue_and_discard_but_never_exports() {
         // has no session ID. File export requires a real session.
         transcript_available: true,
         summary: Some(freely_core::GenerationId::new()),
+        copy: EndCopy::Nothing,
+        plain_text: false,
     };
     let scope = Scope::EndDialog(dialog.clone());
     let stale = [

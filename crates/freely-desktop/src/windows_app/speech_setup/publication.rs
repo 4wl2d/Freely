@@ -1,7 +1,9 @@
 //! Publish a verified speech connection or switch back to local processing.
 //! Only retire a vault entry after reading back the exact committed route.
-use freely_desktop::cloud_speech::same_credential;
-use freely_llm::{CredentialStoreError, CredentialStoring};
+use super::SETTINGS_CHANGED;
+use crate::windows_app::answer_setup::unused_key::{Retired, UnusedKey};
+use freely_desktop::cloud_speech::{cloud_speech_credential_store, same_credential};
+use freely_llm::CredentialStoring;
 use freely_storage::{
     CloudSpeechProvider, CloudSpeechSettings, DesktopSettings, DesktopSettingsStore,
 };
@@ -15,7 +17,7 @@ pub(super) fn publish_speech_selection(
     verified_language: Option<&str>,
     candidate: Option<(CloudSpeechSettings, Option<Zeroizing<String>>)>,
     vault: impl Fn(&CloudSpeechSettings) -> Arc<dyn CredentialStoring>,
-) -> anyhow::Result<Option<CredentialStoreError>> {
+) -> anyhow::Result<Option<UnusedKey>> {
     let mut writer = store.open_writer()?;
     let mut next = store.read_existing()?;
     if next.cloud_speech.as_ref() != previous
@@ -23,7 +25,7 @@ pub(super) fn publish_speech_selection(
             .is_some_and(|expected| expected != next.preferences.audio.speech_language)
     {
         *current = next;
-        anyhow::bail!("The saved speech settings changed. Verify the selected connection again.");
+        anyhow::bail!(SETTINGS_CHANGED);
     }
     let previous = next.cloud_speech.take();
     let candidate_vault = if let Some((settings, key)) = candidate {
@@ -77,15 +79,39 @@ pub(super) fn publish_speech_selection(
         matches_selection,
         "The speech selection could not be confirmed on disk."
     );
-    Ok(previous
-        .filter(CloudSpeechSettings::requires_credential)
-        .filter(|previous| {
-            !current
-                .cloud_speech
-                .as_ref()
-                .is_some_and(|selected| same_credential(selected, previous))
-        })
-        .and_then(|previous| vault(&previous).delete().err()))
+    let left =
+        previous.filter(|previous| unused(previous, current) && vault(previous).delete().is_err());
+    Ok(UnusedKey::of(left.map(Retired::Speech)))
+}
+
+/// Nothing saved needs the key of `previous`, which had one.
+fn unused(previous: &CloudSpeechSettings, saved: &DesktopSettings) -> bool {
+    previous.requires_credential()
+        && !saved
+            .cloud_speech
+            .as_ref()
+            .is_some_and(|selected| same_credential(selected, previous))
+}
+
+/// Deletes the key of a service that was left. Recheck under the writer lock
+/// in case another settings window has selected it again.
+pub(in crate::windows_app) fn retire_speech_key(
+    store: &DesktopSettingsStore,
+    previous: &CloudSpeechSettings,
+) -> anyhow::Result<()> {
+    retire_with(store, previous, cloud_speech_credential_store)
+}
+
+fn retire_with(
+    store: &DesktopSettingsStore,
+    previous: &CloudSpeechSettings,
+    vault: impl Fn(&CloudSpeechSettings) -> Arc<dyn CredentialStoring>,
+) -> anyhow::Result<()> {
+    let _writer = store.open_writer()?;
+    if unused(previous, &store.read_existing()?) {
+        vault(previous).delete()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -310,6 +336,28 @@ mod tests {
             new_vault.load().unwrap().as_deref(),
             Some("fixture-verified-key")
         );
+    }
+
+    #[test]
+    fn a_kept_key_is_deleted_later_unless_its_service_is_in_use_again() {
+        let kept = compatible(
+            "https://speech.invalid/Team/audio/transcriptions",
+            CompatibleSpeechAuthentication::ApiKey,
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let store = DesktopSettingsStore::new(directory.path());
+        let mut saved = DesktopSettings::default();
+        saved.cloud_speech = Some(kept.clone());
+        store.open_writer().unwrap().save(&saved).unwrap();
+        let vault = Arc::new(InMemoryCredentialStore::new(Some(
+            "fixture-kept-key".into(),
+        )));
+
+        retire_with(&store, &kept, |_| panic!("the key is in use")).unwrap();
+        saved.cloud_speech = Some(deepgram());
+        store.open_writer().unwrap().save(&saved).unwrap();
+        retire_with(&store, &kept, |_| vault.clone()).unwrap();
+        assert!(vault.load().unwrap().is_none());
     }
 
     #[test]

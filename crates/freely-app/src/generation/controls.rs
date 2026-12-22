@@ -11,7 +11,7 @@ use freely_core::{
 use freely_diag::{DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticValue};
 use std::sync::Arc;
 
-const DETAILED_INSTRUCTION: &str =
+pub(super) const DETAILED_INSTRUCTION: &str =
     " For this request, expand the answer with relevant reasoning and concrete examples where supported.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -66,6 +66,20 @@ impl GenerationCoordinator {
     fn clear_locked(&self, st: &mut GenerationState) {
         self.invalidate_foreground(st, true);
         st.retry = None;
+        // What the person removes from the page is not saved either. A summary
+        // that another answer replaced was not removed.
+        let removed = [
+            st.presentation.displayed(),
+            st.presentation.latest_replacement(),
+        ];
+        if st.written_summary.as_ref().is_some_and(|summary| {
+            removed
+                .into_iter()
+                .flatten()
+                .any(|answer| answer.id() == summary.generation)
+        }) {
+            st.written_summary = None;
+        }
         st.presentation.clear();
         st.visual_answers.clear();
         st.diagnostics = GenerationDiagnostics::idle();
@@ -128,6 +142,7 @@ impl GenerationCoordinator {
                     .push_str(DETAILED_INSTRUCTION);
                 saved.snapshot.estimated_tokens += DETAILED_INSTRUCTION.len();
                 intent.detailed = true;
+                intent.expanded = true;
                 self.enqueue_repeat_locked(&mut st, intent);
                 drop(st);
                 self.start_pending_if_possible();
@@ -221,6 +236,7 @@ impl GenerationCoordinator {
     fn enqueue_repeat_locked(&self, st: &mut GenerationState, mut intent: PendingIntent) {
         intent.manual = true;
         intent.speculative = false;
+        intent.renews = None;
         intent.created_at = monotonic_uptime_seconds();
         self.replace_pending(st, intent);
     }
@@ -244,7 +260,7 @@ impl GenerationCoordinator {
         }
     }
 
-    fn stoppable_answer(st: &GenerationState) -> Option<GenerationId> {
+    pub(super) fn stoppable_answer(st: &GenerationState) -> Option<GenerationId> {
         let active = st.presentation.active_identity()?;
         st.presentation
             .latest_replacement()
@@ -312,12 +328,6 @@ impl GenerationCoordinator {
     }
 
     pub(super) fn publish_answer(&self, st: &GenerationState) {
-        let summary_period = st.completed_summary.and_then(|(identity, period)| {
-            st.presentation
-                .displayed()
-                .filter(|answer| answer.identity == identity)
-                .map(|_| period)
-        });
         let retry = st
             .presentation
             .displayed()
@@ -341,8 +351,9 @@ impl GenerationCoordinator {
                 retry,
                 can_detail: self.can_detail(st),
                 new_answer_available: st.presentation.new_answer_available(),
+                automatic: st.retry.as_ref().is_some_and(|retry| !retry.intent.manual),
             },
-            summary_period,
+            written_summary: st.written_summary.clone(),
         });
     }
 }

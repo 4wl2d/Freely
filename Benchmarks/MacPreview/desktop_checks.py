@@ -335,7 +335,7 @@ def verify_editor(preview, evidence, receiver_pid):
     panel = preview.visible()["panel_pid"]
     evidence["frontmost_after_show"] = preview.desktop("frontmost")
     require(evidence["frontmost_after_show"]["pid"] == receiver_pid, "Passive Show moved focus off the test receiver")
-    evidence["transcript_click"] = preview.click(panel, "Transcript", 137, 182, aim_pointer=True)
+    evidence["transcript_click"] = preview.click(panel, "Transcript", 131, 143, aim_pointer=True)
     # Read the first click independently. The live panel publishes its route with the Hide snapshot.
     wait_for(lambda: preview.editor(panel), lambda editor: editor.get("present"), 3, "native panel readback")
     clicked = preview.hide()
@@ -363,7 +363,7 @@ def verify_editor(preview, evidence, receiver_pid):
         3,
         "fixture draft with native selection",
     )
-    evidence["hide_click"] = preview.click(panel, "Hide", 670, 28, aim_pointer=True)
+    evidence["hide_click"] = preview.click(panel, "Hide", 692, 28, aim_pointer=True)
     hidden = preview.hidden()
     normal_hide(hidden, panel)
     wait_for(preview.frontmost, lambda pid: pid == receiver_pid, 2, "restored foreground after Hide")
@@ -489,7 +489,7 @@ def verify_answer_scroll(preview, evidence):
     require(visible["generation_status"] == "Completed", "A completed fixture answer is required for the GPUI scroll check")
     first = visible["panel_pid"]
     if visible["route"] != "answer":
-        evidence["answer_click"] = preview.click(first, "Answer", 47, 182, aim_pointer=True)
+        evidence["answer_click"] = preview.click(first, "Answer", 47, 143, aim_pointer=True)
         routed = preview.hide()
         normal_hide(routed, first)
         require(routed["route"] == "answer", "The Answer click did not change the route")

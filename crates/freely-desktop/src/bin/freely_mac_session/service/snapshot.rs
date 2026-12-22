@@ -79,6 +79,7 @@ fn session_status(session: &SessionStatusSlice, allow_audio_retry: bool) -> Sess
             .error
             .as_deref()
             .map(|error| limited(error, 2048).into()),
+        refusal_revision: session.refusal_revision,
         elapsed_seconds: session.elapsed_seconds as u64,
         diagnostics_session_id: session
             .session_id
@@ -127,6 +128,7 @@ fn project_answer(
         frozen: slice.presentation.is_pinned(),
         new_answer_available: slice.controls.new_answer_available,
         can_detail: slice.can_detail(),
+        automatic: slice.controls.automatic,
         stop: slice
             .controls
             .stop
@@ -142,11 +144,9 @@ fn project_answer(
     };
 
     if let Some(id) = snapshot.active_session_id() {
-        let summary = transcript_export::summary_target(slice, id);
         snapshot.presentation = presentation.map(|(output, epoch)| {
             output.status(id.into(), presentation::eligible_answer(slice, epoch))
         });
-        snapshot.summary_export = summary;
     }
 }
 
@@ -306,6 +306,24 @@ mod tests {
                 (DESKTOP_RELEASE && export).then(|| id.to_string())
             );
         }
+    }
+
+    #[test]
+    fn refusals_reach_the_panel_with_their_count() {
+        let slices = AppStateSlices::new();
+        let refused = "There is not enough finalized conversation for this action yet.";
+        slices.session_status.send_modify(|status| {
+            status.phase = SessionPhase::Running;
+            status.error = Some(refused.into());
+            status.refusal_revision = 2;
+        });
+        let first = snapshot(&slices, None, false, false);
+        slices
+            .session_status
+            .send_modify(|status| status.refusal_revision = 3);
+        let repeated = snapshot(&slices, None, false, false);
+        assert_eq!(first.error, repeated.error);
+        assert_eq!((first.refusal_revision, repeated.refusal_revision), (2, 3));
     }
 
     #[test]

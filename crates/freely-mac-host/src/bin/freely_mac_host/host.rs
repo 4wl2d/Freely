@@ -85,6 +85,8 @@ impl EventSender {
 struct PanelActions {
     focus_question: bool,
     show_answer: bool,
+    /// The typed question behind `show_answer`.
+    asked: Option<String>,
     confirm_end: bool,
     probe_passive: bool,
 }

@@ -3,7 +3,7 @@
 mod driver;
 
 use super::screen_sources::presentation_windows;
-pub(super) use driver::PresentationDriver;
+pub(super) use driver::{passages, PresentationDriver};
 use freely_app::{AnswerSlice, SessionCoordinator};
 use freely_core::{AnswerLifecycle, AnswerState, GenerationIdentity, SessionEpoch, SessionPhase};
 use freely_mac_host::protocol::{

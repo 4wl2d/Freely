@@ -281,8 +281,12 @@ impl Meeting {
         self.coordinator.revoke_cloud_speech()
     }
 
+    /// While sleep or a screen lock is being handled the request is refused
+    /// before it reaches the coordinator. Counting it lets the panel stop
+    /// waiting for its answer.
     pub fn quick_action(&self, action: QuickAction, runtime: &Handle) {
         if !self.power.ready() {
+            self.coordinator.refuse_answer_request();
             return;
         }
         let _runtime = runtime.enter();
@@ -291,6 +295,7 @@ impl Meeting {
 
     pub fn ask_question(&self, question: &str, runtime: &Handle) {
         if !self.power.ready() {
+            self.coordinator.refuse_answer_request();
             return;
         }
         let _runtime = runtime.enter();
@@ -299,6 +304,7 @@ impl Meeting {
 
     pub fn retry_text_answer(&self, generation: GenerationId, runtime: &Handle) {
         if !self.power.ready() {
+            self.coordinator.refuse_answer_request();
             return;
         }
         let _runtime = runtime.enter();
@@ -317,6 +323,10 @@ impl Meeting {
         runtime: &Handle,
     ) {
         if !self.power.ready() {
+            // Only a detailed answer is a request the panel waits for.
+            if edit == freely_app::AnswerEdit::Detailed {
+                self.coordinator.refuse_answer_request();
+            }
             return;
         }
         let _runtime = runtime.enter();

@@ -1,44 +1,18 @@
+use super::provider_fields::text_of;
 use objc2::rc::Retained;
-use objc2_app_kit::{
-    NSAccessibility, NSAutoresizingMaskOptions, NSSecureTextField, NSSecureTextFieldCell,
-    NSTextField, NSView, NSWindowOrderingMode,
-};
-use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+use objc2_app_kit::{NSAccessibility, NSSecureTextField, NSSecureTextFieldCell, NSTextField};
+use objc2_foundation::{ns_string, MainThreadMarker, NSString};
 
 pub struct ApiKeyField {
     field: Retained<NSSecureTextField>,
 }
 
 impl ApiKeyField {
-    /// Uses the same content-relative top and left offsets as the panel's other native fields.
-    pub fn install(
-        content: &NSView,
-        gpui_view: &NSView,
-        mtm: MainThreadMarker,
-        top_left: NSPoint,
-        right_margin: f64,
-        height: f64,
-    ) -> Self {
+    /// The field is hidden until its row shows it.
+    pub fn install(mtm: MainThreadMarker) -> Self {
         let field = NSSecureTextField::new(mtm);
-        let bounds = content.bounds();
-        field.setFrame(NSRect::new(
-            NSPoint::new(
-                bounds.origin.x + top_left.x,
-                bounds.origin.y + bounds.size.height - top_left.y - height,
-            ),
-            NSSize::new(
-                (bounds.size.width - top_left.x - right_margin).max(0.0),
-                height,
-            ),
-        ));
-        field.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
-        );
-        field.setUsesSingleLineMode(true);
         field.setEditable(true);
         field.setSelectable(true);
-        field.setBezeled(true);
-        field.setDrawsBackground(true);
         if let Some(cell) = field.cell() {
             cell.setAllowsUndo(false);
             if let Ok(secure_cell) = cell.downcast::<NSSecureTextFieldCell>() {
@@ -47,11 +21,6 @@ impl ApiKeyField {
         }
         field.setAccessibilityLabel(Some(ns_string!("API key")));
         field.setHidden(true);
-        content.addSubview_positioned_relativeTo(
-            &field,
-            NSWindowOrderingMode::Above,
-            Some(gpui_view),
-        );
         Self { field }
     }
 
@@ -75,11 +44,7 @@ impl ApiKeyField {
     }
 
     pub fn has_input(&self) -> bool {
-        !self.field.isHidden()
-            && self.field.currentEditor().map_or_else(
-                || self.field.stringValue().length() > 0,
-                |editor| editor.string().length() > 0,
-            )
+        !self.field.isHidden() && text_of(&self.field).length() > 0
     }
 
     /// Returns the user's pending input and clears both the active edit and the committed value.
@@ -87,27 +52,14 @@ impl ApiKeyField {
         let value = if self.field.isHidden() {
             String::new()
         } else {
-            self.field.currentEditor().map_or_else(
-                || self.field.stringValue().to_string(),
-                |editor| editor.string().to_string(),
-            )
+            text_of(&self.field).to_string()
         };
         self.clear();
         value
     }
 
-    pub fn focus(&self) -> bool {
-        if self.field.isHidden() || !self.field.isEditable() {
-            return false;
-        }
-        let Some(window) = self.field.window().filter(|window| window.isVisible()) else {
-            return false;
-        };
-        window.makeKeyWindow();
-        window.makeFirstResponder(Some(&self.field))
-    }
-
-    fn clear(&self) {
+    /// Forgets what was typed.
+    pub fn clear(&self) {
         if let Some(editor) = self.field.currentEditor() {
             editor.setString(ns_string!(""));
             self.field.abortEditing();

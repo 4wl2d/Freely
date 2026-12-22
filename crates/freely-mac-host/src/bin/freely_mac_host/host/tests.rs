@@ -554,3 +554,168 @@ fn session_controls_follow_initialization_and_stop_exactly_once() {
     );
     assert!(commands.try_recv().is_err());
 }
+
+#[test]
+fn a_question_from_outside_the_panel_opens_the_answer_and_a_dropped_one_counts_as_refused() {
+    use freely_mac_host::protocol::Route;
+    let (mut host, _directory) = fixture_host();
+    let (_pid, panel) = visible_panel(&mut host);
+    let (process, session) = Helper::fixture();
+    let session_pid = process.pid();
+    host.session = Some(Session::new(process, PendingStart::default()));
+    host.session_snapshot = SessionSnapshot {
+        status: SessionStatus::Running,
+        diagnostics_session_id: Some("meeting".into()),
+        ..Default::default()
+    };
+    host.reconcile().unwrap();
+    session.try_iter().for_each(drop);
+    panel.try_iter().for_each(drop);
+    host.panel_snapshot.route = Route::Transcript;
+    // The launcher and Shortcuts send the same action as the panel. The
+    // request is deliberate, so its answer shows as Hint's does.
+    host.action(ShellAction::Ask {
+        question: "What is the budget?".into(),
+    });
+    host.reconcile().unwrap();
+    assert!(matches!(
+        session.try_recv(),
+        Ok(SessionCommand::Ask { question }) if question == "What is the budget?"
+    ));
+    assert!(panel.try_iter().any(|command| matches!(
+        command,
+        PanelCommand::ShowAnswer { asked: Some(question) } if question == "What is the budget?"
+    )));
+    assert_eq!(host.panel_snapshot.route, Route::Answer);
+    assert_eq!(host.session_snapshot.refusal_revision, 0);
+
+    // A question the host cannot deliver is refused, and the count stays
+    // ahead of the meeting's own count in later snapshots.
+    host.session.as_mut().unwrap().screen_revoke_pending = true;
+    host.action(ShellAction::Ask {
+        question: "Again?".into(),
+    });
+    assert!(session.try_recv().is_err());
+    assert_eq!(host.session_snapshot.refusal_revision, 1);
+    assert!(host.session_changed);
+    host.session_event(
+        session_pid,
+        SessionEvent::Snapshot(Box::new(SessionSnapshot {
+            status: SessionStatus::Running,
+            refusal_revision: 4,
+            ..Default::default()
+        })),
+    );
+    assert_eq!(host.session_snapshot.refusal_revision, 5);
+
+    // A quick action the host keeps from the meeting is counted as well.
+    host.session_snapshot.transcription_only = true;
+    host.action(ShellAction::QuickAction {
+        action: freely_mac_host::protocol::MeetingQuickAction::Hint,
+    });
+    assert!(session.try_recv().is_err());
+    assert_eq!(host.session_snapshot.refusal_revision, 6);
+}
+
+#[test]
+fn a_question_asked_while_the_meeting_starts_waits_and_only_the_latest_is_sent() {
+    use freely_mac_host::protocol::{MeetingQuickAction, Route};
+    let (mut host, _directory) = fixture_host();
+    let (_pid, panel) = visible_panel(&mut host);
+    let (process, session) = Helper::fixture();
+    let session_pid = process.pid();
+    host.session = Some(Session::new(process, PendingStart::default()));
+    host.session_snapshot = SessionSnapshot {
+        status: SessionStatus::Preparing,
+        ..Default::default()
+    };
+    panel.try_iter().for_each(drop);
+    host.panel_snapshot.route = Route::Transcript;
+    // Before the meeting is initialized, and while it prepares, requests
+    // from Shortcuts, the launcher or the hotkey wait. The answer opens.
+    host.action(ShellAction::Ask {
+        question: "Earlier?".into(),
+    });
+    host.action(ShellAction::QuickAction {
+        action: MeetingQuickAction::Hint,
+    });
+    host.reconcile().unwrap();
+    assert!(panel
+        .try_iter()
+        .any(|command| matches!(command, PanelCommand::ShowAnswer { .. })));
+    assert_eq!(host.panel_snapshot.route, Route::Answer);
+    assert!(matches!(
+        session.try_recv(),
+        Ok(SessionCommand::Initialize(_))
+    ));
+    assert!(session.try_recv().is_err());
+    host.action(ShellAction::Ask {
+        question: "What is the budget?".into(),
+    });
+    let preparing = |refusal_revision| {
+        SessionEvent::Snapshot(Box::new(SessionSnapshot {
+            status: SessionStatus::Preparing,
+            refusal_revision,
+            ..Default::default()
+        }))
+    };
+    host.session_event(session_pid, preparing(0));
+    host.reconcile().unwrap();
+    assert!(session.try_recv().is_err());
+    assert_eq!(host.session_snapshot.refusal_revision, 0);
+    // Once the meeting listens, the latest request is sent exactly once and
+    // nothing counts as refused.
+    let running = SessionEvent::Snapshot(Box::new(SessionSnapshot {
+        status: SessionStatus::Running,
+        ..Default::default()
+    }));
+    host.session_event(session_pid, running);
+    host.reconcile().unwrap();
+    assert!(matches!(
+        session.try_recv(),
+        Ok(SessionCommand::Ask { question }) if question == "What is the budget?"
+    ));
+    host.reconcile().unwrap();
+    assert!(session.try_recv().is_err());
+    assert_eq!(host.session_snapshot.refusal_revision, 0);
+
+    // A meeting paused before it ever listened gets the request too. It
+    // explains that it is paused, which the host cannot.
+    host.session_event(session_pid, preparing(0));
+    host.action(ShellAction::Ask {
+        question: "Still there?".into(),
+    });
+    host.session_event(
+        session_pid,
+        SessionEvent::Snapshot(Box::new(SessionSnapshot {
+            status: SessionStatus::Paused,
+            ..Default::default()
+        })),
+    );
+    host.reconcile().unwrap();
+    assert!(matches!(
+        session.try_recv(),
+        Ok(SessionCommand::Ask { question }) if question == "Still there?"
+    ));
+    assert_eq!(host.session_snapshot.refusal_revision, 0);
+
+    // A meeting that fails before it listens refuses the waiting request,
+    // so nothing waits for an answer that cannot come.
+    host.session_event(session_pid, preparing(0));
+    host.action(ShellAction::QuickAction {
+        action: MeetingQuickAction::Hint,
+    });
+    host.session_event(
+        session_pid,
+        SessionEvent::Snapshot(Box::new(SessionSnapshot {
+            status: SessionStatus::Failed,
+            ..Default::default()
+        })),
+    );
+    host.reconcile().unwrap();
+    assert!(session.try_iter().all(|command| !matches!(
+        command,
+        SessionCommand::QuickAction { .. } | SessionCommand::Ask { .. }
+    )));
+    assert_eq!(host.session_snapshot.refusal_revision, 1);
+}

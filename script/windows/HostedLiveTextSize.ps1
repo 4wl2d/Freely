@@ -40,7 +40,7 @@ function Assert-FreelyHostedLiveTextSizeReceipt {
         $expectedHeight = [Math]::Round(108 * $factor * $sample['dpi'] / 96, [MidpointRounding]::AwayFromZero)
         if ($sample['sliderValue'] -ne (100 * $factor) -or
             [Math]::Abs($sample['winrtFactor'] - $factor) -ge 0.000001 -or
-            $sample['dpi'] -ne $original['dpi'] -or $sample['clientWidth'] -ne $original['clientWidth'] -or
+            $sample['dpi'] -ne $original['dpi'] -or $sample['clientWidth'] -ne [Math]::Round(480 * $factor * $sample['dpi'] / 96, [MidpointRounding]::AwayFromZero) -or
             $sample['clientHeight'] -ne $expectedHeight) {
             throw 'WinRT and the exact compact client geometry did not prove 100%, 200%, and restoration at fixed DPI.'
         }
