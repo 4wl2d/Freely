@@ -6,7 +6,7 @@ use super::{ActiveCapture, InputMeter, SessionCoordinator, SessionSpeech, Sessio
 use freely_audio::ingress::AudioAdmission;
 use freely_audio::{
     monotonic_uptime_seconds, AudioCaptureError, AudioIngress, SourcePipeline, SpeechTranscribing,
-    StreamingSpeechTranscribing,
+    StreamingSpeechTranscribing, LOCAL_QUEUE_SECONDS,
 };
 use freely_core::{
     AppError, AppErrorCategory, AppErrorDomain, AudioDiscontinuity, AudioSource,
@@ -87,7 +87,7 @@ impl SourceRecognizer {
     // Pair each cloud adapter with the same revocation check as its route.
     fn ingress(&self) -> AudioIngress {
         match self {
-            Self::Local(_) => AudioIngress::default(),
+            Self::Local(_) => AudioIngress::new(LOCAL_QUEUE_SECONDS),
             Self::Cloud { admission, .. } => AudioIngress::with_admission(Arc::clone(admission)),
         }
     }

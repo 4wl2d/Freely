@@ -2,7 +2,9 @@
 
 mod support;
 
-use freely_audio::{monotonic_uptime_seconds, AudioIngress, SourcePipeline, SpeechTranscribing};
+use freely_audio::{
+    monotonic_uptime_seconds, AudioIngress, SourcePipeline, SpeechTranscribing, LOCAL_QUEUE_SECONDS,
+};
 use freely_core::{AudioSource, DiscontinuityCause, SourceEpoch, TranscriptEvent};
 use freely_stt::{SpeechDecodeIntent, SpeechHypothesis, SttError};
 use parking_lot::Mutex;
@@ -312,4 +314,98 @@ async fn stop_joins_the_slow_partial_without_publishing_it() {
         .unwrap();
     assert!(fixture.decoder.cancelled.load(Ordering::Acquire));
     assert!(events.try_recv().is_err());
+}
+
+struct SlowFinal {
+    entered: Notify,
+    release: Mutex<mpsc::Receiver<()>>,
+    finals: Mutex<Vec<Arc<Vec<f32>>>>,
+}
+
+impl SpeechTranscribing for SlowFinal {
+    fn transcribe(&self, _: &[f32], _: &AtomicBool) -> Result<SpeechHypothesis, SttError> {
+        panic!("expected an explicit decode intent")
+    }
+
+    fn transcribe_shared_with_intent(
+        &self,
+        samples: Arc<Vec<f32>>,
+        _: &AtomicBool,
+        intent: SpeechDecodeIntent,
+    ) -> Result<SpeechHypothesis, SttError> {
+        assert_eq!(intent, SpeechDecodeIntent::Final);
+        self.entered.notify_one();
+        self.release
+            .lock()
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| SttError::Cancelled)?;
+        let mut finals = self.finals.lock();
+        finals.push(samples);
+        Ok(SpeechHypothesis {
+            text: format!("utterance {}", finals.len()),
+            confidence: None,
+            token_count: 1,
+            processing_ms: 0.0,
+        })
+    }
+}
+
+#[tokio::test]
+async fn utterances_captured_during_a_slow_final_wait_without_a_gap() {
+    const UTTERANCE: u32 = 43; // 0.4 s of speech and the silence that ends it.
+    let origin = monotonic_uptime_seconds() - 10.0;
+    let (release, receive) = mpsc::channel();
+    let decoder = Arc::new(SlowFinal {
+        entered: Notify::new(),
+        release: Mutex::new(receive),
+        finals: Mutex::new(Vec::new()),
+    });
+    let ingress = Arc::new(AudioIngress::new(LOCAL_QUEUE_SECONDS));
+    let pipeline = Arc::new(SourcePipeline::new(
+        AudioSource::LocalUser,
+        SourceEpoch::new(1),
+        Arc::clone(&ingress),
+        decoder.clone(),
+        origin,
+        None,
+    ));
+    let speech = |utterance: u32| 0.1 + utterance as f32 / 100.0;
+    let offer = |utterance: u32| {
+        for frame in 0..UTTERANCE {
+            let sample = if frame < 20 { speech(utterance) } else { 0.0 };
+            let index = utterance * UTTERANCE + frame;
+            ingress.offer(&[sample; 320], 16_000.0, origin + f64::from(index) / 50.0);
+        }
+    };
+    offer(0);
+    let (task, mut events) = spawn_pipeline(&pipeline);
+    timeout(Duration::from_secs(2), decoder.entered.notified())
+        .await
+        .unwrap();
+    // 4.3 s of further speech outlasts the two seconds a cloud source may hold.
+    for utterance in 1..6 {
+        offer(utterance);
+    }
+    assert_eq!(ingress.snapshot().dropped_seconds, 0.0);
+    for utterance in 0..6 {
+        release.send(()).unwrap();
+        let TranscriptEvent::Finalize(segment) = next(&mut events).await else {
+            panic!("expected only finals")
+        };
+        assert_eq!(segment.text, format!("utterance {}", utterance + 1));
+        let start = f64::from(utterance * UTTERANCE) / 50.0;
+        assert!((segment.start_time - start).abs() < 1e-6);
+        assert!((segment.end_time - start - 0.4).abs() < 1e-6);
+    }
+    pipeline.stop();
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(events.try_recv().is_err());
+    for (utterance, samples) in (0..).zip(decoder.finals.lock().iter()) {
+        let mut expected = vec![speech(utterance); 20 * 320];
+        expected.resize(UTTERANCE as usize * 320, 0.0);
+        assert_eq!(**samples, expected);
+    }
 }

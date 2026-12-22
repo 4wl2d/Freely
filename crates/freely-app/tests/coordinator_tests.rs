@@ -5,7 +5,7 @@
 use freely_app::*;
 use freely_audio::{
     AudioCaptureError, AudioIngress, SpeechStreamFuture, SpeechTranscribing, StreamingSpeechIo,
-    StreamingSpeechSource, StreamingSpeechTranscribing,
+    StreamingSpeechSource, StreamingSpeechTranscribing, LOCAL_QUEUE_SECONDS,
 };
 use freely_core::{
     AnswerLifecycle, AnswerStyle, AudioSource, ConversationEngine, GenerationId, QuestionState,

@@ -11,7 +11,7 @@ pub mod vad;
 pub use ingress::{
     mixdown_f32_interleaved, mixdown_f32_planar, mixdown_i16_interleaved, mixdown_i32_interleaved,
     AudioCaptureError, AudioIngress, AudioIngressBatch, AudioIngressSnapshot, CapturedAudio,
-    CapturedAudioLoss, RealtimeCaptureFailure,
+    CapturedAudioLoss, RealtimeCaptureFailure, LOCAL_QUEUE_SECONDS,
 };
 #[cfg(feature = "speech-benchmark")]
 pub use pipeline::BenchmarkDecodeTiming;

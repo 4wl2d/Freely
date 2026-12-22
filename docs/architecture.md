@@ -144,6 +144,13 @@ so repeated delays need at most two live window buffers. The
 PCM buffer while reading. It hands that buffer to inference and receives
 it back cleared before the next request.
 
+A final does wait for the worker, and the other source may be ahead of it.
+Meanwhile [AudioIngress](../crates/freely-audio/src/ingress.rs) keeps up to
+eight seconds of unread audio for a local source, so slow decoding delays
+words instead of cutting them. A cloud source keeps two seconds. Beyond the
+limit the newest audio is dropped and reported as a gap. Pause and End
+discard whatever is still unread.
+
 The result carries the original audio endpoint. A final or a gap waits for
 the pending prefix, preserving revision order. On a recoverable worker
 failure, only the submitted audio is marked lost. Newer samples begin a
