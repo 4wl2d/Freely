@@ -71,6 +71,8 @@ pub(super) struct StatusObservation {
     cloud_speech_revoked: bool,
     system_paused: bool,
     interruption_revision: u64,
+    #[serde(default)]
+    refusal_revision: u64,
     preparation_stage: Option<String>,
     sources: HashMap<AudioSource, WireSource>,
     input_levels: HashMap<AudioSource, WireLevel>,
@@ -94,6 +96,7 @@ impl From<&SessionStatusSlice> for StatusObservation {
             cloud_speech_revoked: status.cloud_speech_revoked,
             system_paused: status.system_paused,
             interruption_revision: status.interruption_revision,
+            refusal_revision: status.refusal_revision,
             preparation_stage: status.preparation_stage.clone(),
             sources: status
                 .sources
@@ -147,6 +150,7 @@ impl StatusObservation {
             cloud_speech_revoked: self.cloud_speech_revoked,
             system_paused: self.system_paused,
             interruption_revision: self.interruption_revision,
+            refusal_revision: self.refusal_revision,
             preparation_stage: self.preparation_stage,
             sources: self
                 .sources
@@ -225,11 +229,16 @@ impl TranscriptObservation {
     }
 }
 
+/// What the status says once the process of the meeting is gone. The panel
+/// knows it by these words and explains it in its own.
+pub(in crate::windows_app) const DISCONNECTED: &str =
+    "The session process stopped. End this meeting before starting again.";
+
 pub(super) fn mark_disconnected(slices: &AppStateSlices) {
     let error = AppError::new(
         AppErrorDomain::Session,
         AppErrorCategory::Interrupted,
-        "The session process stopped. End this meeting before starting again.",
+        DISCONNECTED,
         "session_child_disconnected",
     );
     slices.transcript.send_if_modified(|transcript| {
@@ -366,6 +375,7 @@ mod tests {
             phase: SessionPhase::Paused,
             system_paused: true,
             interruption_revision: 2,
+            refusal_revision: 3,
             ..SessionStatusSlice::default()
         };
         let encoded = serde_json::to_vec(&StatusObservation::from(&suspended)).unwrap();
@@ -375,6 +385,7 @@ mod tests {
             .unwrap();
         assert!(slices.session_status.borrow().system_paused);
         assert_eq!(slices.session_status.borrow().interruption_revision, 2);
+        assert_eq!(slices.session_status.borrow().refusal_revision, 3);
     }
 
     #[test]

@@ -380,3 +380,31 @@ fn a_mac_meeting_requires_fresh_consent_for_the_saved_speech_connection() {
         "ru"
     );
 }
+
+#[test]
+fn a_saved_all_system_audio_choice_is_turned_off_and_reported_at_launch() {
+    let mut settings = DesktopSettings::default();
+    let audio = &mut settings.preferences.audio;
+    audio.system_audio_enabled = true;
+    audio.system_scope = SystemAudioScope::AllSystemAudio;
+    // Each meeting chooses All system audio again, so it is never handed
+    // back as the next meeting's source, and the panel is told why.
+    assert_eq!(
+        meeting_preparation(&settings).system_audio,
+        MeetingSystemAudio::Off
+    );
+    assert!(system_audio_reset(&settings));
+    settings.preferences.audio.system_audio_enabled = false;
+    assert!(!system_audio_reset(&settings));
+    let audio = &mut settings.preferences.audio;
+    audio.system_audio_enabled = true;
+    audio.system_scope = SystemAudioScope::Application;
+    audio.application_bundle_id = Some("org.example.Meeting".into());
+    assert!(!system_audio_reset(&settings));
+    assert_eq!(
+        meeting_preparation(&settings).system_audio,
+        MeetingSystemAudio::Application {
+            bundle_id: "org.example.Meeting".into()
+        }
+    );
+}

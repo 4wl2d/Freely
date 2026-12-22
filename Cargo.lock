@@ -1957,7 +1957,7 @@ checksum = "fdb2ef9571de3fe79fb6b3b7f0567ddcce6b6c9cefdbc76af63895cf97b54649"
 
 [[package]]
 name = "freely-app"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "freely-audio",
  "freely-core",
@@ -1973,7 +1973,7 @@ dependencies = [
 
 [[package]]
 name = "freely-audio"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "freely-core",
  "freely-diag",
@@ -1987,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "freely-cloud-stt"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -2016,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "freely-core"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "serde",
  "unicode-segmentation",
@@ -2025,13 +2025,14 @@ dependencies = [
 
 [[package]]
 name = "freely-desktop"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "accesskit",
  "accesskit_windows",
  "anyhow",
  "base64 0.23.1",
  "block2",
+ "chrono",
  "fragile",
  "freely-app",
  "freely-audio",
@@ -2072,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "freely-diag"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "chrono",
  "freely-core",
@@ -2085,7 +2086,7 @@ dependencies = [
 
 [[package]]
 name = "freely-llm"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -2115,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "freely-mac-host"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "freely-llm",
  "freely-storage",
@@ -2132,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "freely-platform-mac"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "block2",
  "dispatch2",
@@ -2164,7 +2165,7 @@ dependencies = [
 
 [[package]]
 name = "freely-platform-win"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "freely-audio",
  "freely-stt",
@@ -2181,7 +2182,7 @@ dependencies = [
 
 [[package]]
 name = "freely-storage"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "dirs 7.0.0",
  "freely-core",
@@ -2197,7 +2198,7 @@ dependencies = [
 
 [[package]]
 name = "freely-stt"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "crossbeam-channel",
  "libc",

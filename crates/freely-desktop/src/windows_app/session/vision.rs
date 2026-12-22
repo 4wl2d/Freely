@@ -7,7 +7,6 @@ use freely_desktop::windows_screen_context::limits::{MAX_PNG_EDGE, PREVIEW_LIFET
 use freely_desktop::windows_screen_context::{
     ScreenContextError, ScreenContextRecipient, ScreenPreview, ScreenSize, WindowsScreenSource,
 };
-use freely_platform_win::screen_capture::ScreenSourceClosedSubscription;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
@@ -134,14 +133,28 @@ struct ActiveVisual {
     stop_upload: Arc<RevocationEvent>,
     receipt: Option<oneshot::Sender<bool>>,
     end: watch::Sender<Option<Instant>>,
-    _closed: ScreenSourceClosedSubscription,
+    /// What a withdrawal signals: this frame's event and that of the frame
+    /// before it. The child watches the earlier one until it takes this
+    /// frame, and finished answers from both go together.
+    withdraws: Vec<Arc<RevocationEvent>>,
+    /// Keeps the notification about a closed source registered.
+    _closed: Box<dyn Send>,
+}
+
+impl ActiveVisual {
+    /// The child took the frame, and nobody has withdrawn it.
+    fn stands(&self) -> bool {
+        self.receipt.is_none() && !self.event.is_signalled()
+    }
 }
 
 impl Drop for ActiveVisual {
     fn drop(&mut self) {
-        // Replacement, a lost approval waiter and End all retire the exact
+        // Withdrawal, a lost approval waiter and End all retire the exact
         // frame, even if its command is already in transit to the child.
-        self.event.signal_or_end(&self.end);
+        for event in &self.withdraws {
+            event.signal_or_end(&self.end);
+        }
     }
 }
 
@@ -198,18 +211,15 @@ impl VisualOwner {
             stop_upload_handle: 0,
         };
         let (receipt, received) = oneshot::channel();
-        let mut active = self.0.lock();
-        if end.borrow().is_some() || event.is_signalled() {
-            return Err(ScreenContextError::Stale);
-        }
-        *active = Some(ActiveVisual {
+        self.replace(ActiveVisual {
             id: request.id,
             event: event.clone(),
             stop_upload: stop_upload.clone(),
             receipt: Some(receipt),
             end: end.clone(),
-            _closed: closed,
-        });
+            withdraws: vec![event.clone()],
+            _closed: Box::new(closed),
+        })?;
         Ok((
             PendingVisual {
                 request,
@@ -220,6 +230,22 @@ impl VisualOwner {
             },
             received,
         ))
+    }
+
+    fn replace(&self, mut next: ActiveVisual) -> Result<(), ScreenContextError> {
+        let mut active = self.0.lock();
+        if next.end.borrow().is_some() || next.event.is_signalled() {
+            return Err(ScreenContextError::Stale);
+        }
+        // A frame that the child took was used up by its own question, and
+        // its finished answer stays. Any other one is given up.
+        if let Some(last) = active.as_mut().filter(|last| last.stands()) {
+            last.stop_upload.signal_or_end(&last.end);
+            last.withdraws.clear();
+            next.withdraws.push(Arc::clone(&last.event));
+        }
+        *active = Some(next);
+        Ok(())
     }
 
     pub(super) fn accept_receipt(&self, id: VisualSnapshotId, accepted: bool) {
@@ -236,6 +262,20 @@ impl VisualOwner {
             // the panel stopped waiting for the review.
             drop(active.take());
         }
+    }
+
+    /// Another picture is being chosen: nothing of the approved frame is sent
+    /// any more, and its finished answer stays until `retire`. A frame that
+    /// the child has not taken yet is given up at once. Returns whether the
+    /// child still has a frame.
+    pub(super) fn settle(&self) -> bool {
+        let mut active = self.0.lock();
+        let Some(taken) = active.as_ref().filter(|active| active.stands()) else {
+            drop(active.take());
+            return false;
+        };
+        taken.stop_upload.signal_or_end(&taken.end);
+        true
     }
 
     pub(super) fn retire(&self) {
@@ -270,6 +310,64 @@ fn stop_matches_review(
 mod tests {
     use super::*;
     use freely_core::{GenerationIdentity, QuestionId, QuestionState, SessionEpoch};
+
+    /// An approval on its way to the child.
+    fn approve(owner: &VisualOwner) -> (VisualSnapshotId, [Arc<RevocationEvent>; 2]) {
+        let id = VisualSnapshotId::new();
+        let [event, stop_upload] = [(); 2].map(|()| Arc::new(RevocationEvent::new().unwrap()));
+        let approval = ActiveVisual {
+            id,
+            event: event.clone(),
+            stop_upload: stop_upload.clone(),
+            receipt: Some(oneshot::channel().0),
+            end: watch::channel(None).0,
+            withdraws: vec![event.clone()],
+            _closed: Box::new(()),
+        };
+        owner.replace(approval).unwrap();
+        (id, [event, stop_upload])
+    }
+
+    #[test]
+    fn a_taken_picture_keeps_its_answer_until_permission_is_withdrawn() {
+        let owner = VisualOwner::default();
+        let signalled = |events: &[Arc<RevocationEvent>; 2]| {
+            events.each_ref().map(|event| event.is_signalled())
+        };
+        let (id, first) = approve(&owner);
+        owner.0.lock().as_mut().unwrap().receipt = None;
+        assert_eq!(signalled(&first), [false, false]);
+        // Choosing again stops the upload and withdraws nothing.
+        assert!(owner.settle());
+        assert_eq!(signalled(&first), [false, true]);
+        // The next approval is not taken yet. Without it nothing stays.
+        let (_, second) = approve(&owner);
+        assert_eq!(signalled(&first), [false, true]);
+        assert!(!owner.settle());
+        assert_eq!([signalled(&first)[0], signalled(&second)[0]], [true, true]);
+        owner.accept_receipt(id, true);
+        assert!(!owner.settle());
+
+        let (_, first) = approve(&owner);
+        owner.0.lock().as_mut().unwrap().receipt = None;
+        let (id, second) = approve(&owner);
+        assert_eq!(
+            [signalled(&first), signalled(&second)],
+            [[false, true], [false; 2]]
+        );
+        owner.accept_receipt(id, false);
+        assert_eq!([signalled(&first)[0], signalled(&second)[0]], [true, true]);
+
+        // A closed source ends the permission, whatever is chosen next.
+        let (_, first) = approve(&owner);
+        owner.0.lock().as_mut().unwrap().receipt = None;
+        first[0].signal().unwrap();
+        assert!(!owner.settle());
+        let (_, first) = approve(&owner);
+        owner.0.lock().as_mut().unwrap().receipt = None;
+        owner.retire();
+        assert!(signalled(&first)[0]);
+    }
 
     #[test]
     fn absolute_upload_deadline_denies_new_chunks_at_expiry() {

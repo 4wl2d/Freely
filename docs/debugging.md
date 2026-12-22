@@ -51,8 +51,8 @@ run `cargo run --locked -p freely-desktop --features whisper-local` in that shel
 
 ## Interpret timing and diagnostics
 
-Use **Save diagnostics** in the application. Share only the relevant error
-codes, state and counters after reviewing the output. Do not attach raw meeting
+Use **Save diagnostics…** under Diagnostics in Settings. Share
+only the relevant error codes, state and counters after reviewing the output. Do not attach raw meeting
 text, tokens, authorization URLs, private file paths or screen captures to a
 public issue. [Diagnostic event types](../crates/freely-diag/src) define which
 fields can be recorded.

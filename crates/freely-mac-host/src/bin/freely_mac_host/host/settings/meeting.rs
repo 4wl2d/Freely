@@ -44,6 +44,13 @@ pub(in crate::host) fn meeting_preparation(settings: &DesktopSettings) -> Meetin
     }
 }
 
+/// Whether [`meeting_preparation`] turned a saved All system audio choice
+/// off, so the panel can say so instead of silently dropping it.
+pub(in crate::host) fn system_audio_reset(settings: &DesktopSettings) -> bool {
+    let audio = &settings.preferences.audio;
+    audio.system_audio_enabled && audio.system_scope == SystemAudioScope::AllSystemAudio
+}
+
 #[derive(Debug, PartialEq)]
 pub(in crate::host) struct CommittedMeetingPreparation {
     pub(in crate::host) settings_revision: [u8; 32],

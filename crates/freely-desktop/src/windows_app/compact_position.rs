@@ -1,3 +1,5 @@
+mod guides;
+
 use super::{Desktop, SetupWindow};
 use freely_desktop::panel_snap::PanelSnap;
 use freely_storage::WindowsPanelPosition;
@@ -14,8 +16,8 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LBUTTON, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, SetWindowPos,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_DISPLAYCHANGE,
-    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_WINDOWPOSCHANGED,
 };
 
 pub(super) enum Event {
@@ -29,6 +31,7 @@ pub(super) struct NativeEvents {
     moving: Cell<bool>,
     snap: Cell<PanelSnap>,
     grab: Cell<Option<(u32, POINT)>>,
+    guides: Cell<guides::Guides>,
 }
 
 impl NativeEvents {
@@ -39,14 +42,20 @@ impl NativeEvents {
             moving: Cell::new(false),
             snap: Cell::default(),
             grab: Cell::default(),
+            guides: Cell::default(),
         }
     }
 
     pub(super) fn cancel_drag(&self) {
         self.drag_origin.set(None);
         self.moving.set(false);
+        self.end_pointer_tracking();
+    }
+
+    fn end_pointer_tracking(&self) {
         self.snap.take();
         self.grab.take();
+        self.guides.take();
     }
 
     pub(super) fn on_moving(&self, hwnd: HWND, bounds: &mut RECT) -> bool {
@@ -55,6 +64,8 @@ impl NativeEvents {
         }
         self.moving.set(true);
         let mut snap = self.snap.take();
+        // Early returns (keyboard, Alt, unavailable monitor) drop both strips.
+        let mut guides = self.guides.take();
         // Leave keyboard moves alone. For a pointer drag, retain its initial
         // offset so slow movement can escape a guide even if the next native
         // proposal starts from the previously snapped rectangle.
@@ -77,6 +88,15 @@ impl NativeEvents {
         };
         *bounds = snap_rect(&mut snap, *bounds, work, dpi);
         self.snap.set(snap);
+        let lines = snap.guides([
+            f64::from(bounds.right.saturating_sub(bounds.left)),
+            f64::from(bounds.bottom.saturating_sub(bounds.top)),
+        ]);
+        guides.update(hwnd, lines, work, dpi);
+        // Native window calls can synchronously cancel a drag.
+        if self.grab.get().is_some() {
+            self.guides.set(guides);
+        }
         true
     }
 
@@ -92,8 +112,10 @@ impl NativeEvents {
                 return;
             }
             WM_EXITSIZEMOVE => {
-                let start = self.drag_origin.take();
-                if !self.moving.replace(false) || !visible_normal(hwnd) {
+                let start = self.drag_origin.get();
+                let moved = self.moving.get();
+                self.cancel_drag();
+                if !moved || !visible_normal(hwnd) {
                     return;
                 }
                 let Some((start, end)) = start.zip(window_rect(hwnd)) else {
@@ -103,6 +125,15 @@ impl NativeEvents {
                     return;
                 }
                 Event::Moved(end)
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                // Capture may end before WM_EXITSIZEMOVE reports the final frame.
+                self.end_pointer_tracking();
+                return;
+            }
+            WM_WINDOWPOSCHANGED if self.moving.get() && !visible_normal(hwnd) => {
+                self.cancel_drag();
+                return;
             }
             WM_DISPLAYCHANGE => {
                 self.cancel_drag();
@@ -278,31 +309,38 @@ fn window_rect(hwnd: HWND) -> Option<RECT> {
     (rect.left < rect.right && rect.top < rect.bottom).then_some(rect)
 }
 
-pub(super) fn resize_client_height(hwnd: HWND, height: i32) -> Option<()> {
+/// Gives the window's content this size, or as much of it as its monitor has
+/// room for.
+pub(super) fn resize_client(hwnd: HWND, [width, height]: [i32; 2]) -> Option<()> {
     if !visible_normal(hwnd) {
         return None;
     }
     let outer = window_rect(hwnd)?;
     let mut client = RECT::default();
     unsafe { GetClientRect(hwnd, &mut client) }.ok()?;
-    let client_height = client.bottom - client.top;
+    let [client_width, client_height] = [client.right - client.left, client.bottom - client.top];
+    let frame_width = outer.right - outer.left - client_width;
     let frame_height = outer.bottom - outer.top - client_height;
-    if height <= 0 || client_height <= 0 || frame_height < 0 {
+    if width.min(height) <= 0
+        || client_width.min(client_height) <= 0
+        || frame_width.min(frame_height) < 0
+    {
         return None;
     }
-    if height != client_height {
+    if [width, height] != [client_width, client_height] {
         unsafe {
             SetWindowPos(
                 hwnd,
                 None,
                 0,
                 0,
-                outer.right - outer.left,
+                width + frame_width,
                 height + frame_height,
                 SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
             )
         }
         .ok()?;
+        place_in_work_area(hwnd, None, false)?;
     }
     Some(())
 }
@@ -486,6 +524,30 @@ fn expanding_on_a_smaller_monitor_preserves_a_reachable_title_bar() {
     assert_eq!(
         clamp(origin(bounds), bounds, work),
         WindowsPanelPosition { x: 0, y: 32 }
+    );
+}
+
+#[test]
+fn a_strip_with_text_twice_as_large_keeps_its_width_on_a_small_desktop() {
+    let strip = super::meeting_layout::compact_size(2.);
+    // The edges of a window at 100%, on a desktop of 1024 by 768 points.
+    let bounds = RECT {
+        left: 280,
+        top: 40,
+        right: 280 + f32::from(strip.width) as i32 + 16,
+        bottom: 40 + f32::from(strip.height) as i32 + 39,
+    };
+    let work = RECT {
+        left: 0,
+        top: 0,
+        right: 1024,
+        bottom: 720,
+    };
+    let size = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+    assert_eq!(fit_size(bounds, work), size);
+    assert_eq!(
+        clamp(origin(bounds), bounds, work),
+        WindowsPanelPosition { x: 48, y: 40 }
     );
 }
 

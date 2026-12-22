@@ -1,7 +1,7 @@
 //! Private launch and retirement for the installed, headless Plan process.
 //! The host retains this handle until inference drains and the child exits.
 
-use super::{spawn_with_inherited_fds, verify_plan_child, EventSender};
+use super::{spawn_plan_child, EventSender};
 use freely_mac_host::local::{plan_owner_lock_path, try_lock_file, ProcessExit};
 use freely_mac_host::plan_owner::{BindingFailure, Command, Receipt, Scope, INHERITED_FDS};
 use freely_mac_host::protocol::{read_message, write_message};
@@ -129,7 +129,7 @@ impl PlanOwnerProcess {
             .env_remove(freely_mac_host::plan_owner::SESSION_FD)
             .stdin(Stdio::null())
             .stdout(Stdio::null());
-        let mut child = spawn_with_inherited_fds(
+        let mut child = spawn_plan_child(
             command,
             [
                 lock.into(),
@@ -138,7 +138,6 @@ impl PlanOwnerProcess {
                 child_control.into(),
             ],
         )?;
-        verify_plan_child(&mut child)?;
         let pid = child.id();
         let (report, replies) = mpsc::sync_channel(5);
         let (reaped, exit) = mpsc::sync_channel(1);

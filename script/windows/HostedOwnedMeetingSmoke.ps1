@@ -18,6 +18,10 @@ function Invoke-FreelyHostedMeetingAction {
             [void]$actionProcess.WaitForExit(2000)
             throw "The hosted owned-meeting action $Action timed out."
         }
+        if ($Action -cin @('observe-privacy-on', 'observe-privacy-off') -and $actionProcess.ExitCode -in @(0, 12)) {
+            # The probe found the requested toggle state with a platform warning (12) or without one (0).
+            return $actionProcess.ExitCode -eq 12
+        }
         if ($actionProcess.ExitCode -ne 0) {
             $Proof.failedProbe = @{ action = $Action; status = 'exited'; exitCode = $actionProcess.ExitCode }
             throw "The hosted owned-meeting action $Action failed with exit $($actionProcess.ExitCode)."
@@ -26,6 +30,55 @@ function Invoke-FreelyHostedMeetingAction {
     finally {
         $actionProcess.Dispose()
     }
+}
+
+function Confirm-FreelyHostedPrivacy {
+    param($Evidence)
+
+    foreach ($off in @($Evidence.before, $Evidence.restored)) {
+        if (($null -ne $off.Affinity -and $off.Affinity -ne 0) -or $off.Desktop -ceq 'underlay') {
+            throw 'Freely remained excluded with privacy off.'
+        }
+    }
+    $on = $Evidence.enabled
+    if (!$Evidence.enabledWarning -and $null -ne $on.Affinity -and $on.Affinity -ne 0x11) {
+        throw 'Freely did not report the missing exclusion affinity.'
+    }
+    if ($Evidence.printWindowTransition -cne 'detail/noDetail/detail') {
+        throw 'The direct client capture did not hide and restore the original meeting.'
+    }
+    if ($Evidence.before.Desktop -ceq 'detail' -and $Evidence.restored.Desktop -ceq 'noDetail') {
+        throw 'The original visible meeting did not return to the desktop capture.'
+    }
+    if ($Evidence.before.Desktop -cne 'detail' -or $Evidence.restored.Desktop -cne 'detail') {
+        return 'noVisibleBaseline'
+    }
+    $frames = @($Evidence.before, $on, $Evidence.restored)
+    if ($on.Desktop -ceq 'underlay') {
+        foreach ($frame in $frames) {
+            if (!$frame.Samples -or $frame.ForegroundMatches -ne $frame.Samples) {
+                return 'unverifiedDesktop'
+            }
+        }
+        return 'excluded'
+    }
+    if ($on.Desktop -ceq 'noDetail') { return 'noDetailButNoUnderlay' }
+    if ($on.Desktop -ceq 'detail') {
+        # Only classify a non-responsive desktop if every sample in all
+        # three frames stayed identical under a verified topmost marker.
+        # Preserve the actual measurements. A single responsive control
+        # frame or missing calibration leaves this a capture failure.
+        $staticFrames = @($frames | Where-Object {
+            $_.Samples -gt 0 -and $_.UnchangedWithForeground -eq $_.Samples -and
+                $null -ne $_.ForegroundMatches -and $_.ForegroundMatches -lt $_.Samples
+        })
+        if ($staticFrames.Count -eq 3) { return 'unresponsiveDesktop' }
+        if (!$Evidence.enabledWarning -or $on.Affinity -eq 0x11) {
+            throw 'The composed desktop capture still contained detail from the visible meeting with exclusion requested.'
+        }
+        return 'limited'
+    }
+    return 'captureUnavailable'
 }
 
 function Set-FreelyHostedGuideFixture {
@@ -266,6 +319,30 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
         $proof.sessionStartedAtUtc = $child.StartTime.ToUniversalTime().ToString('o')
         $proof.jobBeforeEnd = $ids
 
+        $proof.stage = 'privacy'
+        if ($Checkpoint) { & $Checkpoint 'ownedPrivacy' }
+        Initialize-FreelyHostedScreenshotReader
+        $proof.privacy = [ordered]@{ desktopMethod = 'bitBltClientArea'; status = 'failed' }
+        $proof.privacy.before = [Freely.InstalledTests.HostedSetupScreenshot]::MeasurePrivacy($panel, $initial.Window)
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'enable-privacy' $proof
+        $proof.privacy.enabledWarning = Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-privacy-on' $proof
+        $proof.privacy.enabled = [Freely.InstalledTests.HostedSetupScreenshot]::MeasurePrivacy($panel, $initial.Window)
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'disable-privacy' $proof
+        $proof.privacy.restoredWarning = Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-privacy-off' $proof
+        $proof.privacy.restored = [Freely.InstalledTests.HostedSetupScreenshot]::MeasurePrivacy($panel, $initial.Window)
+        $panel.Refresh()
+        if ($panel.HasExited -or $panel.MainWindowHandle -ne $initial.Window -or $child.HasExited -or
+            $job.ProcessIds() -notcontains $child.Id -or $job.ProcessIds() -notcontains $panel.Id) {
+            throw 'The installed meeting lost its original window or session while switching privacy.'
+        }
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-recovering' $proof
+        $proof.privacy.printWindowTransition = @(
+            $proof.privacy.before.PrintWindowClient, $proof.privacy.enabled.PrintWindowClient,
+            $proof.privacy.restored.PrintWindowClient
+        ) -join '/'
+        $proof.privacy.status = Confirm-FreelyHostedPrivacy $proof.privacy
+        Write-Host "Installed privacy evidence: $($proof.privacy | ConvertTo-Json -Depth 4 -Compress)"
+
         if ($LiveTextSizeProbe) {
             $proof.stage = 'liveTextSize'
             if ($Checkpoint) { & $Checkpoint 'ownedLiveTextSize' }
@@ -277,6 +354,7 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
         $proof.stage = 'revokeCloudAudio'
         if ($Checkpoint) { & $Checkpoint 'ownedRevokeCloudAudio' }
         Invoke-FreelyHostedMeetingAction $Probe $initial 'stop-cloud-audio' $proof
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'confirm-stop-cloud-audio' $proof
         Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-cloud-audio-stopped' $proof
         if ($child.HasExited -or $job.ProcessIds() -notcontains $child.Id) {
             throw 'The installed session process did not survive cloud audio revocation.'
@@ -297,6 +375,7 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
         $proof.expandedPanelObserved = $true
         $proof.stage = 'chooseNextAnswerLanguage'
         if ($Checkpoint) { & $Checkpoint 'ownedChooseNextAnswerLanguage' }
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'meeting-preferences' $proof
         Invoke-FreelyHostedMeetingAction $Probe $initial 'choose-russian-next-meeting' $proof
         Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-russian-next-meeting' $proof
         $updatedSettings = Confirm-FreelyHostedNextAnswerLanguage $settingsPath $beforeLanguage
@@ -314,6 +393,9 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
             $job.ProcessIds() -notcontains $panel.Id -or !$panel.CloseMainWindow()) {
             throw 'Could not open the exact panel End confirmation.'
         }
+        # A transcript makes Save and end the default, which opens a file
+        # dialog. Choose Don't save so the end writes nothing.
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'choose-end-without-saving' $proof
         $endAction = [Diagnostics.Stopwatch]::StartNew()
         Invoke-FreelyHostedMeetingAction $Probe $initial 'confirm-end' $proof
         if (!$child.WaitForExit(15000) -or $child.ExitCode -ne 0) {

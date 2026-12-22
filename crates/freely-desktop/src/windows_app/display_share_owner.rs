@@ -7,6 +7,7 @@ pub(super) use commands::{listen, report_reply, without_owner};
 
 use super::display_share::{self, RecoveryAction, RecoveryHotkeys, RevealGuard};
 use super::display_share_control::HiddenIdleStatus;
+use super::resident_panel::Retirement;
 use super::tray::{self, Tray};
 use super::SetupWindow;
 use freely_platform_win::screen_capture::{screen_captures_drained, set_screen_captures_blocked};
@@ -26,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
 pub(super) struct PanelPrivacy {
     pub(super) state: DisplayShareState,
     pub(super) shortcuts_available: bool,
-    pub(super) retired: Rc<Cell<Option<HiddenIdleStatus>>>,
+    pub(super) retired: Rc<Cell<Option<Retirement>>>,
     pub(super) owner_connected: Arc<AtomicBool>,
 }
 
@@ -47,6 +48,8 @@ pub(super) struct DisplayShareOwner {
     confirmation_generation: u64,
     tray_withdrawal: Option<u64>,
     pub(super) confirming: bool,
+    /// Hiding also ends automatic screen context, which is on now.
+    pub(super) ends_automatic_screen: bool,
     pub(super) notice: Option<PrivacyNotice>,
 }
 
@@ -79,6 +82,7 @@ impl DisplayShareOwner {
             confirmation_generation: 0,
             tray_withdrawal: None,
             confirming: false,
+            ends_automatic_screen: false,
             notice,
         }
     }
@@ -207,6 +211,11 @@ impl SetupWindow {
 
     pub(super) fn confirm_display_privacy(&mut self, cx: &mut Context<Self>) {
         let dialog_open = self.native_dialog_open();
+        let automatic_screen = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.meeting.as_ref())
+            .is_some_and(|live| live.screen_control.automatic());
         if let Some(owner) = self
             .display_share
             .as_mut()
@@ -220,6 +229,7 @@ impl SetupWindow {
                 owner.notice = None;
                 owner.confirmation_generation = owner.confirmation_generation.wrapping_add(1);
                 owner.confirming = true;
+                owner.ends_automatic_screen = automatic_screen;
             }
             cx.notify();
         }
@@ -316,7 +326,7 @@ impl SetupWindow {
             let live = desktop.meeting.as_mut()?;
             live.presentation.retire_for_display_share(cx);
             live.meeting.revoke_screen(&desktop.runtime);
-            live.screen_control.retire()
+            live.screen_control.retire_for_display_share()
         });
         let window = self.window;
         // Native visibility changes can synchronously send window messages.
@@ -474,7 +484,11 @@ async fn retire_hidden_resident(
             if desktop.local_model.cancel.is_some() || !desktop.pending_settings.is_idle() {
                 return Some(None);
             }
-            Some(Some((Rc::clone(retired), owner.hidden_idle_status())))
+            let receipt = Retirement {
+                proof: owner.hidden_idle_status(),
+                capture_privacy: view.privacy_status().enabled,
+            };
+            Some(Some((Rc::clone(retired), receipt)))
         });
         match pending.ok().flatten() {
             Some(Some((retired, proof))) => {

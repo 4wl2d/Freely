@@ -181,7 +181,7 @@ impl SourcePipeline {
                 (message, DiscontinuityCause::SourceUnavailable, None)
             }
             StreamingFailure::Transport => (
-                "Streaming transcription failed. Resume this source to reconnect.".into(),
+                super::STREAMING_FAILED.into(),
                 DiscontinuityCause::DecodingFailure,
                 None,
             ),

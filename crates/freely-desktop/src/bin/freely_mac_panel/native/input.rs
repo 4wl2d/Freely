@@ -1,9 +1,12 @@
 //! AppKit routes a local event through this monitor before the active
 //! responder or GPUI. Return true only when the panel consumed the event.
 use super::{
-    meeting_context_editor::MeetingContextEditor, provider_fields::Field, remember_frontmost,
-    DragHeader, PanelDrag, PanelInputState, COMPACT_DRAG_HEIGHT, MARGIN, RESIZE_EDGE,
+    meeting_context_editor::{ContextText, MeetingContextEditor},
+    provider_fields::{Field, ProviderFields},
+    remember_frontmost, DragHeader, PanelDrag, PanelInputState, COMPACT_DRAG_HEIGHT, MARGIN,
+    RESIZE_EDGE,
 };
+use crate::view::meeting_context::{Action, MeetingNoteField};
 use crate::Message;
 use block2::RcBlock;
 use freely_desktop::action_menu::Input;
@@ -12,8 +15,8 @@ use freely_platform_mac::panel::PhysicalKey;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSScrollView, NSTextField,
-    NSTextInputClient, NSTextView, NSView, NSWindow,
+    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSTextField, NSTextInputClient,
+    NSTextView, NSView, NSWindow,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect};
 use std::cell::Cell;
@@ -34,35 +37,26 @@ impl Drop for LocalMonitor {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum FieldRole {
-    LocalEndpoint,
-    ApiKey,
-    Provider(Field),
-}
-
-impl FieldRole {
-    fn secure(self) -> bool {
-        matches!(self, Self::ApiKey | Self::Provider(Field::Key))
-    }
-}
-
 struct EventRouter {
     window: Weak<NSWindow>,
     gpui_view: Weak<NSView>,
-    fields: Vec<(Weak<NSTextField>, FieldRole)>,
-    context: Option<(Weak<NSScrollView>, Weak<NSTextView>)>,
+    fields: Vec<(Weak<NSTextField>, Field)>,
+    places: ProviderFields,
+    /// The meeting's notes, then its facts.
+    notes: Vec<Weak<ContextText>>,
     state: Rc<PanelInputState>,
     send: UnboundedSender<Message>,
     menu_key_up: Cell<Option<u16>>,
 }
 
 impl LocalMonitor {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn install(
         window: &NSWindow,
         gpui_view: &NSView,
-        fields: [(Option<&NSTextField>, FieldRole); 6],
-        context: Option<&MeetingContextEditor>,
+        fields: [(Option<&NSTextField>, Field); Field::COUNT],
+        places: ProviderFields,
+        notes: Option<&[MeetingContextEditor; 2]>,
         mtm: MainThreadMarker,
         state: Rc<PanelInputState>,
         send: UnboundedSender<Message>,
@@ -74,7 +68,12 @@ impl LocalMonitor {
                 .into_iter()
                 .filter_map(|(field, role)| Some((Weak::new(field?), role)))
                 .collect(),
-            context: context.map(|editor| (Weak::new(&*editor.scroll), Weak::new(&*editor.text))),
+            places,
+            notes: notes
+                .into_iter()
+                .flatten()
+                .map(|editor| Weak::from_retained(&editor.text))
+                .collect(),
             state,
             send,
             menu_key_up: Cell::new(None),
@@ -110,6 +109,14 @@ impl EventRouter {
                 .window(mtm)
                 .is_some_and(|target| Retained::as_ptr(&target) == Retained::as_ptr(window))
         }) else {
+            // A native sheet or a second window can receive the final up.
+            if matches!(
+                native.r#type(),
+                NSEventType::LeftMouseUp | NSEventType::LeftMouseDown
+            ) && self.state.drag.take().is_some()
+            {
+                let _ = self.send.send(Message::PanelDragEnded);
+            }
             return false;
         };
         if native.r#type() == NSEventType::KeyUp {
@@ -195,20 +202,21 @@ impl EventRouter {
         window.makeKeyWindow();
         if let Some(field) = field {
             window.makeFirstResponder(Some(&field));
-        } else if let Some(editor) = self.context.as_ref().and_then(|(scroll, text)| {
-            let clip = scroll
-                .load()
-                .filter(|scroll| !scroll.isHidden())?
-                .contentView();
-            contains(clip.bounds(), clip.convertPoint_fromView(point, None))
-                .then(|| text.load())
-                .flatten()
-                .filter(|editor| editor.isEditable())
+        } else if let Some(note) = self.notes.iter().filter_map(Weak::load).find(|note| {
+            !note.isHiddenOrHasHiddenAncestor()
+                && note
+                    .enclosingScrollView()
+                    .map(|scroll| scroll.contentView())
+                    .is_some_and(|clip| {
+                        contains(clip.visibleRect(), clip.convertPoint_fromView(point, None))
+                    })
         }) {
-            window.makeFirstResponder(Some(&editor));
+            window.makeFirstResponder(Some(&note));
         } else if let Some(view) = self.gpui_view.load() {
             window.makeFirstResponder(Some(&view));
         }
+        // The edge that shows the focus is drawn around the native text.
+        let _ = self.send.send(Message::FieldFocusChanged);
     }
 
     fn key_down(&self, window: &NSWindow, native: &NSEvent) -> bool {
@@ -249,9 +257,7 @@ impl EventRouter {
             && key == Some(PhysicalKey::Comma)
         {
             if !native.isARepeat() {
-                let _ = self.send.send(Message::OpenSettingsSection(
-                    crate::settings_window::SettingsSection::Interface,
-                ));
+                let _ = self.send.send(Message::SettingsShortcut);
             }
             return true;
         }
@@ -279,9 +285,25 @@ impl EventRouter {
                 return true;
             }
         }
-        if modifiers == NSEventModifierFlags::Command && !composing {
+        // Return in a single line field goes on, as in a sign-in form.
+        if modifiers.is_empty() && !composing && matches!(native.keyCode(), 36 | 76) {
+            let in_field = editor.as_ref().is_some_and(|editor| {
+                self.fields
+                    .iter()
+                    .filter_map(|(field, _)| field.load())
+                    .any(|field| owns_editor(&field, editor))
+            });
+            if in_field {
+                if !native.isARepeat() {
+                    let _ = self.send.send(Message::PageStep);
+                }
+                return true;
+            }
+        }
+        if !composing {
             if let Some(editor) = editor.as_ref() {
-                if matches!(key, Some(PhysicalKey::C | PhysicalKey::X))
+                if modifiers == NSEventModifierFlags::Command
+                    && matches!(key, Some(PhysicalKey::C | PhysicalKey::X))
                     && self
                         .fields
                         .iter()
@@ -291,19 +313,23 @@ impl EventRouter {
                 {
                     return true;
                 }
-                if edit_shortcut(editor, key) {
+                if edit_shortcut(editor, modifiers, key) {
                     return true;
                 }
             }
         }
+        // Command-W always hides. Escape is a layered Back: the view closes
+        // its innermost layer first and hides the panel only at its base.
         let escape_for_panel = modifiers.is_empty() && !composing;
-        match key {
-            Some(PhysicalKey::W) if modifiers == NSEventModifierFlags::Command => {}
-            Some(PhysicalKey::Escape) if escape_for_panel => {}
+        let message = match key {
+            Some(PhysicalKey::W) if modifiers == NSEventModifierFlags::Command => {
+                Message::Action(ShellAction::Hide)
+            }
+            Some(PhysicalKey::Escape) if escape_for_panel => Message::Escape,
             _ => return false,
-        }
+        };
         if !native.isARepeat() {
-            let _ = self.send.send(Message::Action(ShellAction::Hide));
+            let _ = self.send.send(message);
         }
         true
     }
@@ -349,23 +375,30 @@ impl EventRouter {
     }
 
     fn tab(&self, window: &NSWindow, editor: &NSTextView, backwards: bool, repeat: bool) -> bool {
-        let context = self
-            .context
-            .as_ref()
-            .and_then(|(_, text)| text.load())
-            .is_some_and(|view| std::ptr::eq(&*view, editor));
+        let note = MeetingNoteField::ALL
+            .into_iter()
+            .zip(&self.notes)
+            .find(|(_, note)| {
+                let editor: *const NSTextView = editor;
+                note.load()
+                    .is_some_and(|note| Retained::as_ptr(&note).cast() == editor)
+            })
+            .map(|(field, _)| field);
         // A field editor is shared by AppKit. Resolve the exact visible
         // owner before tabbing between rows, then hand off to GPUI.
-        let visible = self
+        let mut visible = self
             .fields
             .iter()
             .filter_map(|(field, role)| Some((field.load()?, *role)))
             .filter(|(field, _)| !field.isHidden() && field.isEditable())
             .collect::<Vec<_>>();
+        visible.sort_by(|(_, one), (_, other)| {
+            self.places.top(*one).total_cmp(&self.places.top(*other))
+        });
         let field = visible
             .iter()
             .position(|(field, _)| owns_editor(field, editor));
-        if !context && field.is_none() && !self.state.editor_visible.get() {
+        if note.is_none() && field.is_none() && !self.state.editor_visible.get() {
             return false;
         }
         if repeat {
@@ -378,21 +411,19 @@ impl EventRouter {
                 index.checked_add(1)
             }
         });
-        if let Some((next, role)) = next.and_then(|index| visible.get(index)) {
-            if let FieldRole::Provider(row) = role {
-                let _ = self.send.send(Message::FocusProviderField(*row));
-            } else {
-                window.makeFirstResponder(Some(next));
-            }
+        if let Some((_, row)) = next.and_then(|index| visible.get(index)) {
+            let _ = self.send.send(Message::FocusProviderField(*row));
+        } else if let Some(next) = note.and_then(|note| note.beside(backwards)) {
+            let _ = self
+                .send
+                .send(Message::MeetingContext(Action::FocusNote(next)));
         } else if self
             .gpui_view
             .load()
             .is_some_and(|view| window.makeFirstResponder(Some(&view)))
         {
-            let _ = self.send.send(if context {
-                Message::MeetingContext(crate::view::meeting_context::Action::EditorTab {
-                    backwards,
-                })
+            let _ = self.send.send(if note.is_some() {
+                Message::MeetingContext(Action::EditorTab { backwards })
             } else {
                 Message::FocusPanelControl { backwards }
             });
@@ -452,16 +483,69 @@ fn field_tab_direction(
     }
 }
 
-pub(crate) fn edit_shortcut(editor: &NSTextView, key: Option<PhysicalKey>) -> bool {
+/// What the shortcuts of an Edit menu do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edit {
+    SelectAll,
+    Copy,
+    Paste,
+    Cut,
+    Undo,
+    Redo,
+}
+
+impl Edit {
+    fn of(modifiers: NSEventModifierFlags, key: PhysicalKey) -> Option<Self> {
+        let command = NSEventModifierFlags::Command;
+        if modifiers == command | NSEventModifierFlags::Shift {
+            return (key == PhysicalKey::Z).then_some(Self::Redo);
+        }
+        match key {
+            _ if modifiers != command => None,
+            PhysicalKey::A => Some(Self::SelectAll),
+            PhysicalKey::C => Some(Self::Copy),
+            PhysicalKey::V => Some(Self::Paste),
+            PhysicalKey::X => Some(Self::Cut),
+            PhysicalKey::Z => Some(Self::Undo),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn edit_shortcut(
+    editor: &NSTextView,
+    modifiers: NSEventModifierFlags,
+    key: Option<PhysicalKey>,
+) -> bool {
+    let Some(edit) = key.and_then(|key| Edit::of(modifiers, key)) else {
+        return false;
+    };
+    if !editor.isEditable() && !matches!(edit, Edit::SelectAll | Edit::Copy) {
+        return false;
+    }
     // The floating panel never owns the app's Edit menu. Route the explicit
     // shortcut directly to its current AppKit text responder.
     unsafe {
-        match key {
-            Some(PhysicalKey::A) => editor.selectAll(None),
-            Some(PhysicalKey::C) => editor.copy(None),
-            Some(PhysicalKey::V) if editor.isEditable() => editor.paste(None),
-            Some(PhysicalKey::X) if editor.isEditable() => editor.cut(None),
-            _ => return false,
+        match edit {
+            Edit::SelectAll => editor.selectAll(None),
+            Edit::Copy => editor.copy(None),
+            Edit::Paste => editor.paste(None),
+            Edit::Cut => editor.cut(None),
+            // A field for keys has no undo manager: nothing remembers a key.
+            Edit::Undo => {
+                if let Some(undo) = editor.undoManager().filter(|undo| undo.canUndo()) {
+                    undo.undo();
+                    // A text view does not say so itself, and the page draws
+                    // its buttons from the words.
+                    editor.didChangeText();
+                }
+            }
+            Edit::Redo => {
+                if let Some(undo) = editor.undoManager().filter(|undo| undo.canRedo()) {
+                    undo.redo();
+                    editor.didChangeText();
+                }
+            }
         }
     }
     true
@@ -474,12 +558,37 @@ mod tests {
 
     #[test]
     fn only_api_keys_and_speech_keys_block_copy_and_cut() {
-        assert!(FieldRole::ApiKey.secure());
-        assert!(FieldRole::Provider(Field::Key).secure());
-        assert!(!FieldRole::LocalEndpoint.secure());
-        for field in [Field::Model, Field::Route, Field::Project] {
-            assert!(!FieldRole::Provider(field).secure());
+        assert!(Field::ApiKey.secure());
+        assert!(Field::Key.secure());
+        for field in [
+            Field::LocalEndpoint,
+            Field::Model,
+            Field::Route,
+            Field::Project,
+        ] {
+            assert!(!field.secure());
         }
+    }
+
+    #[test]
+    fn an_edit_shortcut_is_one_key_with_command() {
+        let command = NSEventModifierFlags::Command;
+        let shift = command | NSEventModifierFlags::Shift;
+        for (key, edit) in [
+            (PhysicalKey::A, Edit::SelectAll),
+            (PhysicalKey::C, Edit::Copy),
+            (PhysicalKey::V, Edit::Paste),
+            (PhysicalKey::X, Edit::Cut),
+            (PhysicalKey::Z, Edit::Undo),
+        ] {
+            assert_eq!(Edit::of(command, key), Some(edit));
+            assert_eq!(Edit::of(command | NSEventModifierFlags::Option, key), None);
+            assert_eq!(Edit::of(NSEventModifierFlags::empty(), key), None);
+            // Shift belongs to other shortcuts, save for the one that redoes.
+            let redo = (key == PhysicalKey::Z).then_some(Edit::Redo);
+            assert_eq!(Edit::of(shift, key), redo);
+        }
+        assert_eq!(Edit::of(command, PhysicalKey::W), None);
     }
 
     #[test]

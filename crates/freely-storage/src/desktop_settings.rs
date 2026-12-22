@@ -27,6 +27,8 @@ pub const DESKTOP_SETTINGS_FORMAT: &str = "freely-desktop";
 pub const DESKTOP_SETTINGS_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_TEXT_SIZE_PERCENT: u8 = 100;
 pub const TEXT_SIZE_PERCENT_CHOICES: [u8; 5] = [DEFAULT_TEXT_SIZE_PERCENT, 125, 150, 175, 200];
+pub const PANEL_OPACITY_PERCENT_CHOICES: [u8; 3] = [76, 85, 100];
+pub const DEFAULT_PANEL_OPACITY: f64 = PANEL_OPACITY_PERCENT_CHOICES[0] as f64 / 100.;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InterfaceLanguage {
@@ -186,6 +188,7 @@ impl Default for DesktopSettings {
         ShortcutBinding::migrate_macos_toggle(&mut preferences.shortcuts);
         preferences.audio.system_audio_enabled = false;
         preferences.ai.automatic_answers = false;
+        preferences.overlay.opacity = DEFAULT_PANEL_OPACITY;
         preferences.overlay.width = 520.0;
         preferences.overlay.height = 360.0;
         // New Desktop panels can be dragged before customizing the layout.
@@ -211,6 +214,15 @@ impl Default for DesktopSettings {
 }
 
 impl DesktopSettings {
+    /// Desktop 1.0–1.1 saved 94% even when the user never opened Settings.
+    /// Render that retired preset as the new default without rewriting the file.
+    pub fn panel_opacity(&self) -> f64 {
+        match self.preferences.overlay.opacity {
+            0.94 => DEFAULT_PANEL_OPACITY,
+            saved => saved,
+        }
+    }
+
     /// Apply the meeting's opt-out to a disposable snapshot before any provider
     /// is opened. Never write this projection back to the user's settings.
     #[must_use]

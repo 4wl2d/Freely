@@ -129,6 +129,7 @@ impl Host {
             hotkeys: self.hotkeys.status(),
             hotkey_tap: self.hotkeys.tap_status(),
             display_share: self.display_share_status(),
+            capture_privacy: self.capture_privacy,
             draft_utf16_len: self.panel_snapshot.draft.encode_utf16().count(),
             selection: self.panel_snapshot.selection,
             route: self.panel_snapshot.route,

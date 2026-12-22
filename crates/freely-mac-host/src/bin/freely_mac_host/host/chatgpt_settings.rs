@@ -98,6 +98,10 @@ impl Host {
             self.push_chatgpt_reply(request_id, failed());
             return;
         }
+        if !panel.verified_for_plan {
+            self.push_chatgpt_reply(request_id, unverified());
+            return;
+        }
         if self.plan_owner.is_some() || self.plan_launching.is_some() {
             // This visible panel can retry once the account lease is released.
             panel.chatgpt_replies.retain(|(id, _)| *id == request_id);
@@ -124,6 +128,10 @@ impl Host {
                         pending: None,
                         closing: None,
                     });
+                }
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    self.push_chatgpt_reply(request_id, unverified());
+                    return;
                 }
                 _ => {
                     self.push_chatgpt_reply(request_id, failed());
@@ -295,6 +303,12 @@ impl Host {
     }
 }
 
+fn unverified() -> ChatGptSettingsEvent {
+    ChatGptSettingsEvent::Failed {
+        message: ChatGptSettingsFailure::SignedBuildRequired,
+    }
+}
+
 fn failed() -> ChatGptSettingsEvent {
     ChatGptSettingsEvent::Failed {
         message: ChatGptSettingsFailure::HostUnavailable,
@@ -304,6 +318,27 @@ fn failed() -> ChatGptSettingsEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "desktop-release")]
+    #[test]
+    fn unverified_panel_cannot_start_sign_in_or_receive_an_account() {
+        use crate::host::{test_support::fixture_host, tests::visible_panel};
+        let (mut host, _dir) = fixture_host();
+        let (_, panel) = visible_panel(&mut host);
+        host.panel.as_mut().unwrap().verified_for_plan = false;
+        host.chatgpt_settings_request(1, ChatGptSettingsCommand::BeginNewAccount);
+        host.reconcile_chatgpt_settings();
+        assert!(host.chatgpt_setup.is_none());
+        assert!(matches!(
+            panel.try_recv(),
+            Ok(PanelCommand::ChatGptSettings {
+                request_id: 1,
+                event: ChatGptSettingsEvent::Failed {
+                    message: ChatGptSettingsFailure::SignedBuildRequired
+                }
+            })
+        ));
+    }
 
     #[cfg(feature = "desktop-release")]
     #[test]

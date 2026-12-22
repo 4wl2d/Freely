@@ -243,3 +243,67 @@ async fn revoking_screen_consent_keeps_pinned_text_and_discards_visual_replaceme
     }
     coordinator.stop().await;
 }
+
+#[tokio::test]
+async fn choosing_the_next_picture_keeps_finished_answers_until_sharing_is_withdrawn() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let native = Arc::new(MockScreen::default());
+    let (coordinator, slices, _) = generation_fixture(provider, native);
+    let choose = |source: Option<&str>| {
+        let revision = coordinator.prepare_screen_review(source.and_then(screen));
+        assert!(coordinator.commit_screen_configuration(revision));
+    };
+    let shown = || {
+        let answer = slices.answer.borrow();
+        answer.presentation.displayed().map(|a| a.text.to_string())
+    };
+    choose(Some("first"));
+    grant_screen(&coordinator, ScreenContextMode::Manual);
+    coordinator.request(QuestionState::manual("What is this?"), true, true, false);
+    let (request, events) = next_request(&mut requests).await;
+    assert!(request.image.is_some());
+    events
+        .send(Ok(LlmEvent::TextDelta("First picture".into())))
+        .await
+        .unwrap();
+    events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    eventually(|| coordinator.owned_task_count() == 0).await;
+
+    // The list opens, another picture is looked at and approved.
+    choose(None);
+    assert_eq!(shown().as_deref(), Some("First picture"));
+    choose(Some("second"));
+    assert_eq!(shown().as_deref(), Some("First picture"));
+    grant_screen(&coordinator, ScreenContextMode::Manual);
+    assert_eq!(shown().as_deref(), Some("First picture"));
+    coordinator.pin();
+    coordinator.request(QuestionState::manual("And this?"), true, true, false);
+    let (request, events) = next_request(&mut requests).await;
+    assert!(request.image.is_some());
+    events
+        .send(Ok(LlmEvent::TextDelta("Second picture".into())))
+        .await
+        .unwrap();
+    eventually(|| {
+        let answer = slices.answer.borrow();
+        answer.presentation.latest_replacement().is_some()
+    })
+    .await;
+
+    // Choosing again gives up the one being written and keeps the first.
+    choose(None);
+    drop(events);
+    eventually(|| coordinator.owned_task_count() == 0).await;
+    assert_eq!(shown().as_deref(), Some("First picture"));
+    assert!(slices
+        .answer
+        .borrow()
+        .presentation
+        .latest_replacement()
+        .is_none());
+
+    // Withdrawing screen context takes the kept answer too.
+    grant_screen(&coordinator, ScreenContextMode::Off);
+    assert_eq!(shown(), None);
+    coordinator.stop().await;
+}

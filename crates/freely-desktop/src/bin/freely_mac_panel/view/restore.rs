@@ -38,8 +38,7 @@ impl PanelView {
             return reload_model;
         }
         if self.meeting_context.requires_reload() {
-            self.meeting_context
-                .recover(launch.meeting_context.clone(), panel);
+            self.meeting_context.recover(launch.meeting_context.clone());
         }
         if self.cloud_speech.needs_reload()
             || (idle && self.cloud_speech.saved != launch.cloud_speech)

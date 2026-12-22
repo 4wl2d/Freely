@@ -4,8 +4,10 @@ import io
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from email.message import Message
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
+from urllib.error import HTTPError
 
 from fetch_candidates import fetch
 
@@ -51,11 +53,62 @@ class ModelCacheTests(unittest.TestCase):
         self.assertEqual(list(self.root.iterdir()), [self.path])
 
     def test_interrupted_or_oversized_input_does_not_leave_partial_files(self):
-        for data in [self.data[:-1], self.data + b"x"]:
-            with self.subTest(size=len(data)), patch("urllib.request.urlopen", return_value=io.BytesIO(data)):
-                with self.assertRaises(RuntimeError):
+        for data, error, attempts in [
+            (self.data[:-1], ConnectionError, 3), (self.data + b"x", RuntimeError, 1),
+        ]:
+            with (
+                self.subTest(size=len(data)),
+                patch("urllib.request.urlopen", side_effect=lambda *_, **__: io.BytesIO(data)) as request,
+                patch("time.sleep"),
+            ):
+                with self.assertRaises(error):
                     self.fetch({**self.entry, "lfs": {"oid": self.sha}})
+                self.assertEqual(request.call_count, attempts)
                 self.assertEqual(list(self.root.iterdir()), [])
+
+    def unavailable(self, code=503, **headers):
+        message = Message()
+        for name, value in headers.items():
+            message[name.replace("_", "-")] = value
+        return HTTPError("https://example.test", code, "Unavailable", message, io.BytesIO())
+
+    def test_a_passing_failure_is_retried_and_the_result_still_verified(self):
+        for failure in (self.unavailable(), TimeoutError(), io.BytesIO(self.data[:4])):
+            self.path.write_bytes(b"previous")
+            with (
+                self.subTest(failure=failure),
+                patch("urllib.request.urlopen", side_effect=[failure, io.BytesIO(self.data)]) as request,
+                patch("time.sleep") as sleep,
+            ):
+                row, = self.fetch({**self.entry, "lfs": {"oid": self.sha}})
+                self.assertEqual(request.call_args_list, [call(row["url"], timeout=60)] * 2)
+                sleep.assert_called_once_with(1)
+            self.assertEqual(self.path.read_bytes(), self.data)
+            self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_a_lasting_failure_is_not_retried(self):
+        for failure in (self.unavailable(404), self.unavailable(503, Retry_After="60")):
+            with (
+                self.subTest(code=failure.code),
+                patch("urllib.request.urlopen", side_effect=[failure]) as request,
+                self.assertRaises(HTTPError),
+            ):
+                self.fetch({**self.entry, "lfs": {"oid": self.sha}})
+            request.assert_called_once()
+            self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_a_retry_does_not_excuse_a_wrong_checksum(self):
+        wrong = io.BytesIO(b"x" * len(self.data))
+        self.path.write_bytes(b"previous")
+        with (
+            patch("urllib.request.urlopen", side_effect=[self.unavailable(), wrong]) as request,
+            patch("time.sleep"),
+            self.assertRaisesRegex(RuntimeError, "Checksum"),
+        ):
+            self.fetch({**self.entry, "lfs": {"oid": self.sha}})
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(self.path.read_bytes(), b"previous")
+        self.assertEqual(list(self.root.iterdir()), [self.path])
 
     def test_lfs_and_git_blobs_reuse_verified_cached_files(self):
         self.path.write_bytes(self.data)

@@ -3,11 +3,12 @@
 
 use super::{active, Notice, ReviewAction, ReviewTicket, ReviewedFrame};
 use crate::windows_app::SetupWindow;
+use freely_desktop::page::Room;
 use freely_desktop::windows_screen_context::{
     pick_screen_source, ScreenCrop, ScreenPreview, WindowsScreenSource,
 };
 use freely_platform_win::screen_capture::ScreenCaptureError;
-use gpui::{Context, Image, ImageFormat, Window};
+use gpui::{Context, Focusable, Image, ImageFormat, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
 
@@ -37,7 +38,7 @@ impl SetupWindow {
         if state.picking || state.review().is_none() || state.pending_approval.is_some() {
             return;
         }
-        // The child retains the exact retry after the old frame is revoked,
+        // The child retains the exact retry after the old frame is given up,
         // even when its displayed answer disappears from the panel mirror.
         // The child validates the bound generation again on approval.
         if !live.meeting.is_isolated()
@@ -47,7 +48,7 @@ impl SetupWindow {
             cx.notify();
             return;
         }
-        live.meeting.revoke_screen(&desktop.runtime);
+        live.meeting.review_screen(&desktop.runtime);
         if let Some(image) = state.clear_source_for_review() {
             let _ = window.drop_image(image);
         }
@@ -148,9 +149,10 @@ impl SetupWindow {
         let handle = self.window;
         cx.spawn(async move |this, cx| {
             let result = preview.await;
-            let _ = handle.update(cx, |_, _, cx| {
+            let _ = handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    this.finish_screen_preview(ticket, result.ok().and_then(Result::ok), cx);
+                    let result = result.ok().and_then(Result::ok);
+                    this.finish_screen_preview(ticket, result, window, cx);
                 });
             });
         })
@@ -162,6 +164,7 @@ impl SetupWindow {
         &mut self,
         ticket: ReviewTicket,
         result: Option<ScreenPreview>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let visible = !self.display_ui_hidden();
@@ -175,6 +178,7 @@ impl SetupWindow {
         };
         let state = &mut live.screen_control;
         state.preparing = false;
+        state.turn_page();
         if visible && !live.confirm_end && active(live.status.phase) {
             state.preview = result
                 .filter(|frame| live.meeting.screen.is_preview_current(frame.id))
@@ -186,6 +190,18 @@ impl SetupWindow {
                 });
             if state.preview.is_none() {
                 state.notice = Some(Notice::Preview);
+            } else if state.review() == Some(ReviewAction::Question)
+                // In a low window the page would cover what is typed.
+                && !Room::of(window).low()
+            {
+                // The question is what is missing now.
+                if let Some(question) = live
+                    .question
+                    .as_ref()
+                    .filter(|question| question.input.read(cx).value().trim().is_empty())
+                {
+                    window.focus(&question.input.focus_handle(cx));
+                }
             }
         }
         cx.notify();

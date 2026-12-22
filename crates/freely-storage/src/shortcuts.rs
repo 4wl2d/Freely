@@ -41,7 +41,7 @@ impl HotkeyAction {
             Self::CaptureAnalyze => "Capture and analyze",
             Self::ExpandCollapse => "Expand / collapse answer",
             Self::ClearAnswer => "Clear answer",
-            Self::PinUnpin => "Freeze / unfreeze answer",
+            Self::PinUnpin => "Pin / unpin answer",
             Self::PauseResumeMicrophone => "Pause / resume microphone",
             Self::PauseResumeSystemAudio => "Pause / resume system audio",
             Self::EndSession => "End session",

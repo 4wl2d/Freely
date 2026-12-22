@@ -9,6 +9,7 @@ use super::preparation::StartedSession;
 use super::presentation::PresentationSession;
 use super::screen_context::ScreenContextSession;
 use super::snapshot::{snapshot, stopping};
+use super::transcript_export::summary_target;
 use super::ui::{DisplayShare, SessionUi};
 use super::{publish, Channels, Input};
 use freely_app::SessionCoordinator;
@@ -16,7 +17,7 @@ use freely_mac_host::local::DESKTOP_RELEASE;
 use freely_mac_host::protocol::{write_message, SessionEvent, SessionSnapshot};
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -33,6 +34,7 @@ pub(super) struct Meeting<'a> {
     power: PowerPause,
     latest: SessionSnapshot,
     cloud_meeting: bool,
+    started: SystemTime,
 }
 
 impl<'a> Meeting<'a> {
@@ -48,6 +50,7 @@ impl<'a> Meeting<'a> {
                 ..SessionSnapshot::default()
             },
             cloud_meeting: started.coordinator.cloud_speech_active(),
+            started: SystemTime::now(),
         }
     }
 
@@ -173,6 +176,15 @@ impl<'a> Meeting<'a> {
             DESKTOP_RELEASE && !self.visuals_blocked(),
             self.latest.answer_access_denied,
         );
+        current.summary_export = self
+            .coordinator
+            .slices
+            .answer
+            .borrow()
+            .written_summary
+            .as_ref()
+            .zip(current.active_session_id())
+            .map(|(summary, session)| summary_target(summary, session));
         current.screen_context = self.screen.route(self.coordinator, self.visuals_blocked());
         // This flag represents permission. The coordinator separately tracks
         // when both speech workers finish shutting down.
@@ -188,6 +200,7 @@ impl<'a> Meeting<'a> {
         {
             self.emit(output, event)?;
         }
+        self.ui.set_meeting_state(&current);
         let available = current.presentation.is_some();
         if self.latest != current || self.presentation.snapshot_revision_changed(available) {
             self.emit(output, SessionEvent::Snapshot(Box::new(current)))?;

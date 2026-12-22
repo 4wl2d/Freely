@@ -28,15 +28,24 @@ a dedicated Tart cache before the first run. Its default is
 `~/Library/Caches/Freely-QA/tart`. The guest gets five virtual CPUs,
 8 GiB of memory and a 1440 × 900 display.
 
-The default **smoke** run starts with an empty profile. It checks the
-native `⌘\` registration, sends real macOS key events with Freely and
+The default **smoke** run starts with an empty profile. It switches the
+window behind Freely from black to white and compares the welcome panel
+in `01-backdrop-black.png` and `01-backdrop-white.png`. The margin must
+change while the primary button stays solid.
+
+The runner checks the native `⌘\` registration, sends real macOS key events with Freely and
 Finder active, holds the chord, clicks Hide and uses the menu item. It
 checks the process IDs, window number, focus, exact visibility revision and
 window position. A guest observer retains the native menu bar item and
 **Show Freely** command to detect replacement. It also checks releasing
-Command first. The driver drags to the edges and interior guides,
-uses Option for precise placement and restores an unsaved Settings
-draft after hiding the panel with the profile import sheet open.
+Command first. The driver holds the grip and checks both dotted guides
+against the center of the usable screen. It captures the desktop mid-drag,
+moves through the snap, holds Option for precise placement and checks that
+mouse-up removes both guides without changing focus. Look for
+`dragging-onboarding.png` and, in a meeting, `dragging-compact.png` and
+`dragging-meeting.png`. The English smoke run at 100% text size also saves
+each backdrop opacity in Settings, then restores an unsaved draft after
+hiding the panel with the profile import sheet open.
 It also checks 100 passive updates and deliberate panel retirement for
 full-display privacy. `--conflict` reserves the chord before launch and
 checks the conflict message and automatic recovery when the other owner
@@ -101,6 +110,25 @@ saved placement, skip completed onboarding and leave capture off.
 **Transcription only** skips the
 answer connection. **Deny audio** refuses the selected permission and
 checks recovery guidance and the absence of captured audio.
+
+The meeting journeys also test screen privacy against a solid green window
+behind the real panel. The driver captures the whole guest display and
+requests a separate window screenshot before, during and after protection.
+It checks the underlay pixels, the original local window and the meeting
+processes, repeats the check with Actions open and exercises compact pause
+and resume. The streaming fixture toggles privacy while the first answer
+is still arriving. Inspect `privacy-*.png` and the corresponding sample
+counts in `result.json`. The driver also checks the recording warning
+on the native accessibility button. These checks describe only the pinned
+guest and its screenshot tool.
+
+Check video separately in a disposable guest with synthetic content.
+Start a silent full-display recording with privacy already on, switch it off,
+then switch it back on. Repeat with a region recording starting with privacy
+off. Keep a moving clock behind the panel, open Actions while protected
+and inspect the saved video. Check the receiving participant's video too.
+The [observed results](privacy-and-permissions.md#why-a-screenshot-alone-is-insufficient)
+varied by macOS version and capture method.
 
 By default, **meeting** connects to a loopback HTTP server with a scripted
 model list and streaming response. This fixture and both custom modes keep

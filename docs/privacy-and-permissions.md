@@ -36,12 +36,38 @@ Provider checks explain what they send. A completed-chunk speech check needs app
 
 See [connection checks](connection-checks.md) for each credential type, test request and recovery path.
 
+## Screen privacy
+
+Choose **Privacy off** on the expanded panel (the shield in the compact panel) to ask the operating system to exclude Freely from screenshots, screen sharing and recording. Freely stays visible and interactive on your display. Choose **Privacy on** again to restore normal capture. You can also search **Actions** for “screen privacy”. The choice applies across meetings and newly opened windows until you turn it off or quit. It starts off at the next launch.
+
+On Mac, **Limited** or a warning triangle beside **Privacy on** means that an app may still capture the window. On Windows, **Check capture** means that a request failed or only partial protection was available.
+
+This covers the panel, Settings, app-owned menus, popovers, guides and dialogs, and the separate **Freely Presentation** window. You can use it without starting Presentation. If you do intend to share Presentation, the same protection may hide its output. Check the recipient’s view. Turning protection off also makes other Freely windows eligible for capture.
+
+The switch leaves audio, transcription, pending answers and screen-context approvals alone. It cannot retract frames already captured. Allow time for a change to reach other windows and the recipient. The status shows Freely’s request. Only the recipient or recording can confirm what was captured.
+
+| Platform | What to expect |
+| --- | --- |
+| macOS 15 and later | **Privacy on · Limited** uses the [AppKit window sharing setting](https://developer.apple.com/documentation/appkit/nswindow/sharingtype-swift.enum/none). Apple calls it a legacy setting. Capture clients, including clients using [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit/sccontentfilter), may still show Freely. A shield replaces the Freely menu bar title when protection is on. The system can still display the icon, a menu highlight or a permission request naming Freely. |
+| Windows x64 and ARM64 | Freely requests [exclusion from capture](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity) on its own top-level windows. This needs desktop composition and a capture method that honors Windows display affinity. Windows 10 version 2004 and later support exclusion. Older versions or a fallback may leave a blank rectangle. If you see **Check capture**, verify the result and use **Retry privacy**. |
+
+Even when a window disappears from a recording, its title may remain in a window picker. OS-owned surfaces, first frames of transient windows, remote or virtual desktops, video hardware, cameras and tools that ignore capture restrictions can behave differently. An individual window stream can go blank, stop or retain an earlier frame. **Check a recording or the actual recipient’s view** with harmless content, including after you change apps, displays or capture modes.
+
+### Why a screenshot alone is insufficient
+
+The built-in screen recorder showed Freely and its Actions menu with privacy on in a macOS 15.7.7 virtual machine. Both full-display and region recordings included the panel. Still screenshots and a Chrome WebRTC display share on that same machine excluded it.
+
+In a macOS 26.6.2 virtual machine the built-in recorder excluded the panel in both recording modes. On that system a LiveKit Meet participant saw the desktop behind Freely during a display share. Sharing the Presentation window directly produced black video apart from the pointer. A separate app's shared window stayed visible throughout. These observations apply to the tested configurations. They do not establish a safe OS version or capture method.
+
 ## Before sharing a display
 
 Choose the specific window you intend to share. For full-display sharing,
-use Freely's display-sharing control before starting the broadcast. Check
-what the other participant can see, including the transition back to the
-meeting panel. End the broadcast before unlocking and showing the panel.
+use **Hide Freely for full-display sharing…** in **Actions** if you need Freely
+removed from your own display too.
+Check what the other participant can see, including the transition back to
+the meeting panel. End the broadcast before unlocking and showing the panel.
+
+On Mac, showing Freely after this lock creates a new panel. With **All system audio**, Freely may stop the source if its audio filter cannot exclude the new panel. Choose **Try meeting audio again** to resume. The screen privacy switch keeps the panel in place and leaves the audio filter alone.
 
 Visual context for an answer has a different recipient. A one-frame approval
 belongs to the reviewed pixels and verified answer connection. Turning it off,

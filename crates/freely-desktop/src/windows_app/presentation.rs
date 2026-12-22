@@ -4,33 +4,62 @@
 
 mod controls;
 mod output;
+mod typeset;
 
-pub(super) use controls::{render_controls, Action};
+pub(super) use controls::{render_controls, sheet, Action};
 use output::Output;
 #[cfg(test)]
 pub(super) use output::{open_surface_fixture, surface_fixture_size};
 
+use super::view::sheet::Place;
 use super::{session::isolated::UnconfirmedRetirement, LiveMeeting, SetupWindow};
 use freely_app::{AnswerSlice, SessionStatusSlice};
 use freely_core::{AnswerLifecycle, AnswerState, GenerationIdentity, SessionPhase};
 use freely_platform_win::screen_capture::{presentation_windows, PresentationWindow};
-use gpui::{App, Context, SharedString, WindowHandle, WindowId};
+use gpui::{App, Context, Pixels, SharedString, Size, Window, WindowHandle, WindowId};
+use std::cell::{Cell, RefCell};
 use std::thread::JoinHandle;
 use tokio::time::{timeout_at, Instant};
+use typeset::{Passage, Set};
 use uuid::Uuid;
 
 #[derive(Default)]
 pub(super) struct Presentation {
+    /// The Presentation page while it is open.
     pub(super) picker: Option<SourcePicker>,
     pub(super) error: Option<PresentationError>,
     output: Option<WindowHandle<Output>>,
     workers: Vec<JoinHandle<()>>,
+    /// Where the page is scrolled to.
+    place: Place,
 }
 
 pub(super) struct SourcePicker {
     pub(super) revision: Uuid,
     pub(super) sources: Vec<PresentationWindow>,
     pub(super) selected: Option<usize>,
+    /// The page says what others see now instead of offering windows.
+    running: bool,
+}
+
+impl SourcePicker {
+    /// Opening the page, including in a new meeting, retires the controls it
+    /// had before.
+    fn new(sources: Vec<PresentationWindow>) -> Self {
+        Self {
+            revision: Uuid::new_v4(),
+            sources,
+            selected: None,
+            running: false,
+        }
+    }
+
+    pub(super) fn running() -> Self {
+        Self {
+            running: true,
+            ..Self::new(Vec::new())
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -45,6 +74,8 @@ pub(super) struct OutputStatus<'a> {
     pub(super) title: &'a str,
     pub(super) ready: bool,
     pub(super) approved: Option<GenerationIdentity>,
+    /// Others see only how the answer begins.
+    cut: bool,
 }
 
 impl Presentation {
@@ -59,7 +90,43 @@ impl Presentation {
                 .approved_answer
                 .as_ref()
                 .map(|answer| answer.identity),
+            cut: output
+                .approved_answer
+                .as_ref()
+                .is_some_and(ApprovedAnswer::is_cut),
         })
+    }
+
+    /// Leaves the page that only says what others see. A page with a window
+    /// that is not chosen yet stays.
+    pub(super) fn leave_page(&mut self) {
+        self.picker.take_if(|page| page.running);
+    }
+
+    /// Closes the page, whatever it shows. What others see goes on.
+    pub(super) fn close_page(&mut self) {
+        if self.picker.take().is_some() {
+            self.forget_list_error();
+        }
+    }
+
+    fn step_back(&mut self) {
+        let choosing = self.picker.take().is_some_and(|page| !page.running);
+        if choosing && self.output.is_some() {
+            self.turn_page(SourcePicker::running());
+        }
+        self.forget_list_error();
+    }
+
+    /// The list that could not be read closes with its page.
+    fn forget_list_error(&mut self) {
+        self.error
+            .take_if(|error| matches!(error, PresentationError::CannotList));
+    }
+
+    fn turn_page(&mut self, page: SourcePicker) {
+        self.picker = Some(page);
+        self.place.turn();
     }
 
     pub(super) fn close(&mut self, cx: &mut Context<SetupWindow>) {
@@ -135,28 +202,64 @@ impl SetupWindow {
         })
     }
 
+    /// The meeting as far as a new page of Presentation can open in it. It
+    /// would open behind the page about the screen.
+    fn meeting_for_page(&mut self) -> Option<&mut LiveMeeting> {
+        self.presentation_meeting()
+            .filter(|live| !live.screen_blocks())
+    }
+
+    /// Opens the page: what others see while Presentation runs, and otherwise
+    /// the windows to choose from.
+    pub(super) fn open_presentation(&mut self, cx: &mut Context<Self>) {
+        match self.meeting_for_page() {
+            Some(live) if live.presentation.output.is_some() => {
+                live.preferences_open = false;
+                live.presentation.turn_page(SourcePicker::running());
+                cx.notify();
+            }
+            _ => self.open_presentation_picker(cx),
+        }
+    }
+
     pub(super) fn open_presentation_picker(&mut self, cx: &mut Context<Self>) {
-        let Some(live) = self.presentation_meeting() else {
+        let Some(live) = self.meeting_for_page() else {
             return;
         };
+        live.preferences_open = false;
         let state = &mut live.presentation;
         let (sources, error) = match presentation_windows() {
             Ok(sources) => (sources, None),
             Err(_) => (Vec::new(), Some(PresentationError::CannotList)),
         };
         state.error = error;
-        state.picker = Some(SourcePicker {
-            // Reopening the picker, including in a new meeting, retires all old controls.
-            revision: Uuid::new_v4(),
-            sources,
-            selected: None,
-        });
+        state.turn_page(SourcePicker::new(sources));
         cx.notify();
     }
 
+    /// Escape and Back go one step back: from the list of windows to what
+    /// others see now, and from there to the meeting.
     pub(super) fn close_presentation_picker(&mut self, cx: &mut Context<Self>) {
         if let Some(live) = self.presentation_meeting() {
-            live.presentation.picker = None;
+            live.presentation.step_back();
+            cx.notify();
+        }
+    }
+
+    /// Leaves Presentation's page for the meeting. What others see goes on.
+    pub(super) fn leave_presentation_page(&mut self, revision: Uuid, cx: &mut Context<Self>) {
+        if let Some(live) = self.presentation_meeting().filter(|live| {
+            let page = live.presentation.picker.as_ref();
+            page.is_some_and(|page| page.revision == revision)
+        }) {
+            live.presentation.close_page();
+            cx.notify();
+        }
+    }
+
+    fn dismiss_presentation_error(&mut self, cx: &mut Context<Self>) {
+        if let Some(live) = self.presentation_meeting() {
+            live.presentation.error = None;
             cx.notify();
         }
     }
@@ -220,6 +323,8 @@ impl SetupWindow {
             return;
         };
         live.presentation.output = Some(handle);
+        // The page goes on with what to share in the call.
+        live.presentation.turn_page(SourcePicker::running());
         cx.notify();
         output::monitor(handle, cx);
     }
@@ -242,6 +347,8 @@ impl SetupWindow {
         {
             live.presentation.output = None;
             live.presentation.error = error;
+            // The line of the meeting says that it ended, and why.
+            live.presentation.leave_page();
             cx.notify();
         }
     }
@@ -320,14 +427,44 @@ pub(super) fn completed_answer(answer: &AnswerSlice) -> Option<&AnswerState> {
     })
 }
 
+/// The words as they were set for one room and one scale.
+type SetFor = ((Size<Pixels>, f32), Set);
+
 struct ApprovedAnswer {
     identity: GenerationIdentity,
     text: SharedString,
+    passages: Vec<Passage>,
+    /// How it stands in the window now, with the room and the scale it was
+    /// set for. Every new frame of the picture draws it again.
+    set: RefCell<Option<SetFor>>,
+    /// What the panel was told last about how much of it fits.
+    told_cut: Cell<bool>,
 }
 
 impl ApprovedAnswer {
     fn matches(&self, answer: &AnswerState) -> bool {
         self.identity == answer.identity && self.text.as_ref() == answer.text.as_str()
+    }
+
+    fn set(&self, room: Size<Pixels>, scale: f32, window: &Window) -> Set {
+        let place = (room, scale);
+        let mut set = self.set.borrow_mut();
+        if !set.as_ref().is_some_and(|(before, _)| *before == place) {
+            *set = Some((place, typeset::set(&self.passages, room, scale, window)));
+        }
+        let (_, set) = set.as_ref().expect("the answer was just set");
+        set.clone()
+    }
+
+    /// Others see only how it begins.
+    fn is_cut(&self) -> bool {
+        self.set.borrow().as_ref().is_some_and(|(_, set)| set.cut)
+    }
+
+    /// Whether another part of it fits than the panel knows, once.
+    fn news(&self) -> bool {
+        let cut = self.is_cut();
+        self.told_cut.replace(cut) != cut
     }
 }
 
@@ -335,7 +472,10 @@ impl From<&AnswerState> for ApprovedAnswer {
     fn from(answer: &AnswerState) -> Self {
         Self {
             identity: answer.identity,
+            passages: typeset::passages(&answer.text),
             text: answer.text.clone().into(),
+            set: RefCell::default(),
+            told_cut: Cell::default(),
         }
     }
 }
@@ -369,6 +509,32 @@ pub(super) async fn drain_workers(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn the_page_of_what_others_see_goes_with_it_and_a_list_error_with_the_list() {
+        let mut state = Presentation::default();
+        state.turn_page(SourcePicker::running());
+        state.leave_page();
+        assert!(state.picker.is_none());
+
+        // An answer that was asked for or an output that ended does not take
+        // the list of windows away.
+        state.turn_page(SourcePicker::new(Vec::new()));
+        state.error = Some(PresentationError::CannotList);
+        state.leave_page();
+        assert!(state.picker.is_some());
+        // Nothing is shown to others, so the list leads back to the meeting.
+        state.step_back();
+        assert!(state.picker.is_none());
+        assert!(state.error.is_none());
+
+        // Why Presentation ended stays until it is read.
+        state.error = Some(PresentationError::SourceLost);
+        state.turn_page(SourcePicker::new(Vec::new()));
+        state.step_back();
+        assert!(matches!(state.error, Some(PresentationError::SourceLost)));
+    }
+
     #[tokio::test]
     async fn a_late_end_still_joins_each_presentation_worker() {
         let (release_first, first) = std::sync::mpsc::channel();

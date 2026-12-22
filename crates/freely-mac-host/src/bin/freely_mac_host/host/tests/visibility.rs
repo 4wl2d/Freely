@@ -1,6 +1,6 @@
 use super::*;
 use freely_mac_host::protocol::{
-    LanguageSaveError, MeetingAudioAction, MeetingLanguage, WhisperLanguage,
+    AnswerEdit, LanguageSaveError, MeetingAudioAction, MeetingLanguage, WhisperLanguage,
 };
 
 fn hidden(revision: u64) -> PanelEvent {
@@ -10,6 +10,114 @@ fn hidden(revision: u64) -> PanelEvent {
         completed_compact_drag: None,
         completed_expanded_drag: None,
     }
+}
+
+#[test]
+fn capture_privacy_survives_hide_meeting_end_and_display_share_retirement() {
+    let (mut host, _directory) = fixture_host();
+    let (pid, panel) = visible_panel(&mut host);
+    assert!(!host.status().capture_privacy);
+    host.action(ShellAction::Hide);
+    host.reconcile().unwrap();
+    // A click already sent by the panel can cross a global Hide on the pipe.
+    host.panel_event(pid, PanelEvent::SetCapturePrivacy(true));
+    host.panel_event(pid, hidden(host.revision));
+    host.panel_event(pid, PanelEvent::SetCapturePrivacy(false));
+    assert!(host.status().capture_privacy);
+    host.action(ShellAction::Show);
+    host.reconcile().unwrap();
+    assert!(panel
+        .try_iter()
+        .any(|cmd| matches!(cmd, PanelCommand::Show(launch) if launch.capture_privacy)));
+    host.panel_event(
+        pid,
+        PanelEvent::Shown {
+            revision: host.revision,
+        },
+    );
+    end_captured_meeting(&mut host);
+    assert!(host.status().capture_privacy);
+    assert!(host.begin_display_share());
+    host.reconcile().unwrap();
+    host.panel_event(pid, hidden(host.revision));
+    host.event(Event::Drained(Role::Panel, pid)).unwrap();
+    host.reconcile().unwrap();
+    assert!(host.status().panel_pid.is_none());
+    host.end_display_share();
+    let (replacement, _panel) = visible_panel(&mut host);
+    host.panel_event(pid, PanelEvent::SetCapturePrivacy(false));
+    assert!(host.status().capture_privacy);
+    host.panel_event(replacement, PanelEvent::SetCapturePrivacy(false));
+    assert!(!host.status().capture_privacy);
+}
+
+#[test]
+fn rapid_hide_cannot_swallow_privacy_set_before_the_panel_saw_hide() {
+    let (mut host, _directory) = fixture_host();
+    let (pid, panel) = visible_panel(&mut host);
+    host.action(ShellAction::Hide);
+    host.reconcile().unwrap();
+    host.panel_event(pid, hidden(host.revision));
+    panel.try_iter().for_each(drop);
+    host.action(ShellAction::Show);
+    let revision = host.revision;
+    host.reconcile().unwrap();
+    assert!(matches!(panel.try_recv(), Ok(PanelCommand::Show(_))));
+    // The pending Show was delivered. A second global Hide reaches the
+    // host before either the Show receipt or the ensuing privacy click.
+    host.action(ShellAction::Hide);
+    host.panel_event(pid, PanelEvent::Shown { revision });
+    host.panel_event(pid, PanelEvent::SetCapturePrivacy(true));
+    host.reconcile().unwrap();
+    host.panel_event(pid, hidden(host.revision));
+    assert!(!host.status().visible);
+    assert!(host.status().capture_privacy);
+}
+
+#[test]
+fn capture_privacy_retries_without_pausing_or_revoking_meeting_visuals() {
+    let (mut host, _directory) = fixture_host();
+    let (pid, _panel) = visible_panel(&mut host);
+    let revision = host.revision;
+    let (process, commands) = Helper::fixture();
+    let session_pid = process.pid();
+    host.session = Some(Session::new(process, PendingStart::default()));
+    host.panel_event(pid, PanelEvent::SetCapturePrivacy(true));
+    host.reconcile().unwrap();
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(SessionCommand::Initialize(start))
+            if start.capture_privacy && !start.display_share_active
+    ));
+    host.session_snapshot.status = SessionStatus::Running;
+    let session = host.session.as_mut().unwrap();
+    session.screen_owner = Some(revision);
+    while session.process.try_send(SessionCommand::RevokeCloudSpeech) == Delivery::Queued {}
+    host.panel_event(pid, PanelEvent::SetCapturePrivacy(false));
+    host.reconcile().unwrap();
+    assert!(commands
+        .try_iter()
+        .all(|c| matches!(c, SessionCommand::RevokeCloudSpeech)));
+    host.reconcile().unwrap();
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(SessionCommand::SetCapturePrivacy(false))
+    ));
+    host.panel_event(pid, PanelEvent::SetCapturePrivacy(true));
+    host.reconcile().unwrap();
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(SessionCommand::SetCapturePrivacy(true))
+    ));
+    host.reconcile().unwrap();
+    assert!(commands.try_recv().is_err());
+    let status = host.status();
+    assert!(status.visible && status.capture_privacy && !status.display_share.active);
+    assert_eq!(status.revision, revision);
+    assert_eq!(status.panel_pid, Some(pid));
+    assert_eq!(status.session_pid, Some(session_pid));
+    assert_eq!(status.session_status, SessionStatus::Running);
+    assert_eq!(host.session.as_ref().unwrap().screen_owner, Some(revision));
 }
 
 #[test]
@@ -84,6 +192,41 @@ fn hiding_cannot_swallow_end_or_an_audio_revocation_already_sent_by_the_panel() 
     );
     host.reconcile().unwrap();
     assert!(session.try_recv().is_err());
+    // Every answer request the hidden panel sent counts as refused, so the
+    // panel stops waiting for answers that will not come.
+    assert_eq!(host.session_snapshot.refusal_revision, 1);
+    host.panel_event(
+        pid,
+        PanelEvent::Action(ShellAction::QuickAction {
+            action: freely_mac_host::protocol::MeetingQuickAction::Hint,
+        }),
+    );
+    host.panel_event(
+        pid,
+        PanelEvent::Action(ShellAction::RetryAnswer {
+            generation: [7; 16],
+        }),
+    );
+    host.panel_event(
+        pid,
+        PanelEvent::EditAnswer {
+            revision,
+            generation: [7; 16],
+            edit: AnswerEdit::Detailed,
+        },
+    );
+    // Other edits ask for no answer and are not counted.
+    host.panel_event(
+        pid,
+        PanelEvent::EditAnswer {
+            revision,
+            generation: [7; 16],
+            edit: AnswerEdit::Freeze,
+        },
+    );
+    host.reconcile().unwrap();
+    assert!(session.try_recv().is_err());
+    assert_eq!(host.session_snapshot.refusal_revision, 4);
     host.panel_event(pid, audio("meeting", MeetingAudioAction::RevokeCloudSpeech));
     host.reconcile().unwrap();
     assert!(matches!(

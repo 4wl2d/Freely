@@ -16,7 +16,7 @@ struct SelectedSegment {
 }
 
 impl SelectedSegment {
-    fn changed(&self, segment: &TranscriptSegment) -> bool {
+    fn changed(&self, segment: &TranscriptSegment, may_continue: bool) -> bool {
         let original = &self.reference;
         if segment.source != original.source
             || segment.stream_epoch != original.stream_epoch
@@ -34,7 +34,7 @@ impl SelectedSegment {
         }
         // A growing partial can append words. Replacing the final word
         // (including changing "20" to "200") changes the selected evidence.
-        segment.finality == TranscriptFinality::Final
+        (segment.finality == TranscriptFinality::Final && !may_continue)
             || !revised
                 .strip_prefix(selected)
                 .is_some_and(|tail| tail.starts_with(' '))
@@ -45,19 +45,27 @@ impl SelectedSegment {
 pub(super) struct GenerationContextWatch {
     pub(super) id: Uuid,
     selected: HashMap<SegmentId, SelectedSegment>,
+    /// Whether words added when a selected segment is finalized leave the
+    /// evidence as it was.
+    may_continue: bool,
     pub(super) valid: bool,
 }
 
 impl GenerationContextWatch {
+    /// `question` lists the speech a detected question was taken from. Its
+    /// words are evidence even when the budget left their turn out.
     pub(super) fn new(
         snapshot: &ContextSnapshot,
         store: &TranscriptStore,
         summary: Option<&RollingSummary>,
+        question: Vec<SegmentId>,
+        may_continue: bool,
     ) -> Self {
         let ids: HashSet<_> = snapshot
             .provenance
             .iter()
             .flat_map(|p| p.segment_ids.iter().copied())
+            .chain(question)
             .collect();
         let mut selected = HashMap::with_capacity(ids.len());
         for &id in &ids {
@@ -86,6 +94,7 @@ impl GenerationContextWatch {
         Self {
             id: Uuid::new_v4(),
             selected,
+            may_continue,
             valid: true,
         }
     }
@@ -108,7 +117,7 @@ impl GenerationContextWatch {
             | TranscriptEvent::Revise(segment) => self
                 .selected
                 .get(&segment.id)
-                .is_some_and(|evidence| evidence.changed(segment)),
+                .is_some_and(|evidence| evidence.changed(segment, self.may_continue)),
             TranscriptEvent::Retract {
                 id,
                 source,

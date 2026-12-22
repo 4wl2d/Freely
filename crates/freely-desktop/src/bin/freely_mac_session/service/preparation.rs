@@ -83,7 +83,7 @@ impl PreparedSession {
         if !DESKTOP_RELEASE {
             anyhow::ensure!(
                 request.cloud_speech.is_none(),
-                "Cloud speech requires Freely Desktop"
+                "Cloud transcription requires Freely Desktop"
             );
             return Self::preview(connections, ui, request.context);
         }

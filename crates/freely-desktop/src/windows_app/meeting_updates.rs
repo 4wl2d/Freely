@@ -3,17 +3,19 @@
 //! affect a replacement session.
 use super::{
     compact_position, hotkey,
-    meeting_layout::resize_to_compact,
+    meeting_layout::{resize_to_compact, LineOwner, Tab},
     presentation, screen_context,
     session::Meeting,
     text_field::{SubmitQuestion, TextField},
     CloudAudio, LiveMeeting, QuestionComposer, SetupWindow,
 };
 use freely_app::{AnswerSlice, AppStateSlices, SessionStatusSlice, TranscriptSlice};
-use freely_core::SessionPhase;
+use freely_core::{AnswerState, GenerationId, SessionPhase};
 use freely_desktop::answer_check::{meeting_access, Access};
-use freely_storage::{DesktopLocalSpeechModel, DesktopSettings, SystemAudioScope};
-use gpui::{prelude::*, px, Context, ScrollHandle, Window};
+use freely_storage::{
+    DesktopLocalSpeechModel, DesktopSettings, InterfaceLanguage, SystemAudioScope,
+};
+use gpui::{prelude::*, Context, ScrollHandle, Window};
 use std::sync::{Arc, Weak};
 use tokio::sync::{mpsc, watch};
 
@@ -107,6 +109,7 @@ impl SetupWindow {
             has_answers && (!defer_plan_controls || initial_status.session_id.is_some());
         desktop.owned_session_diagnostics = meeting.owned_diagnostics();
         self.local_model_options_open = false;
+        self.prepare_part = None;
         if initial_status.capture_started {
             desktop.onboarding = None;
             self.meeting_context_draft = None;
@@ -128,15 +131,14 @@ impl SetupWindow {
         } else {
             CloudAudio::Local
         };
-        let answer_text = has_answers.then(|| {
-            let text = initial_answer
-                .presentation
-                .displayed()
-                .map_or("", |state| state.text.as_str());
-            cx.new(|cx| TextField::answer(text, cx))
-        });
         let hotkey_chord = hotkey::configured_hint(&desktop.settings);
+        let panel_scroll = ScrollHandle::new();
         let question = has_answers.then(|| QuestionComposer::new(cx));
+        let view = super::meeting_layout::MeetingView::new();
+        // The receipt of the previous meeting's file is no longer news.
+        desktop.last_saved = None;
+        desktop.ended_unsaved = false;
+        desktop.start_error = None;
         let mut live = LiveMeeting {
             meeting,
             local_speech_model: selected_local_speech_model(&desktop.settings).cloned(),
@@ -146,7 +148,6 @@ impl SetupWindow {
             transcript: streams.transcript.borrow_and_update().clone(),
             transcript_selection: None,
             answer: initial_answer,
-            answer_text,
             presentation: presentation::Presentation::default(),
             screen_control: screen_context::ScreenControls::default(),
             has_answers: initial_has_answers,
@@ -156,11 +157,13 @@ impl SetupWindow {
             hotkey_issue: None,
             question,
             expanded: false,
+            preferences_open: false,
             compact_text_scale_before_show: None,
-            panel_scroll: ScrollHandle::new(),
+            panel_scroll,
             confirm_end: false,
             end_dialog_generation: 0,
             saving: false,
+            view,
         };
         let failed = live.isolated_start_failed(&live.status);
         let receiver = live.register_hint();
@@ -234,11 +237,17 @@ impl SetupWindow {
         } else {
             None
         };
+        // A page about the screen would come back with a meeting that listens
+        // again. After these two it stays away for good.
+        let stopped = status.cloud_speech_revoked && live.cloud_audio != CloudAudio::Revoked;
+        let locked = status.system_paused && !live.status.system_paused;
         if status.cloud_speech_revoked {
             live.cloud_audio = CloudAudio::Revoked;
         }
-        if status.system_paused && !live.status.system_paused {
+        if locked {
             live.transcript_selection = None;
+        }
+        if locked || (stopped && !live.screen_control.automatic()) {
             if live.meeting.is_isolated() {
                 live.meeting.revoke_screen(&desktop.runtime);
             }
@@ -246,24 +255,56 @@ impl SetupWindow {
                 let _ = window.drop_image(preview);
             }
         }
+        if status.refusal_revision != live.status.refusal_revision {
+            // What was asked for got no answer, so none will take the strip.
+            live.view.strip.expect(false);
+        }
         live.status = status;
+        live.view.session_refusals(live.status.refusal_revision);
+        if live.status.phase == SessionPhase::Idle {
+            live.view.meeting_stopped();
+        }
         if !presentation::can_present(&live.status) {
             live.presentation.close(cx);
         }
         live.screen_control
             .check_live(&live.meeting, live.status.phase, &desktop.runtime, window);
         if let Some(transcript) = transcript {
-            live.update_transcript(transcript);
+            live.update_transcript(transcript, desktop.settings.interface_language);
         }
+        let failed = live.failed_sources();
+        live.view.follow_sound(&live.status, &failed);
+        live.note_voices();
+        let mut access = None;
         if let Some(answer) = answer {
-            let access = if live.has_answers && !live.transcription_only {
+            access = if live.has_answers && !live.transcription_only {
                 meeting_access(&answer)
             } else {
                 None
             };
+            let before = live.shown_answer();
             live.update_answer(answer, cx);
-            record_access(desktop, recipient, access);
+            let shown = live.shown_answer();
+            if shown.is_some() && shown != before {
+                live.view.answers += 1;
+                live.note_answer();
+            }
         }
+        let said = live.said();
+        live.view
+            .strip
+            .follow(&live.answer, said, live.status.elapsed_seconds);
+        // The strip's line shows the answer that was asked for.
+        if !live.expanded && live.view.strip.owner != LineOwner::Words {
+            live.view.unseen_answer = None;
+        }
+        live.view.note_refusal(
+            live.too_early(),
+            live.finished_lines(),
+            live.status.elapsed_seconds,
+        );
+        record_access(desktop, recipient, access);
+        self.return_draft(cx);
         if let Some(receiver) = receiver {
             self.listen_hint_registration(receiver, cx);
         }
@@ -331,9 +372,18 @@ impl QuestionComposer {
                 this.submit_question(cx);
             }
         });
+        // Send is enabled only with a question to send. Repaint the panel
+        // when that changes, not on every keystroke.
+        let sendable = std::rc::Rc::new(std::cell::Cell::new(false));
+        let typed = cx.observe(&input, move |_, input, cx| {
+            let now = input.read(cx).question_to_send().is_some();
+            if sendable.replace(now) != now {
+                cx.notify();
+            }
+        });
         QuestionComposer {
             input,
-            _submit: submit,
+            _submit: gpui::Subscription::join(submit, typed),
         }
     }
 }
@@ -362,31 +412,51 @@ impl LiveMeeting {
         }
     }
 
-    fn update_transcript(&mut self, transcript: TranscriptSlice) {
-        if self.can_jump_to_latest()
-            && self.transcript_selection.is_none()
-            && self.panel_scroll.max_offset().height > px(0.)
-            && self.panel_scroll.max_offset().height + self.panel_scroll.offset().y <= px(1.)
-            && (!Arc::ptr_eq(&self.transcript.segments, &transcript.segments)
-                || self.transcript.gaps != transcript.gaps)
-        {
-            // Only follow if the user was reading at the bottom before this update.
-            self.panel_scroll.scroll_to_bottom();
+    fn update_transcript(&mut self, transcript: TranscriptSlice, language: InterfaceLanguage) {
+        // Whoever reads the last words goes on doing so: the page follows them
+        // as it is drawn. A selection stays only while its words do.
+        if self.tab() == Tab::Transcript && self.view.selection.is_some() {
+            let russian = language == InterfaceLanguage::Russian;
+            let before = self.transcript_text(&self.transcript, russian);
+            let now = self.transcript_text(&transcript, russian);
+            let selection = &mut self.view.selection;
+            selection.take_if(|kept| !kept.survives(&before, &now));
         }
         self.transcript = transcript;
     }
 
+    fn shown_answer(&self) -> Option<GenerationId> {
+        self.answer.presentation.displayed().map(|state| state.id())
+    }
+
     pub(super) fn update_answer(&mut self, answer: AnswerSlice, cx: &mut Context<SetupWindow>) {
         self.presentation.retain_approved_answer(&answer, cx);
-        if let Some(field) = &self.answer_text {
+        let before = self.answer.presentation.displayed().map(|state| state.id());
+        if self.tab() == Tab::Answer {
             let previous = self.answer.presentation.displayed();
             let current = answer.presentation.displayed();
-            let same_identity =
-                previous.map(|state| state.identity) == current.map(|state| state.identity);
-            let text = current.map_or("", |state| state.text.as_str());
-            field.update(cx, |field, cx| field.update_answer(text, same_identity, cx));
+            let same = previous.map(|state| state.identity) == current.map(|state| state.identity);
+            let text =
+                |state: Option<&AnswerState>| state.map_or("", |state| &state.text).to_owned();
+            let (before, now) = (text(previous), text(current));
+            let selection = &mut self.view.selection;
+            selection.take_if(|kept| !same || !kept.survives(&before, &now));
         }
+        let requests = self.answer_ids();
+        self.view
+            .note_stop(self.answer.controls.stop, answer.controls.stop);
+        let summary = self.summary_id();
         self.answer = answer;
+        if self.summary_id().is_some() && self.summary_id() != summary {
+            // The one that was asked for is here.
+            self.view.asked_summary = false;
+        }
+        let shown = self.answer.presentation.displayed().map(|state| state.id());
+        let automatic = self.answer.controls.automatic;
+        self.view.bind_request(self.answer_ids(), automatic);
+        self.view
+            .note_answers(requests, self.answer_ids(), self.status.elapsed_seconds);
+        self.view.answer_changed(before, shown);
     }
 }
 

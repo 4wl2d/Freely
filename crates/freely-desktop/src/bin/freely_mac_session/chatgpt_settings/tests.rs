@@ -39,6 +39,13 @@ async fn untrusted_build_does_not_offer_sign_in_or_consume_a_plan_sample() {
     let store = DesktopSettingsStore::new(root.path());
     for command in [
         Command::BeginNewAccount,
+        Command::RequestKeychainAccess {
+            account_id: Uuid::new_v4().to_string(),
+        },
+        Command::CancelPending,
+        Command::Disconnect {
+            account_id: Uuid::new_v4().to_string(),
+        },
         Command::VerifyAndSelect {
             account_id: Uuid::new_v4().to_string(),
             model_slug: "fixture".into(),
@@ -52,7 +59,15 @@ async fn untrusted_build_does_not_offer_sign_in_or_consume_a_plan_sample() {
         let (sender, commands) = mpsc::channel(2);
         sender.try_send(Input::Command(command)).unwrap();
         let mut output = StopAfterReply(sender, Vec::new());
-        serve(owner, &store, commands, &mut output).await.unwrap();
+        serve(
+            owner,
+            &store,
+            &KeychainInteraction::default(),
+            commands,
+            &mut output,
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             read_message::<Event>(&mut output.1.as_slice()).unwrap(),
             Some(Event::Failed {
@@ -185,6 +200,26 @@ fn plan_rejections_reach_the_panel_without_server_details() {
             WireFailure::ModelUnavailable,
         ),
         (Error::VerificationFailed, WireFailure::VerificationFailed),
+        (
+            Error::Response(LlmError::ChatGptPlan(Plan::TimedOut)),
+            WireFailure::TimedOut,
+        ),
+        (
+            Error::Response(LlmError::ChatGptPlan(Plan::Interrupted)),
+            WireFailure::VerificationFailed,
+        ),
+        (
+            Error::Response(LlmError::ChatGptPlan(Plan::Rejected { status: 400 })),
+            WireFailure::RequestRejected,
+        ),
+        (
+            Error::Response(LlmError::ChatGptPlan(Plan::MalformedStream)),
+            WireFailure::MalformedStream,
+        ),
+        (
+            Error::Response(LlmError::ChatGptPlan(Plan::ProviderFailure)),
+            WireFailure::GenerationFailed,
+        ),
     ] {
         let Failure(message) = Failure::from(error);
         assert!(message == expected);

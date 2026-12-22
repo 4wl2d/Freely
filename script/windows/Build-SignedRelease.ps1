@@ -19,7 +19,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $architecture = $Architecture.ToLowerInvariant()
 $target = if ($architecture -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
-$version = '1.1.1'
+$version = '1.2.0'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $git = (Get-Command git -CommandType Application | Select-Object -First 1).Source
 

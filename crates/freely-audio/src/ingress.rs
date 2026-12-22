@@ -14,8 +14,15 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
 
-pub const MAX_RING_FRAMES: usize = 256;
-/// Preallocated circular PCM ring capacity (2 s @ up to 384 kHz = 768,000 samples -> 3 MiB flat).
+/// Unread audio a source with a local decoder may hold. Both sources share one
+/// model, so a final can wait for several decodes that take over a second each.
+/// Slow decoding then delays words instead of cutting them. A longer queue would
+/// let a model that never catches up fall too far behind the call.
+/// A cloud source keeps the two seconds of [`AudioIngress::default`].
+pub const LOCAL_QUEUE_SECONDS: f64 = 8.0;
+/// Enough slots for the longest queue when a device delivers 256 frames at 48 kHz.
+pub const MAX_RING_FRAMES: usize = 1536;
+/// Preallocated circular PCM ring capacity (8 s @ 96 kHz, 2 s @ 384 kHz -> 3 MiB flat).
 pub const PCM_RING_CAPACITY: usize = 768_000;
 const WRITING: u8 = 1;
 const CLOSED: u8 = 2;
@@ -126,8 +133,8 @@ pub type AudioAdmission = Arc<dyn Fn() -> bool + Send + Sync>;
 /// Preallocated ring with a single producer and a single consumer per source.
 ///
 /// - The capture callback (`offer`) never locks or allocates.
-/// - Fixed 256 frame metadata slots + preallocated circular `f32` PCM buffer (`PCM_RING_CAPACITY`).
-/// - At most two seconds of audio. Overflow drops the newest frame and publishes its exact
+/// - Fixed `MAX_RING_FRAMES` metadata slots + preallocated circular `f32` PCM buffer (`PCM_RING_CAPACITY`).
+/// - At most `maximum_duration` seconds of audio. Overflow drops the newest frame and publishes its exact
 ///   loss duration to the lock-free `AudioLossMailbox`.
 /// - `close()` races cleanly with producer & consumer via atomic state and drains unread slots.
 pub struct AudioIngress {
@@ -165,7 +172,7 @@ impl Default for AudioIngress {
 impl AudioIngress {
     pub fn new(maximum_duration: f64) -> Self {
         let duration = if maximum_duration.is_finite() {
-            maximum_duration.clamp(0.02, 2.0)
+            maximum_duration.clamp(0.02, LOCAL_QUEUE_SECONDS)
         } else {
             2.0
         };

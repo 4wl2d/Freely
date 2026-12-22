@@ -21,6 +21,7 @@ mod wire_types;
 
 pub(super) use freely_desktop::windows_session::{MeetingAnswers, ScreenApproval};
 pub(super) use local_model::{model_bytes, prepare_models, LocalModelPreparation};
+pub(super) use observation::DISCONNECTED;
 
 use anyhow::Result;
 use freely_app::{
@@ -71,6 +72,30 @@ pub(super) fn reconnect_required(error: &anyhow::Error) -> Option<Reconnect> {
     }
 }
 
+/// Everything the session itself says when a meeting cannot start.
+#[cfg(test)]
+pub(super) fn start_failures() -> Vec<String> {
+    use grok::GrokStartFailure;
+    use observation::PreparationFailure;
+
+    let grok = [
+        GrokStartFailure::NotInstalled,
+        GrokStartFailure::SignInRequired,
+        GrokStartFailure::ModelUnavailable,
+        GrokStartFailure::SettingsChanged,
+        GrokStartFailure::Unavailable,
+    ];
+    [
+        PreparationFailure::SettingsChanged,
+        PreparationFailure::AnswerConnection,
+    ]
+    .into_iter()
+    .chain(grok.map(PreparationFailure::GrokBuild))
+    .map(|failure| failure.to_string())
+    .chain([isolated::SessionLaunchFailed.to_string()])
+    .collect()
+}
+
 #[cfg(test)]
 #[test]
 fn reconnect_requires_a_typed_preparation_error() {
@@ -119,6 +144,18 @@ impl Meeting {
             backend: MeetingBackend::Isolated(isolated::IsolatedMeeting::surface_fixture()),
             screen: Arc::new(WindowsScreenContext::new(None)),
         })
+    }
+
+    /// As `surface_fixture`, but it takes commands, up to a full queue, while
+    /// the returned guard lives.
+    #[cfg(test)]
+    pub(super) fn listening_fixture() -> (Arc<Self>, impl Sized) {
+        let (meeting, guard) = isolated::IsolatedMeeting::listening_fixture();
+        let meeting = Arc::new(Self {
+            backend: MeetingBackend::Isolated(meeting),
+            screen: Arc::new(WindowsScreenContext::new(None)),
+        });
+        (meeting, guard)
     }
 
     fn direct(meeting: Arc<NativeMeeting>) -> Arc<Self> {
@@ -311,7 +348,7 @@ impl Meeting {
         match &self.backend {
             MeetingBackend::Direct(meeting) => meeting.select_screen(source, crop, runtime),
             MeetingBackend::Isolated(meeting) => {
-                meeting.revoke_screen();
+                meeting.review_screen();
                 let scope = self.screen.select_source(source, crop)?;
                 self.screen.configure(ScreenContextMode::Off, Some(scope));
                 Ok(())
@@ -375,6 +412,18 @@ impl Meeting {
         }
     }
 
+    /// Leaves the picture under review, for another one or for none.
+    /// Finished answers from approved pictures stay until `revoke_screen`.
+    pub(super) fn review_screen(&self, runtime: &Handle) {
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => meeting.review_screen(runtime),
+            MeetingBackend::Isolated(meeting) => {
+                meeting.review_screen();
+                self.screen.clear();
+            }
+        }
+    }
+
     pub(super) fn revoke_screen(&self, runtime: &Handle) {
         match &self.backend {
             MeetingBackend::Direct(meeting) => meeting.revoke_screen(runtime),
@@ -385,16 +434,26 @@ impl Meeting {
         }
     }
 
-    pub(super) fn quick_action(&self, action: QuickAction, runtime: &Handle) {
+    /// Asks for an answer and says whether the meeting took the request. One
+    /// it took is answered or counted as refused; one it did not take leaves
+    /// nothing to wait for. The same holds for a question, Retry and an
+    /// answer edit.
+    pub(super) fn quick_action(&self, action: QuickAction, runtime: &Handle) -> bool {
         match &self.backend {
-            MeetingBackend::Direct(meeting) => meeting.quick_action(action, runtime),
+            MeetingBackend::Direct(meeting) => {
+                meeting.quick_action(action, runtime);
+                true
+            }
             MeetingBackend::Isolated(meeting) => meeting.quick_action(action),
         }
     }
 
-    pub(super) fn ask_question(&self, question: &str, runtime: &Handle) {
+    pub(super) fn ask_question(&self, question: &str, runtime: &Handle) -> bool {
         match &self.backend {
-            MeetingBackend::Direct(meeting) => meeting.ask_question(question, runtime),
+            MeetingBackend::Direct(meeting) => {
+                meeting.ask_question(question, runtime);
+                true
+            }
             MeetingBackend::Isolated(meeting) => meeting.ask_question(question),
         }
     }
@@ -408,9 +467,12 @@ impl Meeting {
         }
     }
 
-    pub(super) fn retry_text_answer(&self, generation: GenerationId, runtime: &Handle) {
+    pub(super) fn retry_text_answer(&self, generation: GenerationId, runtime: &Handle) -> bool {
         match &self.backend {
-            MeetingBackend::Direct(meeting) => meeting.retry_text_answer(generation, runtime),
+            MeetingBackend::Direct(meeting) => {
+                meeting.retry_text_answer(generation, runtime);
+                true
+            }
             MeetingBackend::Isolated(meeting) => meeting.retry_answer(generation),
         }
     }
@@ -427,9 +489,12 @@ impl Meeting {
         generation: GenerationId,
         edit: freely_app::AnswerEdit,
         runtime: &Handle,
-    ) {
+    ) -> bool {
         match &self.backend {
-            MeetingBackend::Direct(meeting) => meeting.edit_answer(generation, edit, runtime),
+            MeetingBackend::Direct(meeting) => {
+                meeting.edit_answer(generation, edit, runtime);
+                true
+            }
             MeetingBackend::Isolated(meeting) => meeting.edit_answer(generation, edit),
         }
     }

@@ -171,7 +171,7 @@ fn only_a_confirmed_clean_end_can_acknowledge_hidden_idle() {
 }
 
 // Exercise the real coordinator with fixture audio and an in-process recognizer.
-async fn start_streaming_fixture(ui: &SessionUi) -> preparation::StartedSession {
+pub(super) async fn start_streaming_fixture(ui: &SessionUi) -> preparation::StartedSession {
     use freely_app::{AppStateSlices, CloudSpeechRecipient, CloudSpeechRoute, SessionCoordinator};
     use freely_audio::{
         SpeechStreamFuture, StreamingSpeechIo, StreamingSpeechSource, StreamingSpeechTranscribing,
@@ -305,6 +305,54 @@ async fn stopping_withdraws_export_and_diagnostics_before_native_teardown() {
     assert!(!stopping.cloud_speech_active);
     assert!(stopping.transcript_export_id.is_none());
     assert!(stopping.diagnostics_session_id.is_none());
+}
+
+#[tokio::test]
+async fn answer_requests_in_a_transcription_only_meeting_are_counted_as_refused() {
+    use freely_mac_host::protocol::{AnswerEdit, MeetingQuickAction};
+
+    let ui = SessionUi::new();
+    let session = start_streaming_fixture(&ui).await;
+    let commands = [
+        SessionCommand::Ask {
+            question: "What is the budget?".into(),
+        },
+        SessionCommand::QuickAction {
+            action: MeetingQuickAction::Hint,
+        },
+        SessionCommand::RetryAnswer {
+            generation: [1; 16],
+        },
+        // Only a request for a detailed answer is waited for.
+        SessionCommand::EditAnswer {
+            generation: [1; 16],
+            edit: AnswerEdit::Clear,
+        },
+        SessionCommand::End,
+    ];
+    let (sender, input) = mpsc::channel(commands.len());
+    let (_power_sender, power) = mpsc::unbounded_channel();
+    let mut channels = Channels {
+        input,
+        power,
+        applied: ui.applied_modes(),
+    };
+    for command in commands {
+        sender.try_send(Input::Command(command)).unwrap();
+    }
+    drop(sender);
+    let result = Meeting::new(&session, &ui)
+        .run(&mut channels, &mut Vec::new())
+        .await;
+    assert!(matches!(result, Ok(EndReason::Requested)));
+    {
+        // The panel stops waiting for these answers. The meeting adds no
+        // words of its own: transcription-only meetings offer no requests.
+        let status = session.coordinator.slices.session_status.borrow();
+        assert_eq!(status.refusal_revision, 3);
+        assert!(status.error.is_none());
+    }
+    session.coordinator.stop().await;
 }
 
 #[tokio::test]

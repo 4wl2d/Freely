@@ -147,12 +147,12 @@ impl ScreenContextSession {
         }
         let work: ScreenWork = match request.action {
             ScreenContextAction::List => {
-                self.revoke(coordinator);
+                self.review(coordinator, None);
                 self.panel.as_mut().expect("claimed panel").sources.clear();
                 Box::pin(list_sources())
             }
             ScreenContextAction::RequestPermission => {
-                self.revoke(coordinator);
+                self.review(coordinator, None);
                 let permission = request_permission();
                 Box::pin(async move {
                     if permission.await.unwrap_or(false) {
@@ -166,7 +166,7 @@ impl ScreenContextSession {
                 source_id,
                 display_crop,
             } => {
-                self.revoke(coordinator);
+                self.review(coordinator, None);
                 let display_size_points = self
                     .panel
                     .as_ref()
@@ -180,11 +180,11 @@ impl ScreenContextSession {
                 if !allows_crop(display_size_points, display_crop) {
                     return Some(target.reply(Err(ScreenContextFailure::SourceUnavailable)));
                 }
-                let intent = coordinator.prepare_screen_selection(Some(ScreenSelection {
+                let chosen = ScreenSelection {
                     source_id,
                     display_crop,
-                }));
-                if !coordinator.commit_screen_intent(intent) {
+                };
+                if !self.review(coordinator, Some(chosen)) {
                     return Some(target.reply(Err(ScreenContextFailure::Stale)));
                 }
                 let capture = self.capture.clone();
@@ -218,7 +218,7 @@ impl ScreenContextSession {
                 return Some(target.reply(result));
             }
             ScreenContextAction::Revoke => {
-                self.revoke(coordinator);
+                self.review(coordinator, None);
                 return Some(target.reply(Ok(ScreenContextData::Revoked)));
             }
         };
@@ -317,7 +317,7 @@ impl ScreenContextSession {
             ),
         };
         if let Err(error) = confirmation {
-            self.revoke(coordinator);
+            self.review(coordinator, None);
             return Err(context_failure(error));
         }
         let intent = coordinator.prepare_screen_consent(mode);
@@ -409,7 +409,7 @@ impl ScreenContextSession {
             CompletedWork::SourceCheck => Err(ScreenContextFailure::Stale),
         });
         if result.is_err() {
-            self.revoke(coordinator);
+            self.review(coordinator, None);
         }
         Some(target.reply(result))
     }
@@ -472,8 +472,14 @@ impl ScreenContextSession {
         route: &ScreenContextRoute,
         failure: ScreenContextFailure,
     ) -> Option<SessionEvent> {
-        let panel_revision = self.panel.as_ref().filter(|panel| panel.selected)?.revision;
-        self.revoke(coordinator);
+        let panel = self.panel.as_ref().filter(|panel| panel.selected)?;
+        let (panel_revision, reviewing) = (panel.revision, panel.preview.is_some());
+        if reviewing {
+            // Nobody approved this picture, so no answer rests on it.
+            self.review(coordinator, None);
+        } else {
+            self.revoke(coordinator);
+        }
         Some(
             ReplyTarget {
                 panel_revision,
@@ -503,10 +509,29 @@ impl ScreenContextSession {
         }
     }
 
+    /// Give up the picture under review and take the next choice, if any.
+    /// Answers from pictures that were already sent stay; turning automatic
+    /// pictures off takes back everything they showed.
+    fn review(
+        &mut self,
+        coordinator: &SessionCoordinator,
+        choice: Option<ScreenSelection>,
+    ) -> bool {
+        let intent = coordinator.prepare_screen_review(choice);
+        let current = coordinator.commit_screen_intent(intent);
+        self.forget_preview();
+        current
+    }
+
+    /// Withdraw screen context together with everything pictures showed.
     pub(super) fn revoke(&mut self, coordinator: &SessionCoordinator) {
-        self.pending = None;
         coordinator.set_screen_mode(ScreenContextMode::Off);
         coordinator.select_screen(None);
+        self.forget_preview();
+    }
+
+    fn forget_preview(&mut self) {
+        self.pending = None;
         self.capture.discard_preview();
         if let Some(panel) = &mut self.panel {
             panel.preview = None;

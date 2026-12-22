@@ -1,12 +1,12 @@
 use crate::Message;
-use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
+use freely_desktop::local_speech::{whisper_models, ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
 use freely_storage::DesktopLocalSpeechModel;
 use freely_stt::{ModelInstallError, ModelInstallProgress, ModelInstaller};
 use gpui::WindowId;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
@@ -58,8 +58,6 @@ pub(crate) struct ModelControl {
 }
 
 pub(super) struct ModelInfo {
-    pub name: String,
-    pub location: PathBuf,
     pub total_bytes: u64,
 }
 
@@ -67,15 +65,70 @@ pub(super) struct ModelPreparation {
     pub info: Option<ModelInfo>,
     pub state: ModelState,
     control_revision: Uuid,
+    /// Where the current phase started, for the remaining-time estimate.
+    clock: Option<ProgressClock>,
 }
+
+struct ProgressClock {
+    phase: String,
+    started: Instant,
+    bytes: u64,
+}
+
+/// How long the transfer has to run before the estimate is shown.
+const ESTIMATE_AFTER: Duration = Duration::from_secs(3);
 
 impl ModelPreparation {
     pub(super) fn new(info: Option<ModelInfo>, state: ModelState) -> Self {
-        Self {
+        let mut model = Self {
             info,
-            state,
+            state: ModelState::Checking,
             control_revision: Uuid::new_v4(),
+            clock: None,
+        };
+        model.track(&state);
+        model.state = state;
+        model
+    }
+
+    /// Restarts the clock when a phase begins, such as verification after
+    /// the download. Hashing speed says nothing about the network.
+    fn track(&mut self, state: &ModelState) {
+        let ModelState::Progress(progress) = state else {
+            self.clock = None;
+            return;
+        };
+        let restart = self.clock.as_ref().is_none_or(|clock| {
+            clock.phase != progress.phase || progress.completed_bytes < clock.bytes
+        });
+        if restart {
+            self.clock = Some(ProgressClock {
+                phase: progress.phase.clone(),
+                started: Instant::now(),
+                bytes: progress.completed_bytes,
+            });
         }
+    }
+
+    /// The estimated time left in the current phase, once there is enough
+    /// transfer to measure.
+    pub(super) fn remaining(&self) -> Option<Duration> {
+        self.remaining_at(Instant::now())
+    }
+
+    fn remaining_at(&self, now: Instant) -> Option<Duration> {
+        let ModelState::Progress(progress) = &self.state else {
+            return None;
+        };
+        let clock = self.clock.as_ref()?;
+        let elapsed = now.checked_duration_since(clock.started)?;
+        let done = progress.completed_bytes.checked_sub(clock.bytes)?;
+        let left = progress.total_bytes.checked_sub(progress.completed_bytes)?;
+        if elapsed < ESTIMATE_AFTER || done == 0 || left == 0 {
+            return None;
+        }
+        let rate = done as f64 / elapsed.as_secs_f64();
+        Duration::try_from_secs_f64(left as f64 / rate).ok()
     }
 
     pub(super) fn needs_settings_check(cached: Option<&Self>, entered_section: bool) -> bool {
@@ -99,11 +152,54 @@ impl ModelPreparation {
         if self.state.action() != state.action() {
             self.renew_controls();
         }
+        self.track(&state);
         self.state = state;
     }
 
     pub(super) fn renew_controls(&mut self) {
         self.control_revision = Uuid::new_v4();
+    }
+}
+
+/// Local models already published in the model folder, and the size of
+/// the bundled Parakeet model. Reading directory entries is enough for a
+/// picker hint; the selected model is fully verified before it is used.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct LocalModelScan {
+    pub installed: Vec<DesktopLocalSpeechModel>,
+    pub parakeet_bytes: Option<u64>,
+}
+
+impl LocalModelScan {
+    pub(super) fn read() -> Self {
+        let Ok(executable) = std::env::current_exe() else {
+            return Self::default();
+        };
+        let mut candidates = vec![DesktopLocalSpeechModel::Parakeet];
+        if WHISPER_ENGINE_LINKED {
+            if let Ok(models) = whisper_models() {
+                candidates.extend(models.iter().map(|model| DesktopLocalSpeechModel::Whisper {
+                    model_id: model.manifest().id.clone(),
+                }));
+            }
+        }
+        let mut scan = Self::default();
+        for selection in candidates {
+            let Ok((_, resolved)) = ResolvedLocalSpeech::resolve_macos(&selection, &executable)
+            else {
+                continue;
+            };
+            if selection == DesktopLocalSpeechModel::Parakeet {
+                scan.parakeet_bytes = Some(resolved.installers().map(|i| i.manifest.bytes).sum());
+            }
+            if resolved
+                .installers()
+                .all(|installer| installer.installation_path().is_dir())
+            {
+                scan.installed.push(selection);
+            }
+        }
+        scan
     }
 }
 
@@ -135,8 +231,6 @@ impl ModelController {
                     | ResolvedLocalSpeech::Whisper { installer, .. } => installer,
                 };
                 let info = ModelInfo {
-                    name: installer.manifest.id.clone(),
-                    location: installer.installation_path(),
                     total_bytes: installer.manifest.bytes,
                 };
                 let mut controller = Self {
@@ -290,6 +384,35 @@ mod tests {
                 action.filter(|action| *action == ModelAction::Cancel)
             );
         }
+    }
+
+    #[test]
+    fn remaining_time_waits_for_a_measurable_transfer_and_restarts_by_phase() {
+        let progress = |phase: &str, completed_bytes| {
+            ModelState::Progress(ModelInstallProgress {
+                phase: phase.into(),
+                completed_bytes,
+                total_bytes: 1_000,
+            })
+        };
+        let mut model = ModelPreparation::new(None, progress("Downloading model", 100));
+        let started = model.clock.as_ref().unwrap().started;
+        assert_eq!(model.remaining_at(started + Duration::from_secs(10)), None);
+        model.set_state(progress("Downloading model", 400));
+        assert_eq!(model.remaining_at(started + Duration::from_secs(1)), None);
+        // 300 bytes in 10 s leaves 600 bytes, about 20 s.
+        let left = model
+            .remaining_at(started + Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(left.as_secs(), 20);
+        model.set_state(progress("Verifying model", 400));
+        let verify = model.clock.as_ref().unwrap();
+        assert_eq!(
+            (verify.phase.as_str(), verify.bytes),
+            ("Verifying model", 400)
+        );
+        model.set_state(ModelState::Ready);
+        assert!(model.clock.is_none() && model.remaining().is_none());
     }
 
     #[test]

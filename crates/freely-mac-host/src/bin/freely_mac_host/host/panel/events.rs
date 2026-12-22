@@ -7,10 +7,10 @@ use crate::host::child::Delivery;
 use crate::host::{DisplayShare, Host};
 use freely_mac_host::local::DESKTOP_RELEASE;
 use freely_mac_host::protocol::{
-    DiagnosticsExport, DiagnosticsOwner, DiagnosticsReply, LanguageSaveError, MeetingAudioAction,
-    PanelEvent, PresentationAction, PresentationFailure, PresentationReply, PresentationRequest,
-    ScreenContextAction, ScreenContextFailure, ScreenContextReply, ScreenContextRequest,
-    SessionCommand, ShellAction, TranscriptExport, TranscriptExportError,
+    AnswerEdit, DiagnosticsExport, DiagnosticsOwner, DiagnosticsReply, LanguageSaveError,
+    MeetingAudioAction, PanelEvent, PresentationAction, PresentationFailure, PresentationReply,
+    PresentationRequest, ScreenContextAction, ScreenContextFailure, ScreenContextReply,
+    ScreenContextRequest, SessionCommand, ShellAction, TranscriptExport, TranscriptExportError,
 };
 
 impl Host {
@@ -22,6 +22,18 @@ impl Host {
         else {
             return;
         };
+        // A hotkey can supersede Show while both Shown and a privacy click
+        // are still in the pipe. Keep the choice through that transition.
+        if let PanelEvent::SetCapturePrivacy(enabled) = event {
+            let in_flight = match &panel.closing {
+                Some(close) => !close.acknowledged && !close.shutdown.forced(),
+                None => panel.visible || panel.transition.is_some(),
+            };
+            if in_flight && !self.quitting {
+                self.capture_privacy = enabled;
+            }
+            return;
+        }
         if matches!(event, PanelEvent::Hidden { .. }) || panel.is_closing() {
             self.hidden_panel_event(event);
             return;
@@ -97,6 +109,13 @@ impl Host {
             PanelEvent::Action(action) if visible || matches!(action, ShellAction::Show) => {
                 self.action(action)
             }
+            // An answer request overtaken by Hide never reaches the meeting.
+            // It counts as refused so the panel stops waiting for its answer.
+            PanelEvent::Action(
+                ShellAction::Ask { .. }
+                | ShellAction::QuickAction { .. }
+                | ShellAction::RetryAnswer { .. },
+            ) => self.refuse_request(),
             PanelEvent::StartPrepared(start) if visible => self.start_prepared(start, None),
             PanelEvent::StartWithCloudSpeech { start, connection } if visible => {
                 self.start_prepared(start, Some(connection))
@@ -174,6 +193,12 @@ impl Host {
             {
                 self.session_command(SessionCommand::EditAnswer { generation, edit });
             }
+            // A detailed answer asked for from a hidden or replaced answer
+            // is never written, so the panel's request retires.
+            PanelEvent::EditAnswer {
+                edit: AnswerEdit::Detailed,
+                ..
+            } => self.refuse_request(),
             PanelEvent::MeetingAudio {
                 revision,
                 session_id,

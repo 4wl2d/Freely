@@ -9,7 +9,7 @@ from release_sbom import bundled_runtimes, windows_runtime_entries, write_receip
 class PackageInputsTests(unittest.TestCase):
     def test_generator_rejects_invalid_receipts_before_reading_the_checkout(self):
         with TemporaryDirectory() as directory:
-            installer = Path(directory) / "Freely-1.1.1-macos-arm64.dmg"
+            installer = Path(directory) / "Freely-1.2.0-macos-arm64.dmg"
             installer.write_bytes(b"DMG fixture")
             receipt = installer.with_suffix(".dmg.sha256")
             installer.with_suffix(".dmg.contents.sha256").write_bytes(b"")
@@ -44,7 +44,7 @@ def windows_inventory(architecture):
         files.append("vcruntime140_1.dll")
     return {
         "schemaVersion": 1,
-        "package": f"Freely-1.1.1-windows-{architecture}.msi",
+        "package": f"Freely-1.2.0-windows-{architecture}.msi",
         "architecture": architecture,
         "onnxRuntime": {"version": "1.32.0", "archiveSha256": "a" * 64},
         "visualCppRedistVersion": "14.52.37025",

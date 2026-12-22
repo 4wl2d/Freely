@@ -82,7 +82,9 @@ impl FixturePresentation {
         let window = PresentationWindow::new(mtm);
         window.show();
         if window.set_frame(width, height, width * 4, bgra).is_ok() {
-            window.set_approved_answer(Some("Approved fixture presentation answer."));
+            window.set_approved_answer(Some(super::presentation::passages(
+                "Approved fixture presentation answer.",
+            )));
             self.visible_revision = Some(revision);
             self.window = Some(window);
         }

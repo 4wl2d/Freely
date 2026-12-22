@@ -1,6 +1,6 @@
 use freely_audio::{
     mixdown_f32_interleaved, mixdown_f32_planar, mixdown_i16_interleaved, mixdown_i32_interleaved,
-    AudioIngress, AudioIngressBatch, CapturedAudioLoss,
+    AudioIngress, AudioIngressBatch, CapturedAudioLoss, LOCAL_QUEUE_SECONDS,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,6 +18,19 @@ fn ingress_bounds_and_measures_every_dropped_newest_frame() {
     assert_eq!(frames.first().unwrap().timestamp, 0.0);
     assert!(frames.last().unwrap().timestamp < 2.0);
     assert_eq!(ingress.snapshot().queued_seconds, 0.0);
+}
+
+#[test]
+fn a_local_backlog_holds_every_device_buffer_until_its_limit() {
+    let ingress = AudioIngress::new(LOCAL_QUEUE_SECONDS);
+    let buffers = (LOCAL_QUEUE_SECONDS * 100.0) as u32;
+    for index in 0..=buffers {
+        ingress.offer(&[0.25; 480], 48_000.0, f64::from(index) / 100.0);
+    }
+    let batch = ingress.drain_batch();
+    assert_eq!(batch.frames.len(), buffers as usize);
+    assert_eq!(batch.losses.len(), 1);
+    assert!((ingress.snapshot().dropped_seconds - 0.01).abs() < 1e-9);
 }
 
 #[test]

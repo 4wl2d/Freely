@@ -1,4 +1,6 @@
+mod failure;
 mod issue;
+pub use failure::AnswerFailure;
 pub use issue::AnswerConnectionIssue;
 
 use crate::chat_completions::NamedChatProfile;

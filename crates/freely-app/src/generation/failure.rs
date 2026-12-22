@@ -1,17 +1,27 @@
 //! Failures detected by the coordinator are independent of the chosen model.
 //! Preserve the original provider or context error when it is available.
 
-use super::GenerationCoordinator;
+use super::{GenerationCoordinator, GenerationState};
 use freely_core::{
     AnswerLifecycle, AppError, AppErrorCategory, AppErrorDomain, GenerationIdentity,
 };
 use freely_diag::{
     ClassifiedFailure, DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticValue,
 };
-use freely_llm::{AnswerConnectionIssue, LlmError, XaiError};
+use freely_llm::{AnswerConnectionIssue, AnswerFailure, LlmError, XaiError};
+
+/// Shown when a deliberate request ends because its evidence was corrected.
+/// Clients localize these words.
+pub const CONVERSATION_CHANGED: &str =
+    "The transcript changed while this answer was being written. Try again.";
+
+/// Follows the reason why a service refused access.
+pub const RECONNECT_LATER: &str = "Reconnect in Settings after the meeting.";
+pub const LOCAL_SERVER_STOPPED: &str = "Start the selected local model server and try again.";
 
 pub(super) enum RunError {
     Cancelled,
+    ConversationChanged,
     EmptyAnswer,
     StreamClosed,
     BufferOverflow,
@@ -27,7 +37,7 @@ impl RunError {
             Self::EmptyAnswer => ClassifiedFailure::AnswerVerificationFailed,
             Self::StreamClosed => ClassifiedFailure::AnswerStreamClosed,
             Self::BufferOverflow => ClassifiedFailure::AnswerBufferOverflow,
-            Self::Core(_) => ClassifiedFailure::AnswerContextRejected,
+            Self::ConversationChanged | Self::Core(_) => ClassifiedFailure::AnswerContextRejected,
             Self::Llm(error) => error.classified_failure(),
             Self::Screen(_) => ClassifiedFailure::ScreenStale,
         }
@@ -39,36 +49,55 @@ impl RunError {
         match self {
             Self::Cancelled | Self::Llm(LlmError::Cancelled) => None,
             Self::Core(error) => Some(error),
+            Self::ConversationChanged => Some(AppError::new(
+                AppErrorDomain::Context,
+                AppErrorCategory::StaleResult,
+                CONVERSATION_CHANGED,
+                "answer_context_changed",
+            )),
             Self::EmptyAnswer => Some(AppError::new(
-                Generation, InvalidData,
-                "The connection returned no visible answer. Retry or choose another model.",
+                Generation,
+                InvalidData,
+                AnswerFailure::NoWords.words().0,
                 "answer_empty",
             )),
             Self::StreamClosed => Some(AppError::new(
-                Network, Interrupted,
-                "The answer connection closed before a terminal response. The answer is interrupted.",
+                Network,
+                Interrupted,
+                AnswerFailure::BrokeOff.words().0,
                 "answer_stream_closed",
             )),
             Self::BufferOverflow => Some(AppError::new(
-                Generation, Capacity,
-                "Answer consumption fell behind the bounded stream. The interrupted answer can be retried.",
+                Generation,
+                Capacity,
+                AnswerFailure::TooFast.words().0,
                 "answer_buffer_overflow",
             )),
             Self::Llm(error) => Some(match AnswerConnectionIssue::from_error(&error) {
                 Some(issue) if issue.access_denied() => AppError::new(
                     AppErrorDomain::Credentials,
                     AppErrorCategory::PermissionDenied,
-                    format!("{error} Reconnect in Settings after the meeting."),
+                    format!("{error} {RECONNECT_LATER}"),
                     "answer_access_denied",
                 ),
                 Some(AnswerConnectionIssue::LocalUnavailable) => AppError::new(
-                    Network, AppErrorCategory::Unavailable,
-                    "Start the selected local model server and try again.",
+                    Network,
+                    AppErrorCategory::Unavailable,
+                    LOCAL_SERVER_STOPPED,
                     "local_answer_unavailable",
                 ),
-                _ => AppError::new(Network, Interrupted, error.to_string(), "answer_interrupted"),
+                _ => {
+                    let words = AnswerFailure::from_error(&error)
+                        .map_or_else(|| error.to_string(), |failure| failure.words().0.into());
+                    AppError::new(Network, Interrupted, words, "answer_interrupted")
+                }
             }),
-            Self::Screen(message) => Some(AppError::new(Visual, Interrupted, message, "answer_interrupted")),
+            Self::Screen(message) => Some(AppError::new(
+                Visual,
+                Interrupted,
+                message,
+                "answer_interrupted",
+            )),
         }
     }
 }
@@ -87,11 +116,25 @@ impl GenerationCoordinator {
             self.publish_answer(&st);
             return;
         }
+        self.fail_locked(&mut st, identity, error);
+    }
+
+    /// End the accepted attempt with its error and allow the user to repeat it.
+    pub(super) fn fail_locked(
+        &self,
+        st: &mut GenerationState,
+        identity: GenerationIdentity,
+        error: RunError,
+    ) {
         if let Some(error) = error.into_app_error() {
-            if error.domain == AppErrorDomain::Visual {
+            // Text buffered from a withdrawn image or conversation must not appear now.
+            if matches!(
+                error.domain,
+                AppErrorDomain::Visual | AppErrorDomain::Context
+            ) {
                 st.output_pending.clear();
             } else {
-                let _ = self.flush_pending_output_locked(&mut st, identity);
+                let _ = self.flush_pending_output_locked(st, identity);
             }
             let has_partial = st
                 .presentation
@@ -115,8 +158,8 @@ impl GenerationCoordinator {
                 .finish(identity, AnswerLifecycle::Cancelled, None, None);
             st.diagnostics.status = "Cancelled".into();
         }
-        Self::allow_retry(&mut st, identity.generation_id);
-        self.publish_answer(&st);
+        Self::allow_retry(st, identity.generation_id);
+        self.publish_answer(st);
     }
 
     fn trace_error(&self, identity: GenerationIdentity, error: &RunError) {

@@ -1,11 +1,12 @@
 //! Collect clipped controls from a single painted GPUI frame, then publish
 //! that frame as a unit. The native adapter can outlive the root view.
-use super::tree::{empty_samples, record_sample, Published, Sample, NODE_COUNT};
+use super::tree::{empty_samples, record_fixed, Disclosure, Published, Sample, State, NODE_COUNT};
 use super::{Choice, Invocation, Scope, SetupWindow, Target};
 use accesskit::{
     Action, ActionHandler, ActionRequest, ActivationHandler, NodeId, Rect, TreeId, TreeUpdate,
 };
 use accesskit_windows::SubclassingAdapter;
+use freely_desktop::kit::Mark;
 use gpui::{canvas, px, Context, IntoElement, Styled, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::{Cell, RefCell};
@@ -29,13 +30,20 @@ impl ActivationHandler for Activation {
     }
 }
 
-struct Invoke(mpsc::Sender<NodeId>);
+struct Invoke(mpsc::Sender<(NodeId, Action)>);
 
 impl ActionHandler for Invoke {
     fn do_action(&mut self, request: ActionRequest) {
-        if request.action == Action::Click && request.target_tree == TreeId::ROOT {
+        // Invoke sends Click. A disclosure has no Invoke pattern once it
+        // reads as expanded or collapsed: its ExpandCollapse pattern sends
+        // Expand or Collapse instead.
+        if matches!(
+            request.action,
+            Action::Click | Action::Expand | Action::Collapse
+        ) && request.target_tree == TreeId::ROOT
+        {
             // UI Automation may call this off the window thread.
-            let _ = self.0.try_send(request.target_node);
+            let _ = self.0.try_send((request.target_node, request.action));
         }
     }
 }
@@ -56,6 +64,23 @@ impl Drop for Bridge {
 }
 
 impl Bridge {
+    // Test-only observation of the last clipped frame, without sending system
+    // input to the disabled hosted fixture or changing the active application.
+    #[cfg(test)]
+    pub(in crate::windows_app) fn painted_buttons(&self) -> Vec<String> {
+        self.published
+            .borrow()
+            .tree()
+            .nodes
+            .into_iter()
+            .filter_map(|(_, node)| {
+                node.supports_action(Action::Click)
+                    .then(|| node.label().map(str::to_owned))
+                    .flatten()
+            })
+            .collect()
+    }
+
     pub(in crate::windows_app) fn attach(
         window: &Window,
         cx: &mut Context<SetupWindow>,
@@ -87,10 +112,10 @@ impl Bridge {
             published_revision: Cell::new(0),
         });
         cx.spawn_in(window, async move |view, cx| {
-            while let Some(target) = requests.recv().await {
+            while let Some((target, request)) = requests.recv().await {
                 if view
                     .update_in(cx, |view, window, cx| {
-                        if let Some(action) = view.accessible_action(window, cx, target) {
+                        if let Some(action) = view.accessible_action(window, cx, target, request) {
                             action.apply(view, window, cx);
                         }
                     })
@@ -138,7 +163,16 @@ impl Bridge {
         };
         let changed = {
             let mut published = self.published.borrow_mut();
-            let show_choices = matches!(scope, Some(Scope::Meeting(_) | Scope::Setup(_)));
+            let show_choices = matches!(
+                scope,
+                Some(
+                    Scope::Meeting(_)
+                        | Scope::EndDialog(_)
+                        | Scope::Setup(_)
+                        | Scope::Actions
+                        | Scope::PrivacyOnly
+                )
+            );
             let changed = published.update(scope, samples);
             published.update_choices(if show_choices { choices } else { Vec::new() }) || changed
         };
@@ -165,13 +199,17 @@ impl SetupWindow {
         window: &Window,
         cx: &Context<Self>,
         target: NodeId,
+        request: Action,
     ) -> Option<Invocation> {
         let scope = self.accessibility_scope(window, cx)?;
         let bridge = self.accessibility_bridge(window)?;
         if !is_visible(bridge.hwnd) {
             return None;
         }
-        let action = bridge.published.borrow().invoke(target, &scope)?;
+        let action = bridge
+            .published
+            .borrow()
+            .invoke_action(target, request, &scope)?;
         // Existing quick actions may be initiated while the call has focus.
         // All edits and approvals require the active window's completed frame.
         if !matches!(action, Invocation::Meeting { .. })
@@ -209,6 +247,7 @@ impl SetupWindow {
     }
 }
 
+#[derive(Clone)]
 pub(in crate::windows_app) struct Frame(Rc<FrameState>);
 
 struct FrameState {
@@ -225,6 +264,13 @@ enum Marker {
     Choice(Option<Choice>),
 }
 
+struct Fields {
+    marker: Marker,
+    label: String,
+    value: Option<String>,
+    state: State,
+}
+
 impl Frame {
     pub(in crate::windows_app) fn marker(
         &self,
@@ -232,7 +278,81 @@ impl Frame {
         label: String,
         value: Option<String>,
     ) -> impl IntoElement + use<> {
-        self.canvas(Some((Marker::Fixed(target), label, value)))
+        self.canvas(Some(Fields {
+            marker: Marker::Fixed(target),
+            label,
+            value,
+            state: State::default(),
+        }))
+    }
+
+    /// A fixed button that GPUI painted without a click handler. Its name
+    /// stays readable, UI Automation reports IsEnabled false and an Invoke
+    /// is refused.
+    pub(in crate::windows_app) fn disabled_marker(
+        &self,
+        target: Target,
+        label: String,
+    ) -> impl IntoElement + use<> {
+        self.canvas(Some(Fields {
+            marker: Marker::Fixed(target),
+            label,
+            value: None,
+            state: State::DISABLED,
+        }))
+    }
+
+    /// A fixed row that also reads its mark: a radio row as a selected or
+    /// unselected radio button, a check row as a checked or unchecked check
+    /// box. A disclosure row stays a button.
+    pub(in crate::windows_app) fn row_marker(
+        &self,
+        target: Target,
+        label: String,
+        mark: Mark,
+        selected: bool,
+    ) -> impl IntoElement + use<> {
+        self.canvas(Some(Fields {
+            marker: Marker::Fixed(target),
+            label,
+            value: None,
+            state: State::marked(mark, selected),
+        }))
+    }
+
+    /// The same with the small print of the row, which stays out of its name
+    /// and is read as its description.
+    pub(in crate::windows_app) fn explained_row_marker(
+        &self,
+        target: Target,
+        label: String,
+        help: Option<String>,
+        mark: Mark,
+        selected: bool,
+    ) -> impl IntoElement + use<> {
+        self.canvas(Some(Fields {
+            marker: Marker::Fixed(target),
+            label,
+            value: help,
+            state: State::marked(mark, selected),
+        }))
+    }
+
+    /// A fixed button that opens and closes a list under it. It reads as
+    /// expanded or collapsed, and its node stays the same while it does.
+    pub(in crate::windows_app) fn disclosure_marker(
+        &self,
+        target: Target,
+        label: String,
+        disclosure: Disclosure,
+        expanded: bool,
+    ) -> impl IntoElement + use<> {
+        self.canvas(Some(Fields {
+            marker: Marker::Fixed(target),
+            label,
+            value: None,
+            state: State::disclosure(disclosure, expanded),
+        }))
     }
 
     pub(in crate::windows_app) fn choice_marker(
@@ -240,18 +360,61 @@ impl Frame {
         label: String,
         choice: Option<Choice>,
     ) -> impl IntoElement + use<> {
-        self.canvas(Some((Marker::Choice(choice), label, None)))
+        self.canvas(Some(Fields {
+            marker: Marker::Choice(choice),
+            label,
+            value: None,
+            state: State::default(),
+        }))
+    }
+
+    /// A painted choice GPUI drew without a click handler. Its name stays
+    /// readable, UI Automation reports IsEnabled false and an Invoke is
+    /// refused.
+    pub(in crate::windows_app) fn disabled_choice_marker(
+        &self,
+        label: String,
+        choice: Choice,
+    ) -> impl IntoElement + use<> {
+        self.canvas(Some(Fields {
+            marker: Marker::Choice(Some(choice)),
+            label,
+            value: None,
+            state: State::DISABLED,
+        }))
+    }
+
+    /// A painted choice row that also reads its mark, as `row_marker` does.
+    pub(in crate::windows_app) fn choice_row_marker(
+        &self,
+        label: String,
+        choice: Choice,
+        mark: Mark,
+        selected: bool,
+    ) -> impl IntoElement + use<> {
+        self.canvas(Some(Fields {
+            marker: Marker::Choice(Some(choice)),
+            label,
+            value: None,
+            state: State::marked(mark, selected),
+        }))
     }
 
     pub(in crate::windows_app) fn flush_marker(&self) -> impl IntoElement + use<> {
         self.canvas(None)
     }
 
-    fn canvas(&self, fields: Option<(Marker, String, Option<String>)>) -> impl IntoElement + use<> {
+    fn canvas(&self, fields: Option<Fields>) -> impl IntoElement + use<> {
         let frame = self.0.clone();
         canvas(
             move |bounds, window, cx| {
-                if let Some((target, label, value)) = fields.filter(|_| frame.scope.is_some()) {
+                if let Some(Fields {
+                    marker: target,
+                    label,
+                    value,
+                    state,
+                }) = fields.filter(|_| frame.scope.is_some())
+                {
                     let bounds = bounds.intersect(&window.content_mask().bounds);
                     if bounds.size.width > px(0.0) && bounds.size.height > px(0.0) {
                         // UIA positions are physical pixels relative to the HWND client origin.
@@ -264,10 +427,16 @@ impl Frame {
                             bounds: Rect::new(x, y, x + width, y + height),
                             label,
                             value,
+                            state,
                         };
                         match target {
-                            Marker::Fixed(target) => record_sample(
-                                &mut frame.samples.borrow_mut()[target as usize],
+                            Marker::Fixed(target) => record_fixed(
+                                &mut frame.samples.borrow_mut(),
+                                &mut frame.choices.borrow_mut(),
+                                frame
+                                    .scope
+                                    .as_ref()
+                                    .is_some_and(Scope::reads_in_paint_order),
                                 target,
                                 sample,
                             ),

@@ -17,7 +17,7 @@ impl PanelView {
     /// to the host may have committed and must keep its pending receipt.
     pub(super) fn close_setup_editors(&mut self, panel: &NativePanel) {
         self.cloud_speech.close(panel);
-        self.meeting_context.close(panel);
+        self.meeting_context.close_for_panel(panel);
         self.custom_answers.close(panel);
         if let Some(local) = &mut self.local_answers {
             local.close(panel);
@@ -53,6 +53,7 @@ impl PanelRuntime {
     pub(super) fn publish_end(&self, cx: &mut AsyncApp) -> anyhow::Result<()> {
         let (revoke, plans) = self.window.update(cx, |view, window, cx| {
             let result = view.close_surfaces(&self.panel, window);
+            view.meeting_ui.ended = true;
             cx.notify();
             result
         })?;
@@ -131,6 +132,7 @@ impl PanelRuntime {
                 settings.conceal(cx)?;
             } else {
                 self.close_settings(cx)?;
+                self.unfold_after_settings(cx)?;
             }
         }
         let receipt = self.hidden_receipt(cx, revision)?;
@@ -144,6 +146,9 @@ impl PanelRuntime {
                 let _ = window.drop_image(image);
             }
             view.display_share_recovery = Default::default();
+            view.dragging = false;
+            // A destructive question never waits behind Hide.
+            view.meeting_ui.confirm_stop_cloud = false;
             cx.notify();
             (view.settings_language(), view.session_running)
         })?;
@@ -173,6 +178,10 @@ impl PanelRuntime {
             }
             let reload =
                 launch.settings_loaded && view.refresh_saved_settings(&launch, &self.panel);
+            view.hint_shortcut.toggle = launch.toggle_shortcut;
+            // A new read settles what the dismissed notice reported.
+            view.reload_dismissed = false;
+            view.dragging = false;
             super::settings::apply_text_size(window, &self.panel, view.text_size.saved);
             cx.notify();
             (view.settings_language(), view.session_running, reload)
@@ -197,6 +206,31 @@ impl PanelRuntime {
         for message in self.deferred_verifications.drain(..) {
             let _ = self.send.send(message);
         }
+        Ok(())
+    }
+
+    /// Refresh settings: the same Hide and Show a person would perform. The
+    /// host answers Show with a fresh read of the saved settings, and
+    /// restore() reconciles it like any other Show. When both arrive before
+    /// the host sends the Hide, only the Show reaches this panel.
+    pub(super) fn reload_settings(
+        &mut self,
+        cx: &mut AsyncApp,
+        running: bool,
+    ) -> anyhow::Result<()> {
+        if !self.desktop
+            || running
+            || self.hidden
+            || self.settings.is_some()
+            || !self.panel.window.isVisible()
+            || !self
+                .window
+                .read_with(cx, |view, _| view.can_reload_settings())?
+        {
+            return Ok(());
+        }
+        publish(&PanelEvent::Action(ShellAction::Hide))?;
+        publish(&PanelEvent::Action(ShellAction::Show))?;
         Ok(())
     }
 

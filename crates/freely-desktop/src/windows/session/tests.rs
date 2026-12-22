@@ -237,6 +237,57 @@ async fn cloud_meeting_owns_no_local_worker_and_revokes_the_running_stream() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answer_requests_during_a_power_interruption_are_counted_as_refused() {
+    use freely_app::AnswerEdit;
+
+    let runtime = tokio::runtime::Handle::current();
+    let meeting = Meeting::start(
+        Arc::new(TestCapture::default()),
+        Arc::new(TestEngine::default()),
+        DesktopSettings::default().preferences,
+        MeetingAnswers::Desktop {
+            local: None,
+            api: None,
+        },
+        MeetingContext::default(),
+        &runtime,
+    )
+    .unwrap();
+    let mut status = meeting.slices().subscribe_session_status();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        status.wait_for(|state| state.phase == SessionPhase::Running && state.capture_started),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // Without a running watch the meeting is never ready, as while sleep or
+    // a screen lock is being handled.
+    meeting.power.stop();
+    let (refused, error) = {
+        let status = status.borrow();
+        (status.refusal_revision, status.error.clone())
+    };
+    let generation = GenerationId::new();
+    meeting.quick_action(QuickAction::Hint, &runtime);
+    meeting.ask_question("What is the budget?", &runtime);
+    meeting.retry_text_answer(generation, &runtime);
+    meeting.edit_answer(generation, AnswerEdit::Detailed, &runtime);
+    // Only a detailed answer is a request the panel waits for.
+    meeting.edit_answer(generation, AnswerEdit::Clear, &runtime);
+    {
+        let status = status.borrow();
+        assert_eq!(status.refusal_revision, refused + 4);
+        // The interruption itself says why; these add no words.
+        assert_eq!(status.error, error);
+    }
+    tokio::time::timeout(Duration::from_secs(3), meeting.stop())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unavailable_meeting_application_leaves_microphone_running() {
     let capture = Arc::new(TestCapture::default());
     let mut preferences = DesktopSettings::default().preferences;
@@ -535,5 +586,172 @@ async fn assert_loopback_answer(question: Option<&'static str>) {
     .unwrap()
     .unwrap();
     server.await.unwrap();
+    meeting.stop().await.unwrap();
+}
+
+/// Answers every question with its own words at once.
+struct EchoingModel;
+
+impl freely_llm::LlmProviding for EchoingModel {
+    fn stream(
+        &self,
+        request: freely_llm::LlmRequest,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<freely_llm::LlmEventStream, freely_llm::LlmError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let (events, stream) = tokio::sync::mpsc::channel(2);
+            let text = if request.selected_context.contains("second") {
+                "The second picture."
+            } else {
+                "The first picture."
+            };
+            let written = [
+                freely_llm::LlmEvent::TextDelta(text.into()),
+                freely_llm::LlmEvent::Completed,
+            ];
+            for event in written {
+                events.try_send(Ok(event)).unwrap();
+            }
+            Ok(stream)
+        })
+    }
+
+    fn cancel_all(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_screen_answer_stays_while_the_next_picture_is_chosen() {
+    use crate::windows_screen_context::{ScreenPreview, ScreenSize};
+    use freely_app::ScreenSelection;
+    use freely_core::VisualSnapshotId;
+    use freely_storage::ApiAnswerProvider;
+
+    let mut settings = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture-model".into());
+    assert!(settings.record_image_input_verification());
+    let screen = Arc::new(WindowsScreenContext::new(Some(&settings)));
+    let recipient = screen.recipient().unwrap().clone();
+    let local_speech = LocalSpeech::prepare(Arc::new(TestEngine::default())).unwrap();
+    let coordinator = SessionCoordinator::new(
+        Arc::default(),
+        Arc::new(TestCapture::default()),
+        screen.clone(),
+        Arc::default(),
+        local_speech.factory(),
+        Arc::new(|_, _, _| Arc::new(EchoingModel)),
+    );
+    let runtime = tokio::runtime::Handle::current();
+    let admission = Meeting::prepare_capture().unwrap();
+    let mut preferences = DesktopSettings::default().preferences;
+    preferences.ai.automatic_answers = false;
+    coordinator.start(preferences, String::new(), String::new(), false, false);
+    let meeting = Arc::new(Meeting {
+        power: power::Observer::start(admission, Arc::clone(&coordinator), &runtime),
+        coordinator,
+        screen,
+        local_speech: Some(local_speech),
+    });
+    let mut status = meeting.slices().subscribe_session_status();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        status.wait_for(|state| state.phase == SessionPhase::Running),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let ask = |question: &str| {
+        let preview = ScreenPreview {
+            id: VisualSnapshotId::new(),
+            recipient: recipient.clone(),
+            selection: ScreenSelection {
+                source_id: VisualSnapshotId::new().raw_value().to_string(),
+                display_crop: None,
+            },
+            source_size: ScreenSize {
+                width: 8,
+                height: 8,
+            },
+            width: 8,
+            height: 8,
+            png: Arc::from(&b"png"[..]),
+        };
+        meeting.submit_owned_screen_question(
+            preview,
+            Duration::from_secs(20),
+            Arc::new(|| true),
+            Arc::new(|| true),
+            question,
+            &runtime,
+        )
+    };
+    let shown = || {
+        let answer = meeting.slices().answer.borrow();
+        answer
+            .presentation
+            .displayed()
+            .map(|answer| answer.text.to_string())
+    };
+    let mut answers = meeting.slices().subscribe_answer();
+    let idle = meeting.coordinator.owned_task_count();
+    ask("What is the first?").unwrap();
+    let written = answers.wait_for(|slice| {
+        slice
+            .presentation
+            .displayed()
+            .is_some_and(|answer| answer.lifecycle == freely_core::AnswerLifecycle::Completed)
+    });
+    tokio::time::timeout(Duration::from_secs(5), written)
+        .await
+        .unwrap()
+        .unwrap();
+    let retired = async {
+        while meeting.coordinator.owned_task_count() > idle {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), retired)
+        .await
+        .unwrap();
+    assert_eq!(shown().as_deref(), Some("The first picture."));
+
+    // The page opens, is left and opens again, and another picture is sent.
+    meeting.review_screen(&runtime);
+    meeting.review_screen(&runtime);
+    assert_eq!(shown().as_deref(), Some("The first picture."));
+    let first = {
+        let answer = answers.borrow();
+        answer
+            .presentation
+            .displayed()
+            .unwrap()
+            .identity
+            .generation_id
+    };
+    meeting.edit_answer(first, freely_app::AnswerEdit::Freeze, &runtime);
+    ask("What is the second?").unwrap();
+    let written = answers.wait_for(|slice| slice.controls.new_answer_available);
+    tokio::time::timeout(Duration::from_secs(5), written)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown().as_deref(), Some("The first picture."));
+
+    // Withdrawing screen context takes the words of both.
+    meeting.revoke_screen(&runtime);
+    assert_eq!(shown().unwrap_or_default(), "");
+    assert!(meeting
+        .slices()
+        .answer
+        .borrow()
+        .presentation
+        .latest_replacement()
+        .is_none());
     meeting.stop().await.unwrap();
 }

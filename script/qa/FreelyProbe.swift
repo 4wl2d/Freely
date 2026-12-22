@@ -71,10 +71,11 @@ func describe(_ element: AXUIElement) -> [String: Any] {
     // Do not export field contents, transcript text or generated answers.
     let identifier = string(element, kAXIdentifierAttribute)
     let value = ["freely-local-status", "freely-custom-status", "freely-local-speech-model-status", "freely-meeting-status",
-                 "freely-meeting-sources", "freely-action-selection"].contains(identifier)
+                 "freely-meeting-sources", "freely-action-selection", "freely-panel-opacity-current"].contains(identifier)
         ? string(element, kAXValueAttribute) : ""
     return ["id": string(element, kAXIdentifierAttribute), "frame": frame(element),
             "role": string(element, kAXRoleAttribute),
+            "help": identifier == "freely-capture-privacy" ? string(element, kAXHelpAttribute) : "",
             "title": description.isEmpty ? title : description, "status": value,
             "enabled": attr(element, kAXEnabledAttribute) as? Bool ?? false]
 }
@@ -92,11 +93,15 @@ func pointer(_ type: CGEventType, _ point: CGPoint, _ precise: Bool = false) {
     event.post(tap: .cghidEventTap)
 }
 
-func move(from start: CGPoint, to end: CGPoint, precise: Bool) {
+func beginDrag(_ start: CGPoint, precise: Bool) {
     pointer(.mouseMoved, start, precise)
     usleep(60_000)
     pointer(.leftMouseDown, start, precise)
     usleep(60_000)
+}
+
+func move(from start: CGPoint, to end: CGPoint, precise: Bool) {
+    beginDrag(start, precise: precise)
     if start != end {
         for i in 1...14 {
             let t = CGFloat(i) / 14
@@ -138,6 +143,84 @@ case "welcome-background":
         fail("Missing first-run appearance sample")
     }
     output(["dark": max(color.redComponent, color.greenComponent, color.blueComponent) < 0.5])
+case "privacy-sample":
+    // Keep Freely in front of an opaque marker on the disposable desktop.
+    // Check the composite, not NSWindow's requested sharing attribute.
+    guard args.count == 7, ["before", "during", "after", "actions"].contains(args[5]),
+          let number = UInt32(args[6]) else { fail("Expected a privacy step and window") }
+    let first = point(1), last = point(3)
+    _ = NSApplication.shared
+    let backing = NSPanel(contentRect: NSScreen.main!.frame, styleMask: [.borderless, .nonactivatingPanel],
+                          backing: .buffered, defer: false)
+    backing.level = NSWindow.Level(rawValue: 2)
+    backing.ignoresMouseEvents = true
+    backing.hidesOnDeactivate = false
+    backing.hasShadow = false
+    backing.backgroundColor = NSColor(srgbRed: 0, green: 1, blue: 0, alpha: 1)
+    backing.orderFrontRegardless()
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.35))
+    func sample(_ kind: String, _ options: [String]) throws -> NSBitmapImageRep? {
+        let path = "/tmp/freely-results/privacy-\(args[5])-\(kind).png"
+        let capture = Process()
+        capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        capture.arguments = ["-x"] + options + [path]
+        capture.standardError = FileHandle.nullDevice
+        try capture.run()
+        capture.waitUntilExit()
+        guard capture.terminationStatus == 0, let data = try? Data(contentsOf: URL(fileURLWithPath: path))
+        else { return nil }
+        return NSBitmapImageRep(data: data)
+    }
+    guard let desktop = try sample("display", ["-D", "1"]),
+          desktop.pixelsWide == Int(NSScreen.main!.frame.width),
+          desktop.pixelsHigh == Int(NSScreen.main!.frame.height) else { fail("Missing 1x guest display capture") }
+    let direct = try sample("window", ["-o", "-l\(number)"])
+    var tested = 0, through = 0
+    for y in stride(from: Int(first.y) + 12, through: Int(last.y) - 12, by: 9) {
+        for x in stride(from: Int(first.x) + 12, through: Int(last.x) - 12, by: 9) {
+            guard let c = desktop.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { fail("Missing pixel") }
+            tested += 1
+            if c.greenComponent > 0.95 && c.redComponent < 0.05 && c.blueComponent < 0.05 { through += 1 }
+        }
+    }
+    backing.orderOut(nil)
+    output(["samples": tested, "underlay": through, "directImage": direct != nil])
+case "welcome-transparency":
+    // Change only what is behind the floating panel. A window-only capture
+    // cannot tell whether the compositor actually shows the desktop through it.
+    let origin = point(1), last = point(3), button = point(5)
+    let width = Int(last.x - origin.x) + 1, height = Int(last.y - origin.y) + 1
+    guard width > 24, height > 24 else { fail("Missing onboarding bounds") }
+    _ = NSApplication.shared
+    let backing = NSPanel(contentRect: NSScreen.main!.visibleFrame, styleMask: [.borderless, .nonactivatingPanel],
+                          backing: .buffered, defer: false)
+    backing.level = .normal
+    backing.ignoresMouseEvents = true
+    backing.hidesOnDeactivate = false
+    backing.hasShadow = false
+    func sample(_ color: NSColor, _ name: String) throws -> (background: CGFloat, button: CGFloat) {
+        backing.backgroundColor = color
+        backing.orderFrontRegardless()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.25))
+        let path = "/tmp/freely-results/01-backdrop-\(name).png"
+        let capture = Process()
+        capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        capture.arguments = ["-x", "-R\(Int(origin.x)),\(Int(origin.y)),\(width),\(height)", path]
+        try capture.run()
+        capture.waitUntilExit()
+        guard capture.terminationStatus == 0,
+              let bitmap = NSBitmapImageRep(data: try Data(contentsOf: URL(fileURLWithPath: path))),
+              bitmap.pixelsWide == width, bitmap.pixelsHigh == height else { fail("Missing guest backdrop sample") }
+        func level(_ x: Int, _ y: Int) -> CGFloat {
+            guard let pixel = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { fail("Invalid sample") }
+            return (pixel.redComponent + pixel.greenComponent + pixel.blueComponent) / 3
+        }
+        return (level(12, height / 2), level(Int(button.x - origin.x), Int(button.y - origin.y)))
+    }
+    let black = try sample(.black, "black")
+    let white = try sample(.white, "white")
+    backing.orderOut(nil)
+    output(["background": white.background - black.background, "button": abs(white.button - black.button)])
 case "fixture-access":
     // The ad hoc app's panel and session have distinct code identities.
     // Allow one read of ONLY the synthetic key scoped to the fixture URL
@@ -381,6 +464,18 @@ case "click":
     move(from: at, to: at, precise: false)
 case "drag":
     move(from: point(1), to: point(3), precise: args.contains("option"))
+case "drag-start":
+    beginDrag(point(1), precise: false)
+case "drag-move", "drag-end":
+    pointer(args[0] == "drag-end" ? .leftMouseUp : .leftMouseDragged, point(1), args.contains("option"))
+case "option-down", "option-up":
+    let down = args[0] == "option-down"
+    guard let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Option), keyDown: down) else {
+        fail("Cannot create Option event")
+    }
+    event.type = .flagsChanged
+    event.flags = down ? .maskAlternate : []
+    event.post(tap: .cghidEventTap)
 case "actions":
     key(CGKeyCode(kVK_Command), true, .maskCommand)
     key(CGKeyCode(kVK_ANSI_K), true, .maskCommand)

@@ -75,9 +75,12 @@ impl Host {
         if self.panel_actions.show_answer
             && panel.presented()
             && !self.session_changed
-            && panel.process.try_send(PanelCommand::ShowAnswer) != Delivery::Full
+            && panel.process.try_send(PanelCommand::ShowAnswer {
+                asked: self.panel_actions.asked.clone(),
+            }) != Delivery::Full
         {
             self.panel_actions.show_answer = false;
+            self.panel_actions.asked = None;
         }
 
         panel.send_shortcut_status(

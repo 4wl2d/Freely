@@ -131,7 +131,7 @@ jobs:
           MACOS_MAJOR: ${{ matrix.macos-major }}
         run: |
           test "$(uname -m)" = arm64
-          [[ "$(sw_vers -productVersion)" == "$MACOS_MAJOR".* ]]
+          [[ "$(sw_vers -productVersion)" == "$MACOS_MAJOR".* ]] || exit 1
           sw_vers
           rustc --version --verbose | grep -xF "host: $RUST_TARGET"
           printf 'SDKROOT=%s\n' "$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
@@ -222,9 +222,11 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo run --locked -p freely-desktop --bin spike_b_gpui --features freely-desktop/whisper-local,freely-mac-host/desktop-release -- --input-smoke
 
-      - name: Test the optional AMI speech measurement target
+      - name: Test the optional speech measurements
         if: matrix.runner == 'macos-15'
-        run: cargo test --locked -p freely-desktop --bin ami_product_timing --features ami-product-benchmark,whisper-local
+        run: |
+          cargo test --locked -p freely-desktop --bin ami_product_timing --features ami-product-benchmark,whisper-local
+          cargo test --locked -p freely-app -p freely-audio --features freely-app/speech-benchmark
 
       - name: Test native Windows application audio isolation and reopen
         if: >-
@@ -261,17 +263,22 @@ jobs:
             if ($passes.Count -ne 1) { throw "Expected one passing native test: $name" }
           }
 
-      - name: Test native macOS Plan Keychain with a synthetic item
+      - name: Test the native macOS Keychain with synthetic items
         if: runner.os == 'macOS' && runner.environment == 'github-hosted'
         timeout-minutes: 5
         shell: bash
         run: |
-          # This exact test disables Keychain interaction before accessing the vault.
-          name=chatgpt_plan_vault::macos::tests::isolated_chatgpt_plan_keychain_roundtrip
-          log="$RUNNER_TEMP/freely-native-plan-keychain.log"
-          cargo test --locked -p freely-llm --lib "$name" -- --ignored --exact --color never --test-threads=1 |
+          tests=(
+            chatgpt_plan_vault::macos::tests::isolated_chatgpt_plan_keychain_roundtrip
+            xai::subscription::tests::isolated_subscription_keychain_rotates_native_token_set
+            isolated_native_api_key_vault_roundtrip
+          )
+          log="$RUNNER_TEMP/freely-native-keychain.log"
+          cargo test --locked -p freely-llm --lib --test llm_tests -- --ignored --exact --color never --test-threads=1 "${tests[@]}" |
             tee "$log"
-          test "$(grep -Fxc "test $name ... ok" "$log")" -eq 1
+          for name in "${tests[@]}"; do
+            test "$(grep -Fxc "test $name ... ok" "$log")" -eq 1
+          done
 
       - name: Build and package macOS product
         if: runner.os == 'macOS'
@@ -345,7 +352,6 @@ jobs:
       - name: Capture macOS synthetic meeting surfaces
         if: matrix.runner == 'macos-26' && runner.environment == 'github-hosted'
         id: macos-surface-fixture
-        continue-on-error: true
         timeout-minutes: 18
         shell: bash
         run: bash script/ci/capture_macos_surfaces.sh
@@ -417,7 +423,6 @@ jobs:
         # The release test binary has its own ThinLTO link. On slower runners
         # that alone can consume the entire five-minute capture budget.
         timeout-minutes: 15
-        continue-on-error: true
         shell: pwsh
         run: |
           $fixture = @()
@@ -440,7 +445,6 @@ jobs:
         if: ${{ !cancelled() && steps.windows-surface-build.outcome == 'success' }}
         id: windows-surface-fixture
         timeout-minutes: 5
-        continue-on-error: true
         shell: pwsh
         env:
           FIXTURE_EXECUTABLE: ${{ steps.windows-surface-build.outputs.executable }}
@@ -566,7 +570,9 @@ jobs:
           if-no-files-found: warn
 
   required:
-    name: Rust desktop required
+    # GitHub counts a skipped job as passed, so a manual diagnostic must not
+    # report under the name that the branch rules require.
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Rust desktop manual run' || 'Rust desktop required' }}
     runs-on: ubuntu-24.04
     if: ${{ always() && (github.event_name != 'workflow_dispatch' || (!inputs.windows_installed_text_size && !inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && !inputs.hosted_lm_studio)) }}
     needs: [verify]
@@ -604,7 +610,7 @@ jobs:
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(uname -m)" = arm64
-          [[ "$(sw_vers -productVersion)" == 26.* ]]
+          [[ "$(sw_vers -productVersion)" == 26.* ]] || exit 1
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           rustc --version --verbose | grep -xF 'host: aarch64-apple-darwin'
           cargo test --locked -p freely-llm --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/freely-lm-studio-cargo.jsonl"

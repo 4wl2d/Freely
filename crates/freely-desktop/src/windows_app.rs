@@ -13,6 +13,7 @@ mod answer_setup;
 mod audio_choices;
 mod backdrop;
 mod capture;
+mod capture_privacy;
 mod chatgpt_settings;
 mod close_trace;
 mod compact_position;
@@ -55,6 +56,7 @@ mod text_scale;
 mod tray;
 mod view;
 mod window;
+mod writing;
 
 use anyhow::Result;
 use display_share_owner::DisplayShareOwner;
@@ -71,6 +73,7 @@ use gpui::{px, size, AnyWindowHandle, Context, Entity, Pixels, ScrollHandle, Siz
 use languages::{can_choose_whisper_language, AnswerLanguageOwner, WhisperLanguageSelection};
 use meeting_context::MeetingContextDraft;
 use meeting_start::{PendingPlanStart, PendingSpeechStart};
+use preparation::Part;
 use session::{LocalModelPreparation, Meeting};
 use speech_setup::SpeechSetup;
 use std::path::PathBuf;
@@ -80,8 +83,8 @@ use std::sync::Arc;
 use text_field::TextField;
 use tokio::runtime::Handle;
 
-const PANEL_SIZE: Size<Pixels> = size(px(520.0), px(360.0));
-const ONBOARDING_SIZE: Size<Pixels> = size(px(600.0), px(500.0));
+const PANEL_SIZE: Size<Pixels> = size(px(640.0), px(460.0));
+const ONBOARDING_SIZE: Size<Pixels> = size(px(640.0), px(500.0));
 const COMPACT_SIZE: Size<Pixels> = size(px(480.0), px(108.0));
 const MIN_WIDTH: Pixels = px(360.0);
 const MIN_PANEL_HEIGHT: Pixels = px(280.0);
@@ -96,10 +99,12 @@ pub fn main() -> ExitCode {
     }
 }
 
+/// A list that starts with its first entries, once it is shown in full.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SourceChooser {
     Microphone,
     Application,
+    Models,
 }
 
 enum ModelState {
@@ -127,7 +132,6 @@ struct LiveMeeting {
     transcript: TranscriptSlice,
     transcript_selection: Option<Entity<TextField>>,
     answer: AnswerSlice,
-    answer_text: Option<Entity<TextField>>,
     presentation: presentation::Presentation,
     screen_control: screen_context::ScreenControls,
     local_speech_model: Option<DesktopLocalSpeechModel>,
@@ -139,11 +143,14 @@ struct LiveMeeting {
     hotkey_issue: Option<hotkey::HintShortcutIssue>,
     question: Option<QuestionComposer>,
     expanded: bool,
+    preferences_open: bool,
     compact_text_scale_before_show: Option<f32>,
     panel_scroll: ScrollHandle,
     confirm_end: bool,
     end_dialog_generation: u64,
     saving: bool,
+    /// Window-only state: End dialog choice, receipts, region drag.
+    view: meeting_layout::MeetingView,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -157,6 +164,8 @@ enum CloudAudio {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MeetingFile {
     Transcript,
+    /// One file with the written summary above everything that was heard.
+    TranscriptAndSummary,
     Summary,
 }
 
@@ -181,7 +190,19 @@ struct Desktop {
     update_check: UpdateCheck,
     sources: audio_choices::Sources,
     error: Option<String>,
+    /// The error that stopped the last start, so Prepare can say so for as
+    /// long as that error is the one shown.
+    start_error: Option<String>,
+    /// The file "Save and end" wrote, shown on the preparation page until
+    /// it is dismissed or the next meeting starts.
+    last_saved: Option<meeting_layout::SavedFile>,
+    /// The last meeting ended without a file.
+    ended_unsaved: bool,
+    /// The voices of the meeting that is ending.
+    last_voices: freely_desktop::horizon::Trace,
     chooser: Option<SourceChooser>,
+    /// The other ways to connect an AI are listed under the one in use.
+    more_connections: answer_setup::MoreConnections,
     meeting: Option<LiveMeeting>,
     owned_session_diagnostics: Option<Arc<session::diagnostics::OwnerDiagnostics>>,
     stopping: bool,
@@ -219,7 +240,12 @@ impl Desktop {
             update_check: UpdateCheck::Idle,
             sources: Default::default(),
             error: None,
+            start_error: None,
+            last_saved: None,
+            ended_unsaved: false,
+            last_voices: Default::default(),
             chooser: None,
+            more_connections: Default::default(),
             meeting: None,
             owned_session_diagnostics: None,
             stopping: false,
@@ -265,6 +291,19 @@ impl Desktop {
         }
     }
 
+    /// Shows why a meeting did not start.
+    fn fail_start(&mut self, error: String) {
+        self.start_error = Some(error.clone());
+        self.error = Some(error);
+    }
+
+    /// The error on screen, when it is about a meeting that did not start.
+    fn start_failure(&self) -> Option<&str> {
+        self.error
+            .as_deref()
+            .filter(|_| self.start_error == self.error)
+    }
+
     fn speech_ready(&self) -> bool {
         if self.settings.cloud_speech.is_some() {
             !self.speech_rejected()
@@ -300,6 +339,7 @@ impl Desktop {
             && (transcription_only || !self.answers_rejected())
             && (self.settings.preferences.audio.microphone_enabled
                 || self.settings.preferences.audio.system_audio_enabled)
+            && !self.sources.lack(&self.settings.preferences.audio)
     }
 
     fn sync_local_model(&mut self) {
@@ -311,8 +351,18 @@ impl Desktop {
 }
 
 struct SetupWindow {
+    capture_privacy: capture_privacy::Controller,
     actions: Option<actions::Actions>,
     action_focus: gpui::FocusHandle,
+    /// What Enter does on the page that is drawn, while no control has the
+    /// keyboard.
+    on_enter: Option<view::page::Enter>,
+    /// The keyboard went to where it is by a click, not by Tab.
+    pointed: bool,
+    /// The page that is drawn and where it is scrolled to.
+    page_scroll: (&'static str, gpui::ScrollHandle),
+    /// What had the keyboard when that page was drawn.
+    keyboard: Option<gpui::FocusHandle>,
     accessibility: Option<Rc<accessibility::Bridge>>,
     settings_window: Option<settings_window::SettingsWindow>,
     diagnostic_export: diagnostics::Export,
@@ -328,6 +378,11 @@ struct SetupWindow {
     speech_setup: Option<SpeechSetup>,
     speech_consent: Option<PendingSpeechStart>,
     local_model_options_open: bool,
+    /// The page behind a row of Prepare, while it is open.
+    prepare_part: Option<Part>,
+    /// A row of the guide's Review opened the step on screen, which leads
+    /// back to it.
+    reviewing: bool,
     pending_plan_start: Option<PendingPlanStart>,
     display_share: Option<DisplayShareOwner>,
     smoke_color: Option<u32>,
@@ -347,8 +402,13 @@ impl SetupWindow {
             owner.set_position_locked(desktop.settings.preferences.panel.position_locked);
         }
         let mut setup = Self {
+            capture_privacy: capture_privacy::Controller::new(cx),
             actions: None,
             action_focus: cx.focus_handle().tab_stop(false),
+            on_enter: None,
+            page_scroll: Default::default(),
+            keyboard: None,
+            pointed: false,
             accessibility: None,
             settings_window: None,
             diagnostic_export: diagnostics::Export::Idle,
@@ -364,6 +424,8 @@ impl SetupWindow {
             speech_setup: None,
             speech_consent: None,
             local_model_options_open: false,
+            prepare_part: None,
+            reviewing: false,
             pending_plan_start: None,
             display_share,
             smoke_color,

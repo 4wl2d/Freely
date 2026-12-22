@@ -1,8 +1,14 @@
 //! Revalidate the exact route the user saw before either starting capture
 //! or accepting the result of an asynchronous plan check.
+use super::localized;
 use crate::windows_app::speech_setup::SpeechConsent;
 use anyhow::{ensure, Result};
-use freely_storage::{DesktopSettings, InterfaceLanguage};
+use freely_storage::DesktopSettings;
+
+pub(super) const SPEECH_CHANGED: (&str, &str) = (
+    "Transcription settings changed. Review them and start the meeting again.",
+    "Настройки расшифровки изменились. Проверьте их и начните встречу снова.",
+);
 
 pub(super) fn validate(
     expected: &DesktopSettings,
@@ -10,34 +16,50 @@ pub(super) fn validate(
     consent: Option<&SpeechConsent>,
     transcription_only: bool,
 ) -> Result<()> {
+    let language = selected.interface_language;
     if !transcription_only {
         ensure!(
             same_chatgpt_selection(expected, selected),
-            "The ChatGPT plan selection changed. Review it and start again."
+            "{}",
+            localized(
+                language,
+                "The ChatGPT account or model changed. Review AI answers and start the meeting again.",
+                "Аккаунт или модель ChatGPT изменились. Проверьте ответы ИИ и начните встречу снова.",
+            )
         );
         ensure!(
             same_grok_build_selection(expected, selected),
-            "The Grok Build selection changed. Review it and start again."
+            "{}",
+            localized(
+                language,
+                "The Grok Build model changed. Review AI answers and start the meeting again.",
+                "Модель Grok Build изменилась. Проверьте ответы ИИ и начните встречу снова.",
+            )
         );
         ensure!(
             expected.custom_answer == selected.custom_answer,
-            "The custom answer connection changed. Review it and start again."
+            "{}",
+            localized(
+                language,
+                "Your custom server changed. Check AI answers, then start the meeting again.",
+                "Настройки вашего сервера изменились. Проверьте ответы ИИ и начните встречу снова.",
+            )
         );
         ensure!(
             same_answer_start_selection(expected, selected),
             "{}",
-            match selected.interface_language {
-                InterfaceLanguage::English =>
-                    "The answer settings changed. Review them and start again.",
-                InterfaceLanguage::Russian =>
-                    "Настройки ответов изменились. Проверьте их и запустите встречу снова.",
-            }
+            localized(
+                language,
+                "The answer settings changed. Review them and start again.",
+                "Настройки ответов изменились. Проверьте их и начните встречу снова.",
+            )
         );
     }
     ensure!(
         same_speech_selection(expected, selected)
             && consent.is_none_or(|approved| approved.matches(selected)),
-        "Speech settings changed. Review the sources and start again."
+        "{}",
+        localized(language, SPEECH_CHANGED.0, SPEECH_CHANGED.1)
     );
     Ok(())
 }

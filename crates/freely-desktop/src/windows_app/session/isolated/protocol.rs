@@ -88,6 +88,7 @@ pub(super) enum Command {
         generation: GenerationId,
         edit: freely_app::AnswerEdit,
     },
+    ReviewScreen,
     VisualQuestion(VisualQuestion),
     EnableAutomatic(AutomaticGrant),
     AutomaticResult(AutomaticResult),

@@ -57,6 +57,17 @@ impl QuestionDetector {
         &self.questions
     }
 
+    /// The speech behind a detected question and the questions it follows up.
+    pub(crate) fn segments_behind(&self, question: &QuestionState) -> Vec<SegmentId> {
+        let tracked = |id: QuestionId| self.by_turn.values().find(|e| e.question.id == id);
+        std::iter::successors(tracked(question.id), |entry| {
+            tracked(entry.question.related_prior_question?)
+        })
+        .take(HISTORY_COUNT)
+        .flat_map(|entry| entry.segments.iter().copied())
+        .collect()
+    }
+
     pub fn evaluate(
         &mut self,
         turns: &[ConversationTurn],

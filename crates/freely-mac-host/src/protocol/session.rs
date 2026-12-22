@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 pub struct SessionInitialization {
     pub revision: u64,
     pub display_share_active: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capture_privacy: bool,
     pub transcription_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_revision: Option<[u8; 32]>,
@@ -27,6 +29,7 @@ pub struct SessionInitialization {
 pub enum SessionCommand {
     Initialize(Box<SessionInitialization>),
     ToggleShortcutStatus(ToggleShortcutState),
+    SetCapturePrivacy(bool),
     SetDisplayShare {
         revision: u64,
         active: bool,

@@ -14,7 +14,8 @@ ROOT = HERE.parents[1]
 HELPERS = Path("Contents/Helpers")
 DRAFT = "draft"
 PREVIEW_EVIDENCE_ID = "FREELY_PREVIEW_EVIDENCE_ID"
-RESPONDING = ("Waiting for response", "Waiting for Grok", "Streaming")
+RESPONDING = ("Waiting for response", "Waiting for Grok", "Streaming",
+              "Selected conversation was corrected · answering again")
 PREVIEW_EVIDENCE_MODELS = "FREELY_PREVIEW_EVIDENCE_MODELS"
 
 

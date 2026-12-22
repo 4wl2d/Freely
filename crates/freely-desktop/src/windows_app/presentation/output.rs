@@ -4,13 +4,14 @@
 
 #[cfg(test)]
 use super::{completed_answer, AnswerSlice, GenerationIdentity};
-use super::{ApprovedAnswer, PresentationError, SetupWindow};
+use super::{typeset, ApprovedAnswer, PresentationError, SetupWindow};
+use freely_desktop::theme::Theme;
 use freely_platform_win::screen_capture::{
     PresentationUpdate, ScreenFrame, WindowsPresentationCapture,
 };
 use freely_storage::InterfaceLanguage;
 use gpui::{
-    div, img, prelude::*, px, relative, rgb, size, App, Bounds, Context, ObjectFit, RenderImage,
+    div, img, prelude::*, px, rgb, size, App, Bounds, Context, Div, ObjectFit, Pixels, RenderImage,
     StyledImage, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -23,8 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WINDOW_TITLE: &str = "Freely Presentation";
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
-const OUTPUT_WIDTH: f32 = 960.;
-const OUTPUT_HEIGHT: f32 = 540.;
+const OUTPUT_WIDTH: f32 = typeset::WINDOW[0];
+const OUTPUT_HEIGHT: f32 = typeset::WINDOW[1];
 
 pub(super) fn open(
     title: String,
@@ -116,6 +117,7 @@ pub(in crate::windows_app) fn open_surface_fixture(
 }
 
 fn show_without_activation(hwnd: HWND, scale: f32) -> bool {
+    crate::windows_app::capture_privacy::before_show(hwnd);
     // GPUI's Windows backend does not honor focus=false on the initial reveal.
     unsafe {
         SetWindowPos(
@@ -149,7 +151,9 @@ pub(super) struct Output {
 
 enum FramePoll {
     Unchanged,
-    FirstFrame,
+    /// The panel says something else now: the first frame is here, or
+    /// another part of the answer fits.
+    Changed,
     Lost,
 }
 
@@ -176,8 +180,16 @@ impl Output {
 
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FramePoll {
         let update = self.capture.as_ref().map(|capture| capture.poll());
+        let answer = self
+            .approved_answer
+            .as_ref()
+            .is_some_and(ApprovedAnswer::news);
+        let changed = |first: bool| match first || answer {
+            true => FramePoll::Changed,
+            false => FramePoll::Unchanged,
+        };
         match update {
-            Some(PresentationUpdate::Waiting) => return FramePoll::Unchanged,
+            Some(PresentationUpdate::Waiting) => return changed(false),
             Some(PresentationUpdate::Frame(frame)) => {
                 if let Some(image) = frame_image(frame) {
                     let previous = self.image.replace(Arc::new(image));
@@ -187,11 +199,7 @@ impl Output {
                     }
                     window.refresh();
                     cx.notify();
-                    return if first {
-                        FramePoll::FirstFrame
-                    } else {
-                        FramePoll::Unchanged
-                    };
+                    return changed(first);
                 }
             }
             None | Some(PresentationUpdate::Lost(_) | PresentationUpdate::Stopped) => {}
@@ -247,7 +255,7 @@ pub(super) fn monitor(handle: WindowHandle<Output>, cx: &mut Context<SetupWindow
             cx.background_executor().timer(FRAME_INTERVAL).await;
             match handle.update(cx, |output, window, cx| output.poll(window, cx)) {
                 Ok(FramePoll::Unchanged) => {}
-                Ok(FramePoll::FirstFrame) => {
+                Ok(FramePoll::Changed) => {
                     let _ = parent.update(cx, |_, cx| cx.notify());
                 }
                 Ok(FramePoll::Lost) => {
@@ -287,44 +295,71 @@ fn frame_image(frame: ScreenFrame) -> Option<RenderImage> {
     Some(RenderImage::new(vec![image::Frame::new(buffer)]))
 }
 
+/// Participants see this window, so it stays dark and high contrast whatever
+/// the panel uses: the Daybreak dark palette, or the Windows high-contrast
+/// colours when that theme is on.
+fn presentation_theme(cx: &App) -> Theme {
+    let reduce_motion = crate::windows_app::contrast::animations_reduced();
+    match crate::windows_app::contrast::Palette::current(cx) {
+        Some(colors) => Theme::system_contrast(colors.theme_palette(), reduce_motion),
+        None => Theme::new(true, false, 1., true, reduce_motion),
+    }
+}
+
+/// The picture in its place. The window is never clear, so neither is the
+/// place of a picture that has gone.
+fn picture(image: Arc<RenderImage>, at: Bounds<Pixels>, corner: f32) -> Div {
+    div()
+        .absolute()
+        .left(at.left())
+        .top(at.top())
+        .w(at.size.width)
+        .h(at.size.height)
+        .child(
+            img(image)
+                .size_full()
+                .rounded(px(corner))
+                .object_fit(ObjectFit::Fill),
+        )
+}
+
 impl Render for Output {
+    /// Its sizes follow the window and not the size of Windows text, which
+    /// is a choice for the reader of this screen and not for the others.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::windows_app::text_scale::apply(window, cx);
-        div()
+        let palette = presentation_theme(cx).palette;
+        let size = window.viewport_size();
+        let page = div()
             .relative()
             .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
             .overflow_hidden()
-            .bg(rgb(0x101115))
-            .text_color(rgb(0xf0f2f8))
-            .when_some(self.image.clone(), |view, image| {
-                view.child(img(image).size_full().object_fit(ObjectFit::Contain))
-            })
-            .when(self.image.is_none(), |view| {
-                view.child(match self.language {
-                    InterfaceLanguage::English => "Waiting for the selected window…",
-                    InterfaceLanguage::Russian => "Ожидаем выбранное окно…",
-                })
-            })
-            .when_some(self.approved_answer.as_ref(), |view, answer| {
-                view.child(
-                    div()
-                        .id("approved-presentation-answer")
-                        .absolute()
-                        .left_4()
-                        .right_4()
-                        .bottom_4()
-                        .max_h(relative(0.45))
-                        .overflow_y_scroll()
-                        .rounded_md()
-                        .bg(rgb(0x161a23))
-                        .p_3()
-                        .whitespace_normal()
-                        .child(answer.text.clone()),
-                )
-            })
+            .bg(rgb(palette.canvas));
+        let Some(image) = self.image.clone() else {
+            let scale = typeset::layout(size, 1., false).scale;
+            let words = match self.language {
+                InterfaceLanguage::English => "Nothing is shown right now",
+                InterfaceLanguage::Russian => "Сейчас ничего не показывается",
+            };
+            return page.child(typeset::empty(words, scale, palette));
+        };
+        let natural = image.size(0);
+        let aspect = natural.width.0 as f32 / natural.height.0.max(1) as f32;
+        let layout = typeset::layout(size, aspect, self.approved_answer.is_some());
+        let (Some(answer), Some(room)) = (&self.approved_answer, layout.answer) else {
+            return page.child(picture(image, layout.picture, 0.));
+        };
+        let set = answer.set(room.size, layout.scale, window);
+        let [shown, words] = set.settle(layout, room);
+        page.child(picture(image, shown, typeset::CORNER * layout.scale))
+            .child(
+                div()
+                    .absolute()
+                    .left(words.left())
+                    .top(words.top())
+                    .w(words.size.width)
+                    .h(words.size.height)
+                    .child(set.draw(palette)),
+            )
     }
 }
 

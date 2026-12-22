@@ -54,10 +54,15 @@ impl From<DesktopChatGptPlanError> for Failure {
             Error::Provider(Plan::RateLimited { .. }) => WireFailure::RateLimited,
             Error::Provider(Plan::Unauthorized { .. }) => WireFailure::AccessDenied,
             Error::Provider(Plan::ModelUnavailable) => WireFailure::ModelUnavailable,
-            Error::Provider(Plan::Network | Plan::Unavailable { .. } | Plan::TimedOut) => {
-                WireFailure::Connection
+            Error::Provider(Plan::Network | Plan::Unavailable { .. }) => WireFailure::Connection,
+            Error::Provider(Plan::TimedOut) => WireFailure::TimedOut,
+            Error::Provider(Plan::Rejected { .. }) => WireFailure::RequestRejected,
+            Error::Provider(Plan::MalformedStream) => WireFailure::MalformedStream,
+            Error::Provider(Plan::ProviderFailure) => WireFailure::GenerationFailed,
+            Error::Settings(_) => WireFailure::Settings,
+            Error::Provider(Plan::Interrupted) | Error::VerificationFailed => {
+                WireFailure::VerificationFailed
             }
-            Error::VerificationFailed => WireFailure::VerificationFailed,
             _ => WireFailure::Other(error.to_string()),
         })
     }
@@ -83,7 +88,8 @@ enum Outcome<T> {
 
 pub(super) fn run() -> anyhow::Result<()> {
     let mut output = io::stdout().lock();
-    let (store, owner) = match open_owner() {
+    let interaction = Arc::new(KeychainInteraction::default());
+    let (store, owner) = match open_owner(interaction.clone()) {
         Ok(settings) => settings,
         Err(error) => return finish_channel(report_failure(&mut output, error)),
     };
@@ -94,17 +100,17 @@ pub(super) fn run() -> anyhow::Result<()> {
     std::thread::Builder::new()
         .name("freely-chatgpt-settings-input".into())
         .spawn(move || read_commands(sender))?;
-    finish_channel(runtime.block_on(serve(owner, &store, commands, &mut output)))
+    finish_channel(runtime.block_on(serve(owner, &store, &interaction, commands, &mut output)))
 }
 
-fn open_owner() -> Result<(DesktopSettingsStore, DesktopChatGptPlan), Failure> {
+fn open_owner(
+    interaction: Arc<KeychainInteraction>,
+) -> Result<(DesktopSettingsStore, DesktopChatGptPlan), Failure> {
     if !DESKTOP_RELEASE {
         return Err(Failure(WireFailure::DesktopRequired));
     }
     let directory = application_directory().map_err(DesktopChatGptPlanError::from)?;
-    let interaction = Arc::new(KeychainInteraction::default());
-    // The helper has no AppKit loop. A locked or unavailable vault should
-    // fail the settings operation without opening a native dialog.
+    // Background operations never open a Keychain dialog.
     if !interaction.set_suppressed(true).unwrap_or(false) {
         return Err(Failure(WireFailure::VaultInteraction));
     }
@@ -150,6 +156,7 @@ fn read_commands(sender: mpsc::Sender<Input>) {
 async fn serve(
     mut owner: DesktopChatGptPlan,
     store: &DesktopSettingsStore,
+    interaction: &KeychainInteraction,
     mut commands: mpsc::Receiver<Input>,
     output: &mut impl Write,
 ) -> io::Result<()> {
@@ -160,15 +167,27 @@ async fn serve(
             Input::Command(command) => command,
             Input::Invalid => return report_invalid(output),
         };
-        // Keep cleanup available, even when this copy cannot admit the
-        // protected meeting owner. Never spend a sample on an unusable route.
-        if !matches!(
-            command,
-            Command::Inspect | Command::CancelPending | Command::Disconnect { .. }
-        ) && !settings_can_use_plan()
-        {
+        // Inspection only returns registration metadata and availability.
+        // A standalone invocation cannot even cancel or revoke a user's grant.
+        if !matches!(command, Command::Inspect) && !settings_can_use_plan() {
             report_failure(output, Failure(WireFailure::SignedBuildRequired))?;
             continue;
+        }
+        // Only an explicit, foreground retry can ask macOS for access. Restore
+        // suppression before renewal, writes, or accepting another command.
+        if let Command::RequestKeychainAccess { account_id } = &command {
+            if !interaction.set_suppressed(false).unwrap_or(false) {
+                return report_failure(output, Failure(WireFailure::VaultInteraction));
+            }
+            let result =
+                parse_account(account_id).and_then(|id| owner.resume(id).map_err(Failure::from));
+            if !interaction.set_suppressed(true).unwrap_or(false) {
+                return report_failure(output, Failure(WireFailure::VaultInteraction));
+            }
+            if let Err(error) = result {
+                report_failure(output, error)?;
+                continue;
+            }
         }
         let signing_in = matches!(
             &command,
@@ -309,7 +328,7 @@ async fn execute(
             let choice = DesktopChatGptSignInChoice::ExistingAccount(parse_account(&account_id)?);
             return Ok(Reply::SignIn(Box::new(owner.begin(choice).await?)));
         }
-        Command::Profile { account_id } => {
+        Command::RequestKeychainAccess { account_id } | Command::Profile { account_id } => {
             let account = parse_account(&account_id)?;
             owner.check_account_grant(account).await?;
             profile(owner, account)?

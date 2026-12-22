@@ -116,6 +116,12 @@ impl ScreenGrant {
         }
     }
 
+    /// Whether an approved picture's permission still stands, and with it
+    /// what the answers say about it.
+    fn keeps_answers(&self) -> bool {
+        matches!(self, Self::Manual(event) if !event.is_signalled())
+    }
+
     async fn wait_for_revocation(&self) {
         match self {
             Self::None => std::future::pending().await,
@@ -232,25 +238,35 @@ impl CommandReader<'_> {
                 Command::EditAnswer { generation, edit } if self.has_answers => {
                     meeting.edit_answer(generation, edit, &self.runtime);
                 }
+                Command::ReviewScreen if self.has_answers => {
+                    if self.screen.keeps_answers() {
+                        meeting.review_screen(&self.runtime);
+                    } else {
+                        self.revoke_screen();
+                    }
+                }
                 Command::VisualQuestion(request) if self.has_answers => {
                     let id = request.id;
-                    self.revoke_screen();
-                    if let Some(event) = receive_visual_question(
+                    if !self.screen.keeps_answers() {
+                        self.revoke_screen();
+                    }
+                    let approved = receive_visual_question(
                         meeting,
                         self.owner,
                         &mut reader,
                         request,
                         &self.runtime,
                     )
-                    .await?
-                    {
-                        self.screen = ScreenGrant::Manual(event);
+                    .await?;
+                    let accepted = approved.is_some();
+                    match approved {
+                        // Withdrawing this permission withdraws the last one
+                        // as well, so only this one is watched.
+                        Some(event) => self.screen = ScreenGrant::Manual(event),
+                        None => self.revoke_screen(),
                     }
                     self.receipts
-                        .send(Observation::VisualQuestion {
-                            id,
-                            accepted: matches!(self.screen, ScreenGrant::Manual(_)),
-                        })
+                        .send(Observation::VisualQuestion { id, accepted })
                         .await?;
                 }
                 Command::EnableAutomatic(grant) if self.has_answers => {

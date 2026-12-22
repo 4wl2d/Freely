@@ -1,18 +1,19 @@
-//! Mirror one displayed answer and only the control identities required by
-//! the panel. The original question and any hidden replacement text stay in
-//! the child process.
+//! Mirror one displayed answer, the summary that can be saved and only the
+//! control identities required by the panel. The original question and any
+//! other hidden replacement text stay in the child process.
 
 use super::{invalid_observation, valid_error};
 use crate::windows_app::session::wire_types::{
     WireAnswerRetry, WireAppError, WireGenerationIdentity,
 };
-use freely_app::{AnswerControls, AnswerRetry, AnswerSlice, AppStateSlices};
+use freely_app::{AnswerControls, AnswerRetry, AnswerSlice, AppStateSlices, WrittenSummary};
 use freely_core::{
     AnswerLifecycle, AppError, GenerationId, GenerationIdentity, MeetingPeriod, QuestionState,
     QuestionTrigger, TokenUsage,
 };
 use serde::{Deserialize, Serialize};
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Serialize, Deserialize)]
@@ -26,9 +27,22 @@ pub(in crate::windows_app::session) struct AnswerObservation {
     replacement_stop: Option<StopIdentity>,
     #[serde(default)]
     can_detail: bool,
+    /// The newest answer started by itself, so it is no reply to a request.
+    #[serde(default)]
+    automatic: bool,
     stop: Option<GenerationId>,
     retry: Option<AnswerRetryObservation>,
-    summary_period: Option<(Duration, Duration)>,
+    /// The last one that the meeting wrote, also after a newer answer took its
+    /// place or behind a pinned one.
+    #[serde(default)]
+    written_summary: Option<SummaryObservation>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SummaryObservation {
+    generation: GenerationId,
+    period: (Duration, Duration),
+    text: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,13 +94,22 @@ impl From<&AnswerSlice> for AnswerObservation {
                 })
                 .map(|next| StopIdentity(next.identity)),
             can_detail: slice.can_detail(),
+            automatic: slice.controls.automatic,
             stop: slice.controls.stop,
             retry: slice
                 .controls
                 .retry
                 .filter(|_| !slice.presentation.is_pinned())
                 .map(AnswerRetryObservation),
-            summary_period: slice.completed_summary().map(|(period, _)| period.bounds()),
+            written_summary: slice
+                .written_summary
+                .as_deref()
+                .filter(|summary| !summary.text.trim().is_empty())
+                .map(|summary| SummaryObservation {
+                    generation: summary.generation,
+                    period: summary.period.bounds(),
+                    text: summary.text.clone(),
+                }),
         }
     }
 }
@@ -98,12 +121,18 @@ impl AnswerObservation {
         if let Some(answer) = self.displayed {
             answer.restore(&mut slice)?;
         }
-        if let Some((start, end)) = self.summary_period {
-            let lookback = end.checked_sub(start).ok_or_else(invalid_observation)?;
-            slice = slice
-                .with_completed_summary_period(MeetingPeriod::trailing(end, lookback))
-                .ok_or_else(invalid_observation)?;
-        }
+        slice.written_summary = self
+            .written_summary
+            .map(|summary| summary.restore(slice.presentation.maximum_answer_bytes))
+            .transpose()?
+            .map(Arc::new);
+        // More detail is never offered for a summary.
+        let summed_up = slice.written_summary.as_ref().is_some_and(|summary| {
+            slice
+                .presentation
+                .displayed()
+                .is_some_and(|answer| answer.id() == summary.generation)
+        });
         if self.frozen {
             if slice.presentation.displayed().is_none() {
                 return Err(invalid_observation());
@@ -116,7 +145,7 @@ impl AnswerObservation {
             }
         }
         slice.controls = controls;
-        if self.can_detail && (!slice.can_detail() || self.summary_period.is_some()) {
+        if self.can_detail && (!slice.can_detail() || summed_up) {
             return Err(invalid_observation());
         }
         slices.answer.send_replace(slice);
@@ -171,6 +200,22 @@ impl AnswerObservation {
             retry,
             can_detail: self.can_detail,
             new_answer_available: self.new_answer_available,
+            automatic: self.automatic,
+        })
+    }
+}
+
+impl SummaryObservation {
+    fn restore(self, maximum_bytes: usize) -> io::Result<WrittenSummary> {
+        let (start, end) = self.period;
+        let lookback = end.checked_sub(start).ok_or_else(invalid_observation)?;
+        if self.text.trim().is_empty() || self.text.len() > maximum_bytes {
+            return Err(invalid_observation());
+        }
+        Ok(WrittenSummary {
+            generation: self.generation,
+            period: MeetingPeriod::trailing(end, lookback),
+            text: self.text,
         })
     }
 }
@@ -248,6 +293,7 @@ mod tests {
         answer.presentation.begin(identity, question);
         assert!(answer.presentation.append("Panel answer", identity));
         answer.controls.stop = Some(identity.generation_id);
+        answer.controls.automatic = true;
         answer.diagnostics.status = "Synthetic private diagnostic".to_string();
         let slices = AppStateSlices::new();
         let encode = |answer: &AnswerSlice| {
@@ -265,6 +311,7 @@ mod tests {
         {
             let mirrored = slices.answer.borrow();
             assert_eq!(mirrored.controls.stop, Some(identity.generation_id));
+            assert!(mirrored.controls.automatic, "nobody asked for it");
             let displayed = mirrored.presentation.displayed().unwrap();
             assert_eq!(displayed.identity, identity);
             assert_eq!(displayed.lifecycle, AnswerLifecycle::Streaming);
@@ -374,31 +421,53 @@ mod tests {
     }
 
     #[test]
-    fn completed_summary_period_round_trips_exactly() {
-        let mut answer = AnswerSlice::default();
-        let question = QuestionState::manual("Synthetic summary request");
-        let identity =
-            GenerationIdentity::new(SessionEpoch::new(3), question.id, question.revision);
-        answer.presentation.begin(identity, question);
-        assert!(answer.presentation.append("Summary", identity));
-        assert!(answer
-            .presentation
-            .finish(identity, AnswerLifecycle::Completed, None, None));
-        let period = MeetingPeriod::trailing(Duration::new(480, 103), Duration::new(300, 1));
-        let frame = Observation::Answer(AnswerObservation::from(
-            &answer.with_completed_summary_period(period).unwrap(),
-        ));
-        let Observation::Answer(decoded) =
-            serde_json::from_slice(&serde_json::to_vec(&frame).unwrap()).unwrap()
-        else {
-            panic!("expected an answer observation");
-        };
+    fn a_written_summary_survives_other_answers_and_goes_when_it_is_cleared() {
         let slices = AppStateSlices::new();
-        decoded.apply(&slices).unwrap();
-        assert_eq!(
-            slices.answer.borrow().completed_summary(),
-            Some((period, "Summary"))
-        );
+        let mirrored = |answer: &AnswerSlice| {
+            let frame = serde_json::to_vec(&AnswerObservation::from(answer)).unwrap();
+            serde_json::from_slice::<AnswerObservation>(&frame)
+                .unwrap()
+                .apply(&slices)
+                .map(|()| slices.answer.borrow().written_summary.clone())
+        };
+        let answered = |answer: &mut AnswerSlice, words: &str| {
+            let question = QuestionState::manual("Synthetic request");
+            let identity =
+                GenerationIdentity::new(SessionEpoch::new(3), question.id, question.revision);
+            answer.presentation.begin(identity, question);
+            assert!(answer.presentation.append(words, identity));
+            let done = AnswerLifecycle::Completed;
+            assert!(answer.presentation.finish(identity, done, None, None));
+            identity.generation_id
+        };
+        let period = MeetingPeriod::trailing(Duration::new(480, 103), Duration::new(300, 1));
+        // It was written behind a pinned answer, and then another one came.
+        let mut answer = AnswerSlice::default();
+        answered(&mut answer, "Pinned");
+        answer.presentation.pin();
+        let summary = Arc::new(WrittenSummary {
+            generation: answered(&mut answer, "What was decided"),
+            period,
+            text: "What was decided".into(),
+        });
+        answer.written_summary = Some(Arc::clone(&summary));
+        assert_eq!(mirrored(&answer).unwrap(), Some(Arc::clone(&summary)));
+        answered(&mut answer, "Automatic");
+        assert_eq!(mirrored(&answer).unwrap(), Some(Arc::clone(&summary)));
+        // The process that wrote it can go, and it is still there to save.
+        mark_disconnected(&slices);
+        assert_eq!(slices.answer.borrow().written_summary, Some(summary));
+        assert_eq!(mirrored(&AnswerSlice::default()).unwrap(), None);
+
+        let mut backwards = AnswerObservation::from(&answer);
+        let (start, end) = period.bounds();
+        backwards.written_summary.as_mut().unwrap().period = (end, start);
+        assert!(backwards.apply(&slices).is_err());
+        let mut overlong = AnswerObservation::from(&answer);
+        overlong.written_summary.as_mut().unwrap().text =
+            "x".repeat(answer.presentation.maximum_answer_bytes + 1);
+        assert!(overlong.apply(&slices).is_err());
+        assert_eq!(slices.answer.borrow().written_summary, None);
     }
 
     #[test]

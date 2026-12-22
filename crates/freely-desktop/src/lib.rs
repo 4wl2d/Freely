@@ -12,14 +12,16 @@ mod connections;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub use connections::{
     answer_check, chatgpt_plan, cloud_speech, custom_answer, grok_build, local_speech,
+    official_page,
 };
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod ui;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub use ui::{
-    action_menu, answer_actions, answer_preferences, audio_actions, onboarding, profiles,
-    quick_actions,
+    action_menu, answer_actions, answer_preferences, answer_text, audio_actions, backdrop, ending,
+    horizon, icons, kit, model_list, onboarding, page, profiles, prose, quick_actions, text_room,
+    theme,
 };
 
 #[cfg(target_os = "macos")]

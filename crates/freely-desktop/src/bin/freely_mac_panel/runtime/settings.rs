@@ -2,22 +2,24 @@
 //! SettingsWindow. Closing or replacing it invalidates its queued controls.
 
 use super::{publish, publish_if_some, PanelRuntime};
-use crate::appearance::{self, DEFAULT_REM};
+use crate::appearance::DEFAULT_REM;
 use crate::model::ModelPreparation;
 use crate::native::{InstructionsHost, NativePanel};
 use crate::settings_window::{
-    SettingsControl, SettingsScope, SettingsSection, SettingsWindow, SharingPreparation,
+    GuardChoice, InterfaceChange, PendingLeave, SettingsControl, SettingsScope, SettingsSection,
+    SettingsWindow, SharingPreparation,
 };
 use crate::view::answer_models_settings::{AnswerLanguageControl, SavedOptions};
 use crate::view::cloud_speech_ui::Action as CloudSpeechAction;
-use crate::view::meeting_context::Action as MeetingContextAction;
+use crate::view::meeting_context::{Action as MeetingContextAction, LeaveSave};
 use crate::view::whisper_language::WhisperLanguageControl;
+use crate::view::PanelView;
 use crate::Message;
 use anyhow::ensure;
 use freely_mac_host::protocol::{
     DisplayShareRecovery, HintShortcutError, HintShortcutState, LanguageSaveError,
     MeetingContextSaveFailure, MeetingContextSettings, MeetingLanguage, PanelEvent,
-    PanelOpacityError, TextSizeError, WhisperLanguage,
+    PanelOpacityError, ShellAction, TextSizeError, ToggleShortcutState, WhisperLanguage,
 };
 use freely_storage::{DesktopLocalSpeechModel, PreferencesError};
 use gpui::{px, AsyncApp, WindowId};
@@ -40,9 +42,11 @@ impl PanelRuntime {
         if !self.desktop || self.hidden || scope.is_meeting_only() != self.session_running(cx)? {
             return Ok(());
         }
-        if let Some(opened) = &mut self.settings {
-            if !scope.is_meeting_only() && !opened.scope().is_meeting_only() {
-                opened.focus(cx)?;
+        if self.settings.is_some() {
+            // Also a meeting's window that outlived the meeting while its
+            // Hide for display sharing is pending, as Show Settings does.
+            if scope.fronts_open_window() {
+                self.front_settings(cx)?;
             }
             return Ok(());
         }
@@ -53,10 +57,13 @@ impl PanelRuntime {
         }
         match SettingsWindow::open(self.window, scope, cx, self.mtm, &self.send) {
             Ok(Some(opened)) => {
-                // A floating panel would cover a normal Settings window.
-                self.panel.window.orderOut(None);
+                // A shortcut or the status item can open Settings before
+                // mouse-up. Retire the guides and save the still-visible frame.
+                self.panel.cancel_drag();
+                self.end_drag()?;
                 let id = opened.id();
                 self.settings = Some(opened);
+                self.make_room_for_settings(cx, scope)?;
                 if let Some(section) =
                     section.filter(|section| *section != SettingsSection::Interface)
                 {
@@ -73,20 +80,169 @@ impl PanelRuntime {
         Ok(())
     }
 
+    /// A floating panel would cover a normal Settings window, so it leaves
+    /// the screen until Settings closes. A call goes on meanwhile: its panel
+    /// becomes the strip, with its state, its answers and Pause in reach.
+    fn make_room_for_settings(
+        &mut self,
+        cx: &mut AsyncApp,
+        scope: SettingsScope,
+    ) -> anyhow::Result<()> {
+        if scope.is_meeting_only() {
+            let is_strip = |view: &PanelView, _: &gpui::App| view.compact_meeting;
+            let before = self.window.read_with(cx, is_strip)?;
+            self.set_compact(cx, true)?;
+            if self.window.read_with(cx, is_strip)? {
+                self.folded_for_settings = !before;
+                return Ok(());
+            }
+        }
+        self.panel.window.orderOut(None);
+        Ok(())
+    }
+
+    /// Gives a call its full panel back once Settings is gone, unless the
+    /// person chose another size meanwhile.
+    pub(super) fn unfold_after_settings(&mut self, cx: &mut AsyncApp) -> anyhow::Result<()> {
+        if std::mem::take(&mut self.folded_for_settings) {
+            self.set_compact(cx, false)?;
+        }
+        Ok(())
+    }
+
+    /// Closes the Settings window of a call, so the full panel can take its
+    /// place, and says which app had the keyboard before. `None` while
+    /// Settings waits for the host to hide both windows.
+    pub(super) fn leave_meeting_settings(
+        &mut self,
+        cx: &mut AsyncApp,
+    ) -> anyhow::Result<Option<Option<i32>>> {
+        let Some(opened) = &self.settings else {
+            return Ok(None);
+        };
+        if opened.scope() == SettingsScope::MeetingPrivacy && !self.can_close_settings(cx)? {
+            return Ok(None);
+        }
+        // A pending answer-language save stays bound to its request.
+        let previous = opened.previous_frontmost();
+        self.close_settings(cx)?;
+        Ok(Some(previous))
+    }
+
+    /// ⌘, opens Settings, and in a meeting the part that a meeting allows.
+    /// The strip opens into the panel first, as it does for Actions.
+    pub(super) fn settings_shortcut(
+        &mut self,
+        cx: &mut AsyncApp,
+        running: bool,
+    ) -> anyhow::Result<()> {
+        if !running {
+            let general = SettingsSection::Interface;
+            self.window
+                .update(cx, |view, _, _| view.settings_retry = Some(general))?;
+            return self.open_settings(cx, SettingsScope::Preparation, Some(general));
+        }
+        if self.desktop && self.settings.is_none() && self.panel.window.isVisible() {
+            self.set_compact(cx, false)?;
+        }
+        self.open_settings(cx, SettingsScope::MeetingPrivacy, None)
+    }
+
+    /// Brings the open Settings window forward and makes room for it, as when
+    /// Settings opens.
+    fn front_settings(&mut self, cx: &mut AsyncApp) -> anyhow::Result<()> {
+        let Some(opened) = &mut self.settings else {
+            return Ok(());
+        };
+        let scope = opened.scope();
+        opened.focus(cx)?;
+        self.panel.cancel_drag();
+        self.end_drag()?;
+        self.make_room_for_settings(cx, scope)
+    }
+
     pub(super) fn dismiss_settings(
         &mut self,
         cx: &mut AsyncApp,
         id: WindowId,
     ) -> anyhow::Result<()> {
-        if !self.hidden
-            && self
+        if self.hidden
+            || !self
                 .settings
                 .as_ref()
                 .is_some_and(|settings| settings.id() == id)
-            && self.can_close_settings(cx)?
-            && self.close_settings(cx)?
         {
+            return Ok(());
+        }
+        // An open context editor with unsaved edits asks first. A close
+        // during a save is remembered and finishes when the save does.
+        let host = self.settings.as_ref();
+        let waiting = self.window.update(cx, |view, _, cx| {
+            // A save chosen from the leave question is running: close when
+            // it succeeds instead of asking again.
+            if let Some(settings) = view.settings.as_mut().filter(|settings| {
+                matches!(
+                    settings.leave,
+                    Some(PendingLeave::SaveThenClose | PendingLeave::SaveThenSection(_))
+                )
+            }) {
+                settings.leave = Some(PendingLeave::SaveThenClose);
+                cx.notify();
+                return true;
+            }
+            if host.is_some_and(|host| view.guard_leave(PendingLeave::Close, host)) {
+                cx.notify();
+                return true;
+            }
+            // Any earlier question is answered: the editor is closed. A
+            // pending Hide for display sharing still refuses the close.
+            let saving = view.settings_saving();
+            if let Some(settings) = view.settings.as_mut() {
+                let leave = (saving && settings.sharing != SharingPreparation::Pending)
+                    .then_some(PendingLeave::CloseAfterSave);
+                if settings.leave != leave {
+                    settings.leave = leave;
+                    cx.notify();
+                }
+            }
+            saving
+        })?;
+        if !waiting && self.can_close_settings(cx)? && self.close_settings(cx)? {
+            self.unfold_after_settings(cx)?;
             self.panel.show()?;
+        }
+        Ok(())
+    }
+
+    /// Finish a close that waited for a save. A failed save keeps Settings
+    /// open so its error stays readable.
+    fn close_after_save(&mut self, cx: &mut AsyncApp, saved: bool) -> anyhow::Result<()> {
+        let Some(id) = self.settings.as_ref().map(SettingsWindow::id) else {
+            return Ok(());
+        };
+        let close = self.window.update(cx, |view, _, cx| {
+            let Some(settings) = view
+                .settings
+                .as_mut()
+                .filter(|settings| settings.leave == Some(PendingLeave::CloseAfterSave))
+            else {
+                return false;
+            };
+            if !saved {
+                settings.leave = None;
+                cx.notify();
+                return false;
+            }
+            if view.settings_saving() {
+                return false;
+            }
+            if let Some(settings) = &mut view.settings {
+                settings.leave = None;
+            }
+            true
+        })?;
+        if close {
+            self.dismiss_settings(cx, id)?;
         }
         Ok(())
     }
@@ -132,6 +288,14 @@ impl PanelRuntime {
                 "the settings save sheet remained visible"
             );
             settings.close(cx)?;
+            // Settings asks people to close it and choose Refresh settings,
+            // so the panel offers that again even if it was dismissed.
+            self.window.update(cx, |view, _, cx| {
+                if view.reload_dismissed {
+                    view.reload_dismissed = false;
+                    cx.notify();
+                }
+            })?;
             // ParentClosed can race cancellation. Always close the native window first.
             let _ = publish(&PanelEvent::TestDisplayShareRecovery {
                 revision: self.revision,
@@ -145,6 +309,7 @@ impl PanelRuntime {
     pub(super) fn reveal(&mut self, cx: &mut AsyncApp, revision: u64) -> anyhow::Result<()> {
         if revision == self.revision && (self.settings.is_none() || self.can_close_settings(cx)?) {
             self.close_settings(cx)?;
+            self.unfold_after_settings(cx)?;
             self.panel.show()?;
         }
         Ok(())
@@ -162,14 +327,151 @@ impl PanelRuntime {
         }
         match control {
             Select(_, section) => self.select_section(cx, id, section)?,
-            Done(_)
+            ChooseLanguage(_, language) => {
+                let changed = self.window.update(cx, |view, _, cx| {
+                    let changed = view.choose_interface_language(id, language);
+                    if changed {
+                        cx.notify();
+                    }
+                    changed
+                })?;
+                if changed {
+                    if let Some(settings) = &self.settings {
+                        settings.set_language(language);
+                    }
+                    let _ = self.send.send(Message::IdleMenuLanguageChanged(language));
+                }
+            }
+            EnableShortcuts(_) => {
                 if self
                     .window
-                    .read_with(cx, |view, _| view.interface_visible())? =>
-            {
-                self.dismiss_settings(cx, id)?
+                    .read_with(cx, |view, _| view.interface_visible())?
+                {
+                    publish(&PanelEvent::Action(ShellAction::EnableShortcuts))?;
+                }
             }
-            Done(_) => {}
+            ChooseAnswerOption(_, revision, choice) => self.window.update(cx, |view, _, cx| {
+                if !view.can_edit_answer_models(id) {
+                    return;
+                }
+                let Some(settings) = &mut view.settings else {
+                    return;
+                };
+                if let Some(saved) = settings
+                    .answer_options
+                    .as_ref()
+                    .filter(|saved| saved.revision == revision && saved.allows_choice(choice))
+                {
+                    settings.answer_options = saved.choose(choice);
+                    settings.answer_options_failed = settings.answer_options.is_none();
+                    cx.notify();
+                }
+            })?,
+            ToggleConnections(_) => self.window.update(cx, |view, _, cx| {
+                if let Some(settings) = &mut view.settings {
+                    settings.more_connections = !settings.more_connections;
+                    cx.notify();
+                }
+            })?,
+            ConfirmDisconnect(_, editor) => self.window.update(cx, |view, _, cx| {
+                // Cancel always works; asking again needs the same checks as
+                // opening the editor, against the connection in use now.
+                let allowed = match editor {
+                    None => view.settings.as_ref().is_some_and(|settings| {
+                        settings.section == SettingsSection::AnswerModels
+                            && settings.disconnect.is_some()
+                    }),
+                    Some(editor) => {
+                        view.can_edit_answer_models(id) && view.answer_route_is_active(editor)
+                    }
+                };
+                if let Some(settings) = view.settings.as_mut().filter(|_| allowed) {
+                    settings.disconnect = editor;
+                    cx.notify();
+                }
+            })?,
+            CancelPrivacyTest(_) => {
+                let cancelled = self.window.update(cx, |view, _, cx| {
+                    let visible = view.settings.as_ref().is_some_and(|settings| {
+                        settings.section == SettingsSection::Privacy
+                            && settings.sharing != SharingPreparation::Pending
+                    });
+                    if !visible || !view.display_share_recovery.checking {
+                        return false;
+                    }
+                    view.display_share_recovery.checking = false;
+                    view.display_share_recovery.unlock_tested = false;
+                    view.display_share_recovery.show_tested = false;
+                    cx.notify();
+                    true
+                })?;
+                if cancelled {
+                    publish(&PanelEvent::TestDisplayShareRecovery {
+                        revision: self.revision,
+                        enabled: false,
+                    })?;
+                }
+            }
+            ReloadContext(_) => {
+                if let Some(host) = &self.settings {
+                    self.window.update(cx, |view, _, cx| {
+                        if !view.session_running
+                            && view.settings.as_ref().is_some_and(|settings| {
+                                settings.section == SettingsSection::ContextAndInstructions
+                            })
+                        {
+                            view.reload_meeting_context(host);
+                            cx.notify();
+                        }
+                    })?;
+                }
+            }
+            CheckUpdates(_) => {
+                if self.window.read_with(cx, |view, _| {
+                    !view.session_running
+                        && view
+                            .settings
+                            .as_ref()
+                            .is_some_and(|settings| settings.section == SettingsSection::About)
+                })? {
+                    let _ = self.send.send(Message::CheckUpdates);
+                }
+            }
+            OpenReleases(_) => {
+                if self.window.read_with(cx, |view, _| {
+                    view.settings
+                        .as_ref()
+                        .is_some_and(|settings| settings.section == SettingsSection::About)
+                })? {
+                    cx.update(|cx| cx.open_url(freely_desktop::updates::RELEASES_URL))?;
+                }
+            }
+            ResolveGuard(_, choice) => self.resolve_guard(cx, id, choice)?,
+            // Prepare's Show Settings, while this window holds its choices.
+            Show(_) => {
+                if self
+                    .window
+                    .read_with(cx, |view, _| view.settings_hold_setup())?
+                {
+                    self.front_settings(cx)?;
+                }
+            }
+            // Done sits in the footer of every section. It closes the
+            // window as its close button does, asking first about an
+            // editor with unsaved edits.
+            Done(_) => self.dismiss_settings(cx, id)?,
+            Interface(_, InterfaceChange::PositionLock { locked }) => {
+                let begun = self.window.update(cx, |view, _, cx| {
+                    let begun = view.begin_position_lock(id, locked);
+                    if begun {
+                        cx.notify();
+                    }
+                    begun
+                })?;
+                if begun {
+                    self.save_position_lock(locked)?;
+                }
+            }
             Interface(_, change) => {
                 let event = self.window.update(cx, |view, _, cx| {
                     let event = view.edit_interface(id, change);
@@ -193,6 +495,7 @@ impl PanelRuntime {
                 })?;
             }
             ConfigureCloudSpeech(_) => {
+                let previous = self.settings_frontmost();
                 if self.window.read_with(cx, |view, _| {
                     view.can_close_settings()
                         && !view.session_running
@@ -201,25 +504,27 @@ impl PanelRuntime {
                         })
                 })? && self.close_settings(cx)?
                 {
-                    self.panel.show()?;
-                    let _ = self
-                        .send
-                        .send(Message::CloudSpeech(CloudSpeechAction::Open));
+                    self.open_editor_for_settings(
+                        cx,
+                        previous,
+                        SettingsSection::SoundAndSpeech,
+                        Message::CloudSpeech(CloudSpeechAction::Open),
+                    )?;
                 }
             }
             OpenAnswerEditor(_, editor) => {
-                let previous = self
-                    .settings
-                    .as_ref()
-                    .and_then(SettingsWindow::previous_frontmost);
+                let previous = self.settings_frontmost();
                 if self
                     .window
                     .read_with(cx, |view, _| view.can_edit_answer_models(id))?
                     && self.close_settings(cx)?
                 {
-                    self.panel.show()?;
-                    self.panel.focus_after_settings_handoff(previous);
-                    let _ = self.send.send(editor.open());
+                    self.open_editor_for_settings(
+                        cx,
+                        previous,
+                        SettingsSection::AnswerModels,
+                        editor.open(),
+                    )?;
                 }
             }
             EditAnswerOption(_, revision, action) => self.window.update(cx, |view, _, cx| {
@@ -235,6 +540,7 @@ impl PanelRuntime {
                     .filter(|saved| saved.revision == revision)
                 {
                     settings.answer_options = saved.edit(action);
+                    settings.answer_options_failed = settings.answer_options.is_none();
                     cx.notify();
                 }
             })?,
@@ -269,19 +575,153 @@ impl PanelRuntime {
         Ok(())
     }
 
+    /// The app that was in front before Settings, to return to later.
+    fn settings_frontmost(&self) -> Option<i32> {
+        self.settings
+            .as_ref()
+            .and_then(SettingsWindow::previous_frontmost)
+    }
+
+    /// Opens a setup editor in the panel for the Settings window, which has
+    /// just closed, and records that Settings opened it: its Back reads
+    /// Back to Settings and opens `section` again. The panel takes the
+    /// keyboard from Settings, so Tab and Escape work in every editor. The
+    /// editor opens through its usual message and checks; an editor that
+    /// did not open records nothing.
+    fn open_editor_for_settings(
+        &mut self,
+        cx: &mut AsyncApp,
+        previous: Option<i32>,
+        section: SettingsSection,
+        open: Message,
+    ) -> anyhow::Result<()> {
+        self.panel.show()?;
+        self.panel.focus_after_settings_handoff(previous);
+        // An editor's message always lets the runtime continue.
+        self.dispatch(cx, open)?;
+        self.window.update(cx, |view, _, cx| {
+            if view.opened_from_settings(section) {
+                cx.notify();
+            }
+        })
+    }
+
+    fn resolve_guard(
+        &mut self,
+        cx: &mut AsyncApp,
+        id: WindowId,
+        choice: GuardChoice,
+    ) -> anyhow::Result<()> {
+        let Some(host) = self.settings.as_ref() else {
+            return Ok(());
+        };
+        // An open import sheet keeps the editor until the sheet is answered.
+        let sheet = host
+            .native_window()
+            .attachedSheet()
+            .is_some_and(|sheet| sheet.isVisible());
+        let (leave, event) = self
+            .window
+            .update(cx, |view, _, cx| {
+                let settings = view
+                    .settings
+                    .as_mut()
+                    .filter(|settings| settings.id == id)?;
+                let leave = settings.leave.filter(|leave| leave.asks())?;
+                if choice != GuardChoice::KeepEditing && sheet {
+                    return None;
+                }
+                if choice == GuardChoice::KeepEditing {
+                    settings.leave = None;
+                    cx.notify();
+                    return None;
+                }
+                if host.context_composing() {
+                    // The question stays until the text is committed, so
+                    // the next press carries out the choice.
+                    view.meeting_context.finish_composition_before_editing();
+                    cx.notify();
+                    return None;
+                }
+                if let Some(settings) = view.settings.as_mut() {
+                    settings.leave = None;
+                }
+                cx.notify();
+                if choice == GuardChoice::Discard {
+                    view.meeting_context.close(host);
+                    return Some((Some(leave), None));
+                }
+                // Save: a profile saves at once, a preset save goes to the host
+                // and the close or switch waits for its result.
+                let language = view.settings_language();
+                match view.meeting_context.save_before_leaving(host, language) {
+                    LeaveSave::Done => Some((Some(leave), None)),
+                    LeaveSave::Sent(event) => {
+                        if let Some(settings) = view.settings.as_mut() {
+                            settings.leave = Some(match leave {
+                                PendingLeave::Section(section) => {
+                                    PendingLeave::SaveThenSection(section)
+                                }
+                                _ => PendingLeave::SaveThenClose,
+                            });
+                        }
+                        Some((None, Some(event)))
+                    }
+                    LeaveSave::Stay => None,
+                }
+            })?
+            .unwrap_or_default();
+        if let Some(event) = event {
+            publish(&event)?;
+        }
+        self.leave_settings_page(cx, id, leave)
+    }
+
+    /// Carry out a close or section switch that an answered question or a
+    /// finished save released.
+    fn leave_settings_page(
+        &mut self,
+        cx: &mut AsyncApp,
+        id: WindowId,
+        leave: Option<PendingLeave>,
+    ) -> anyhow::Result<()> {
+        match leave {
+            Some(PendingLeave::Close | PendingLeave::SaveThenClose) => {
+                self.dismiss_settings(cx, id)
+            }
+            Some(PendingLeave::Section(section) | PendingLeave::SaveThenSection(section)) => {
+                self.select_section(cx, id, section)
+            }
+            Some(PendingLeave::CloseAfterSave) | None => Ok(()),
+        }
+    }
+
     fn select_section(
         &mut self,
         cx: &mut AsyncApp,
         id: WindowId,
         section: SettingsSection,
     ) -> anyhow::Result<()> {
+        let host = self.settings.as_ref();
         let (leave_privacy, check_model) = self.window.update(cx, |view, _, cx| {
-            if !view.can_navigate_settings()
+            if !view.can_press_settings_tabs()
                 || !view
                     .settings
                     .as_ref()
                     .is_some_and(|settings| settings.id == id && settings.scope.allows(section))
             {
+                return (false, false);
+            }
+            if view
+                .settings
+                .as_ref()
+                .is_some_and(|settings| settings.section != section)
+                && host.is_some_and(|host| view.guard_leave(PendingLeave::Section(section), host))
+            {
+                cx.notify();
+                return (false, false);
+            }
+            if !view.can_navigate_settings() {
                 return (false, false);
             }
             let answer_options =
@@ -297,7 +737,14 @@ impl PanelRuntime {
                 settings.section == SettingsSection::Privacy && section != SettingsSection::Privacy;
             let section_changed = settings.section != section;
             settings.section = section;
+            if let Some(position) = settings.scope.tab_position(section) {
+                settings.tabs_scroll.scroll_to_item(position);
+            }
+            settings.answer_options_failed =
+                section == SettingsSection::AnswerModels && answer_options.is_none();
             settings.answer_options = answer_options;
+            settings.disconnect = None;
+            settings.leave = None;
             if section_changed {
                 view.renew_model_controls();
                 view.answer_language.renew_controls();
@@ -407,18 +854,22 @@ impl PanelRuntime {
     ) -> anyhow::Result<()> {
         self.window.update(cx, |view, _, cx| {
             if view.session_running
-                || view.cloud_speech.saved.is_some()
+                || !view
+                    .preparation
+                    .as_ref()
+                    .is_some_and(|prep| view.asks_speech_language(prep))
                 || !view.settings.as_ref().is_some_and(|settings| {
                     settings.id == id && settings.section == SettingsSection::SoundAndSpeech
                 })
             {
                 return;
             }
-            if let Some(prep) = view.preparation.as_mut().filter(|prep| {
-                !prep.local_speech_busy()
-                    && matches!(prep.local_speech, DesktopLocalSpeechModel::Whisper { .. })
-            }) {
-                prep.choices.speech_language = Some(language.preference().into());
+            if let Some(prep) = view
+                .preparation
+                .as_mut()
+                .filter(|prep| !prep.local_speech_busy())
+            {
+                prep.set_speech_language(language);
                 cx.notify();
             }
         })?;
@@ -490,7 +941,7 @@ impl PanelRuntime {
     }
 
     pub(super) fn opacity_saved(
-        &self,
+        &mut self,
         cx: &mut AsyncApp,
         result: Result<f64, PanelOpacityError>,
     ) -> anyhow::Result<()> {
@@ -499,15 +950,17 @@ impl PanelRuntime {
             view.panel_opacity.error = result.err();
             if let Ok(opacity) = result {
                 view.panel_opacity.saved = Some(opacity);
-                appearance::refresh(&self.panel.window, self.mtm, Some(opacity));
             }
             cx.notify();
         })?;
-        Ok(())
+        self.refresh_appearance(cx)?;
+        // A close that waited for this save finishes now; a failure keeps
+        // Settings open so its message stays readable.
+        self.close_after_save(cx, result.is_ok())
     }
 
     pub(super) fn text_size_saved(
-        &self,
+        &mut self,
         cx: &mut AsyncApp,
         result: Result<u8, TextSizeError>,
     ) -> anyhow::Result<()> {
@@ -523,7 +976,7 @@ impl PanelRuntime {
         if let (Some(settings), Ok(percent)) = (&self.settings, result) {
             settings.set_text_size(cx, percent)?;
         }
-        Ok(())
+        self.close_after_save(cx, result.is_ok())
     }
 
     pub(super) fn hint_status(
@@ -538,8 +991,29 @@ impl PanelRuntime {
         Ok(())
     }
 
+    /// The host registered, lost or rebound the show-or-hide shortcut. The
+    /// menu bar, Welcome and Settings say what the keys do now.
+    pub(super) fn toggle_status(
+        &mut self,
+        cx: &mut AsyncApp,
+        status: ToggleShortcutState,
+        running: bool,
+    ) -> anyhow::Result<()> {
+        if self.toggle_shortcut == Some(status) {
+            return Ok(());
+        }
+        self.toggle_shortcut = Some(status);
+        let language = self.window.update(cx, |view, _, cx| {
+            view.hint_shortcut.toggle = Some(status);
+            cx.notify();
+            view.settings_language()
+        })?;
+        self.refresh_menu(language, running);
+        Ok(())
+    }
+
     pub(super) fn hint_saved(
-        &self,
+        &mut self,
         cx: &mut AsyncApp,
         result: Result<(), HintShortcutError>,
     ) -> anyhow::Result<()> {
@@ -548,40 +1022,51 @@ impl PanelRuntime {
             view.hint_shortcut.error = result.err();
             cx.notify();
         })?;
-        Ok(())
+        self.close_after_save(cx, result.is_ok())
     }
 
     pub(super) fn answer_language_saved(
-        &self,
+        &mut self,
         cx: &mut AsyncApp,
         request_id: u64,
         result: Result<MeetingLanguage, LanguageSaveError>,
     ) -> anyhow::Result<()> {
-        self.window.update(cx, |view, _, cx| {
-            if view.answer_language.finish(request_id, result) {
+        let finished = self.window.update(cx, |view, _, cx| {
+            let finished = view.answer_language.finish(request_id, result);
+            if finished {
                 cx.notify();
             }
+            finished
         })?;
+        if finished {
+            self.close_after_save(cx, result.is_ok())?;
+        }
         Ok(())
     }
 
     pub(super) fn whisper_language_saved(
-        &self,
+        &mut self,
         cx: &mut AsyncApp,
         request_id: u64,
         result: Result<WhisperLanguage, LanguageSaveError>,
     ) -> anyhow::Result<()> {
-        self.window.update(cx, |view, _, cx| {
-            if view.preparation.as_mut().is_some_and(|prep| {
+        let saved = result.is_ok();
+        let finished = self.window.update(cx, |view, _, cx| {
+            let finished = view.preparation.as_mut().is_some_and(|prep| {
                 prep.next_whisper_language.finish(
                     request_id,
                     result,
                     &mut prep.choices.speech_language,
                 )
-            }) {
+            });
+            if finished {
                 cx.notify();
             }
+            finished
         })?;
+        if finished {
+            self.close_after_save(cx, saved)?;
+        }
         Ok(())
     }
 
@@ -630,49 +1115,72 @@ impl PanelRuntime {
         if running || self.settings.is_some() {
             return Ok(());
         }
-        let event = self.window.update(cx, |view, window, cx| {
-            if matches!(
-                action,
-                MeetingContextAction::Open | MeetingContextAction::OpenNotes
-            ) && !(self.panel.window.isVisible() && view.can_open_setup_editor())
+        self.window.update(cx, |view, window, cx| {
+            if matches!(action, MeetingContextAction::OpenNotes)
+                && !(self.panel.window.isVisible() && view.can_open_setup_editor())
             {
-                return None;
+                return;
             }
-            let language = view.preparation.as_ref()?.choices.interface_language;
+            let Some(prep) = &view.preparation else {
+                return;
+            };
+            let language = prep.choices.interface_language;
             if let MeetingContextAction::EditorTab { backwards } = action {
-                if view.meeting_context.is_open() {
-                    if backwards {
-                        window.focus_prev();
-                    } else {
-                        window.focus_next();
-                    }
-                }
-                return None;
+                view.meeting_context.tab_from_field(backwards, window, cx);
+                return;
             }
-            let event = view.meeting_context.action(action, &self.panel, language);
+            view.meeting_context
+                .notes_action(action, &self.panel, language);
+            // Start checks everything once more, with the notes in place.
+            if matches!(action, MeetingContextAction::StartWithNotes)
+                && !view.meeting_context.notes_open()
+            {
+                let _ = self.send.send(Message::RequestStartPrepared);
+            }
             cx.notify();
-            event
-        })?;
-        publish_if_some(event)?;
-        Ok(())
+        })
     }
 
     pub(super) fn context_saved(
-        &self,
+        &mut self,
         cx: &mut AsyncApp,
         result: Result<MeetingContextSettings, MeetingContextSaveFailure>,
     ) -> anyhow::Result<()> {
-        self.window.update(cx, |view, _, cx| {
+        let id = self.settings.as_ref().map(SettingsWindow::id);
+        let leave = self.window.update(cx, |view, _, cx| {
             let owner = self
                 .settings
                 .as_ref()
-                .map_or(&self.panel as &dyn InstructionsHost, |settings| {
-                    settings as &dyn InstructionsHost
-                });
+                .map(|settings| settings as &dyn InstructionsHost);
             view.meeting_context.saved(result, owner);
             cx.notify();
+            // A question about edits that are now saved no longer applies.
+            if view.meeting_context.just_saved() {
+                if let Some(settings) = view
+                    .settings
+                    .as_mut()
+                    .filter(|settings| settings.leave.is_some_and(PendingLeave::asks))
+                {
+                    settings.leave = None;
+                }
+            }
+            // Save was chosen when leaving: go on only if it succeeded. A
+            // failure keeps the editor and its error on screen.
+            let settings = view.settings.as_mut()?;
+            let leave = settings
+                .leave
+                .filter(|leave| leave.waits_for_save() && *leave != PendingLeave::CloseAfterSave)?;
+            settings.leave = None;
+            if !view.meeting_context.just_saved() {
+                return None;
+            }
+            view.meeting_context.close(owner?);
+            Some(leave)
         })?;
-        Ok(())
+        match id {
+            Some(id) => self.leave_settings_page(cx, id, leave),
+            None => Ok(()),
+        }
     }
 }
 

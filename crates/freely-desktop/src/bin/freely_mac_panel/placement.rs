@@ -1,4 +1,5 @@
 mod drag;
+mod guides;
 pub(crate) use drag::{DragHeader, PanelDrag};
 
 use crate::Message;

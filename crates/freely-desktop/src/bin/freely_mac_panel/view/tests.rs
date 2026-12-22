@@ -45,13 +45,9 @@ fn interface_changes_belong_to_the_visible_window_section_and_current_value() {
     };
     assert!(view.edit_interface(id, change).is_none());
     view.settings = Some(SettingsSurface {
-        id,
-        answer_options: None,
-        accessibility: None,
-        instructions_slot: None,
-        scope: SettingsScope::Preparation,
         section: SettingsSection::Diagnostics,
         sharing: SharingPreparation::Available,
+        ..SettingsSurface::new(id, SettingsScope::Preparation)
     });
     assert!(view.edit_interface(id, change).is_none());
     view.settings.as_mut().unwrap().section = SettingsSection::Interface;
@@ -108,8 +104,10 @@ fn answer_actions_expire_after_freeze_replacement_pause_or_route_change() {
     view.session.status = SessionStatus::Paused;
     assert!(view.answer_control(AnswerAction::Detailed).is_none());
     assert!(view.answer_control(AnswerAction::Copy).is_some());
+    // Copying hears and sends nothing, so it also works after the Mac slept.
     view.session.system_paused = true;
-    assert!(view.answer_control(AnswerAction::Copy).is_none());
+    assert!(view.answer_control(AnswerAction::Copy).is_some());
+    assert!(view.answer_control(AnswerAction::Detailed).is_none());
     view.session.system_paused = false;
     view.select_route(Route::Transcript);
     assert!(view.answer_control(AnswerAction::Copy).is_none());
@@ -261,11 +259,19 @@ fn transcript_exposes_interim_speech_and_real_gap_duration_in_both_languages() {
         scene: None,
     };
     let lines = [speech, gap];
-    for language in [MeetingLanguage::English, MeetingLanguage::Russian] {
+    for (language, gap) in [
+        (
+            MeetingLanguage::English,
+            "Others · 01:07\nLess than a second was not heard",
+        ),
+        (
+            MeetingLanguage::Russian,
+            "Собеседники · 01:07\nМеньше секунды не было слышно",
+        ),
+    ] {
         let excerpt = transcript_text(&lines, language);
         assert!(excerpt.contains("01:05"));
-        assert!(excerpt.contains("01:07–01:09"));
-        assert!(excerpt.contains("0.4"));
+        assert!(excerpt.contains(gap));
         assert!(excerpt.contains("Ready"));
     }
 }
@@ -360,11 +366,11 @@ fn meeting_status_requires_capture_readiness_before_listening() {
     };
     assert_eq!(
         meeting_status(&session, MeetingLanguage::English),
-        "Waiting for audio…"
+        "Waiting for audio"
     );
     assert_eq!(
         meeting_status(&session, MeetingLanguage::Russian),
-        "Ожидание звука…"
+        "Ждём звук"
     );
     session.capture_ready = true;
     assert_eq!(
@@ -380,13 +386,18 @@ fn meeting_status_requires_capture_readiness_before_listening() {
         SessionStatus::Paused,
     ] {
         session.status = phase;
-        assert!(meeting_status(&session, MeetingLanguage::English).contains("permission withdrawn"));
+        assert_eq!(
+            meeting_status(&session, MeetingLanguage::English),
+            "Cloud audio stopped. You can still ask about what was said."
+        );
+        assert!(meeting_status(&session, MeetingLanguage::Russian)
+            .starts_with("Отправка звука остановлена."));
     }
 }
 
 #[test]
 fn answer_status_is_hidden_when_the_error_banner_shows_the_same_message() {
-    let interrupted = "The connection was interrupted. Any partial answer has been preserved.";
+    let interrupted = "The connection broke off before the answer was finished.";
     let mut session = SessionSnapshot {
         generation_status: interrupted.into(),
         error: Some(interrupted.into()),
@@ -411,4 +422,277 @@ fn answer_status_is_hidden_when_the_error_banner_shows_the_same_message() {
         answer_status(&session),
         Some("Interrupted · partial answer")
     );
+}
+
+#[test]
+fn an_updated_answer_is_offered_only_while_the_corrected_one_is_on_screen() {
+    let generation = [7; 16];
+    let mut view = active_panel(SessionSnapshot {
+        status: SessionStatus::Running,
+        generation_status: "Selected conversation was corrected · request an updated answer".into(),
+        answer: "The launch is in May.".into(),
+        ..Default::default()
+    });
+    view.session.answer_controls.displayed = Some(generation);
+    assert!(view.can_request_updated_answer(generation));
+    // An answer withdrawn before its first word leaves the empty state.
+    view.session.answer.clear();
+    assert!(!view.can_request_updated_answer(generation));
+}
+
+#[test]
+fn settings_explains_why_it_waits_and_language_changes_need_the_visible_general_page() {
+    use super::settings::SettingsHold;
+    use crate::settings_window::{PendingLeave, SettingsScope, SettingsSection};
+    let mut view = active_panel(Default::default());
+    view.session_running = false;
+    let id = gpui::WindowId::from(1);
+    view.settings = Some(SettingsSurface::new(id, SettingsScope::Preparation));
+    assert_eq!(view.settings_navigation_hold(), None);
+    assert!(view.can_press_settings_tabs());
+
+    view.text_size.saving = true;
+    assert_eq!(view.settings_navigation_hold(), Some(SettingsHold::Saving));
+    view.settings.as_mut().unwrap().leave = Some(PendingLeave::CloseAfterSave);
+    assert_eq!(
+        view.settings_navigation_hold(),
+        Some(SettingsHold::ClosingAfterSave)
+    );
+    assert!(!view.can_press_settings_tabs());
+    view.settings.as_mut().unwrap().leave = None;
+    view.settings.as_mut().unwrap().scope = SettingsScope::MeetingAnswerLanguage;
+    assert_eq!(
+        view.settings_navigation_hold(),
+        Some(SettingsHold::SavingOnePage)
+    );
+    view.text_size.saving = false;
+    view.settings.as_mut().unwrap().scope = SettingsScope::Preparation;
+
+    // A question about the editor is only shown while the editor is open.
+    view.settings.as_mut().unwrap().leave = Some(PendingLeave::Close);
+    assert!(!view.settings_guard_visible(view.settings.as_ref().unwrap()));
+    // Save chosen from that question holds the tabs until it finishes.
+    view.settings.as_mut().unwrap().leave = Some(PendingLeave::SaveThenClose);
+    assert!(!view.can_press_settings_tabs());
+    assert_eq!(
+        view.settings_navigation_hold(),
+        Some(SettingsHold::ClosingAfterSave)
+    );
+    view.settings.as_mut().unwrap().leave =
+        Some(PendingLeave::SaveThenSection(SettingsSection::Privacy));
+    assert!(!view.can_press_settings_tabs());
+    assert_eq!(view.settings_navigation_hold(), Some(SettingsHold::Saving));
+    view.settings.as_mut().unwrap().leave = None;
+
+    let russian = MeetingLanguage::Russian;
+    view.settings.as_mut().unwrap().section = SettingsSection::Privacy;
+    assert!(!view.choose_interface_language(id, russian));
+    view.settings.as_mut().unwrap().section = SettingsSection::Interface;
+    assert!(!view.choose_interface_language(gpui::WindowId::from(2), russian));
+    assert!(!view.choose_interface_language(id, MeetingLanguage::English));
+    assert!(view.choose_interface_language(id, russian));
+    assert_eq!(view.settings_language(), russian);
+    assert!(!view.choose_interface_language(id, russian));
+    for hold in [
+        SettingsHold::Saving,
+        SettingsHold::SavingOnePage,
+        SettingsHold::ClosingAfterSave,
+        SettingsHold::Diagnostics,
+        SettingsHold::Hiding,
+    ] {
+        assert_ne!(hold.copy(MeetingLanguage::English), hold.copy(russian));
+    }
+}
+
+#[test]
+fn a_request_shows_the_answer_tab_except_in_a_transcription_only_meeting() {
+    let mut view = active_panel(SessionSnapshot {
+        status: SessionStatus::Running,
+        ..Default::default()
+    });
+    view.select_route(Route::Transcript);
+    view.meeting_ui.unseen_answer = true;
+    view.show_requested_answer();
+    assert!(matches!(view.route, Route::Answer));
+    assert!(!view.meeting_ui.unseen_answer, "the answer is on screen");
+
+    // A request made while the Presentation sheet is open keeps the sheet
+    // and the choice in it. The answer marks the Answer tab instead.
+    let status = freely_mac_host::protocol::PresentationStatus {
+        session_id: "meeting-1".into(),
+        output_revision: 1,
+        phase: freely_mac_host::protocol::PresentationPhase::Idle,
+        source: None,
+        current_answer_id: None,
+        shows_answer: false,
+    };
+    let _ = view
+        .presentation_picker
+        .action(presentation::Action::Open, Some(&status), None);
+    assert!(view.presentation_picker.is_open());
+    assert!(!view.answer_tab_selected());
+    view.show_requested_answer();
+    assert!(view.presentation_picker.is_open(), "the sheet stays");
+    assert!(!view.answer_tab_selected());
+    let mut answering = view.session.clone();
+    answering.presentation = Some(status.clone());
+    answering.answer_controls.stop = Some([3; 16]);
+    view.update_session(true, answering.clone());
+    assert!(view.presentation_picker.is_open());
+    assert!(view.meeting_ui.unseen_answer, "the Answer tab is marked");
+    // Closing the sheet shows the answer, and the mark goes with it.
+    view.presentation_picker.close();
+    view.note_answer_seen();
+    assert!(view.answer_tab_selected());
+    assert!(!view.meeting_ui.unseen_answer);
+
+    let mut view = active_panel(SessionSnapshot {
+        status: SessionStatus::Running,
+        transcription_only: true,
+        ..Default::default()
+    });
+    view.select_route(Route::Transcript);
+    view.show_requested_answer();
+    assert!(matches!(view.route, Route::Transcript));
+}
+
+#[test]
+fn a_failure_banner_on_the_page_is_not_repeated_by_the_diagnostics_banner() {
+    use super::panel::DiagnosticsShape;
+    use welcome::SetupPage;
+    let mut view = active_panel(SessionSnapshot::default());
+    view.session_running = false;
+    let show = |view: &mut PanelView, page, error: &str| {
+        view.preparation.as_mut().unwrap().change_page(page);
+        view.session.error = Some(error.into());
+        view.diagnostics_shape(false)
+    };
+    // A failed start: Prepare's banner offers Save diagnostics itself.
+    let failed = "Freely session launch: No such file or directory";
+    assert_eq!(show(&mut view, SetupPage::Preparation, failed), None);
+    assert_eq!(show(&mut view, SetupPage::Ready, failed), None);
+    // How a meeting ended has its own banner and action too.
+    view.preparation.as_mut().unwrap().meeting_ran = true;
+    for ended in [
+        "Could not confirm that ChatGPT Plan stopped sending requests.",
+        freely_mac_host::protocol::GROK_RETIREMENT_UNCONFIRMED,
+        "Freely session exited unexpectedly",
+        "Meeting cleanup exceeded two seconds.\nDisk full",
+    ] {
+        assert_eq!(show(&mut view, SetupPage::Preparation, ended), None);
+    }
+    // An ordinary error from a meeting that ran has no page banner.
+    assert_eq!(
+        show(&mut view, SetupPage::Preparation, "Disk full"),
+        Some(DiagnosticsShape::Banner)
+    );
+    view.preparation.as_mut().unwrap().meeting_ran = false;
+    // Pages without the failure banner keep the diagnostics banner.
+    assert_eq!(
+        show(&mut view, SetupPage::Audio, failed),
+        Some(DiagnosticsShape::Banner)
+    );
+    // Closing the failure brings up nothing about the same problem.
+    view.preparation.as_mut().unwrap().dismissed_error = Some(failed.into());
+    assert_eq!(show(&mut view, SetupPage::Preparation, failed), None);
+    assert_eq!(show(&mut view, SetupPage::Ready, failed), None);
+    view.preparation.as_mut().unwrap().dismissed_error = None;
+    // A failure whose fixes leave out Save diagnostics has no lone button
+    // above its headline. Actions still offers it.
+    assert_eq!(
+        show(
+            &mut view,
+            SetupPage::Preparation,
+            "End display sharing before requesting hotkey access"
+        ),
+        None
+    );
+    assert!(view.diagnostics_owner(DiagnosticsOrigin::Primary).is_some());
+    // A save in progress, and later its outcome, stays in view beside the
+    // failure banner.
+    assert_eq!(show(&mut view, SetupPage::Preparation, failed), None);
+    assert!(view
+        .choose_diagnostics(DiagnosticsOrigin::Primary)
+        .is_some());
+    assert_eq!(
+        show(&mut view, SetupPage::Preparation, failed),
+        Some(DiagnosticsShape::Controls)
+    );
+}
+
+#[test]
+fn cloud_transcription_is_named_by_its_service_or_by_the_glossary_term() {
+    use super::cloud_speech_ui::CloudSpeechPanel;
+    use freely_storage::{CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings};
+    let mut view = active_panel(Default::default());
+    assert_eq!(view.cloud_provider(), None);
+    assert_eq!(
+        view.cloud_label(MeetingLanguage::English),
+        "Cloud transcription"
+    );
+    assert_eq!(
+        view.cloud_label(MeetingLanguage::Russian),
+        "Облачная расшифровка"
+    );
+    view.cloud_speech = CloudSpeechPanel::new(Some(CloudSpeechSettings::new(
+        CloudSpeechProvider::Deepgram,
+        CloudSpeechRegion::Global,
+        "nova-3".into(),
+    )));
+    assert_eq!(view.cloud_provider(), Some("Deepgram"));
+    assert_eq!(
+        view.cloud_label(MeetingLanguage::English),
+        "Cloud: Deepgram"
+    );
+    assert_eq!(
+        view.cloud_label(MeetingLanguage::Russian),
+        "Облако: Deepgram"
+    );
+}
+
+/// GPUI breaks a line before a curly apostrophe, in the middle of a word, and
+/// the transcript has straight ones too.
+#[test]
+fn words_on_screen_have_straight_apostrophes() {
+    fn sources(path: std::path::PathBuf, found: &mut Vec<std::path::PathBuf>) {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                sources(entry.unwrap().path(), found);
+            }
+        } else {
+            found.push(path);
+        }
+    }
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for part in [
+        "bin/freely_mac_panel",
+        "bin/freely_mac_session",
+        "connections",
+        "ui",
+        "windows_app",
+    ] {
+        let mut files = Vec::new();
+        sources(source.join(part), &mut files);
+        for file in files {
+            let words = std::fs::read_to_string(&file).unwrap();
+            for (at, line) in words.lines().enumerate() {
+                let line = line.trim_start();
+                // The parts between the quotes of a line are its strings.
+                let curly = line.split('"').skip(1).step_by(2).any(|string| {
+                    let letters: Vec<char> = string.chars().collect();
+                    letters.windows(3).any(|letters| {
+                        letters[1] == '\u{2019}'
+                            && letters[0].is_ascii_alphabetic()
+                            && letters[2].is_ascii_alphabetic()
+                    })
+                });
+                assert!(
+                    line.starts_with("//") || !curly,
+                    "{}:{}: {line}",
+                    file.display(),
+                    at + 1
+                );
+            }
+        }
+    }
 }

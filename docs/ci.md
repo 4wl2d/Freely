@@ -16,10 +16,10 @@ The latter switches the Mac helpers to the Desktop identity.
 
 | Host | Additional checks |
 | --- | --- |
-| Apple Silicon macOS 15 | Type-check native QA tools, run package and benchmark fixtures and the optional AMI target's tests. |
-| Apple Silicon macOS 26 | Type-check the same tools, build the locked Swift speech comparison package, then lint and test the Rust Preview, host and native Mac code without Whisper. |
-| Both Macs | Check marked text and Return in an AppKit editor. Exercise a synthetic Plan Keychain item on hosted runners. Build all four product binaries, verify an ad hoc DMG and launch from the mounted image. |
-| Windows Server 2025 x64 and Windows 11 ARM64 | Check candidate identity, generated Whisper bindings, GPUI shader bytes and the app-local runtime. Hosted jobs exercise synthetic credentials and unsigned MSI upgrade and launch. ARM64 also compiles the Text size probe without changing system settings. |
+| Apple Silicon macOS 15 | Type-check native QA tools, run package and benchmark fixtures and the tests of the optional speech measurements. |
+| Apple Silicon macOS 26 | Type-check the same tools, build the locked Swift speech comparison package, then lint and test the Rust Preview, host and native Mac code without Whisper. The hosted runner also captures a synthetic meeting in the Preview, from listening to a failed answer. |
+| Both Macs | Check marked text and Return in an AppKit editor. Exercise synthetic Keychain items for the Plan, subscription and API key stores on hosted runners. Build all four product binaries, verify an ad hoc DMG and launch from the mounted image. |
+| Windows Server 2025 x64 and Windows 11 ARM64 | Check candidate identity, generated Whisper bindings, GPUI shader bytes and the app-local runtime. Hosted jobs exercise synthetic credentials and unsigned MSI upgrade and launch, then walk and capture the synthetic product surfaces. ARM64 also compiles the Text size probe without changing system settings. |
 
 Use [the contributor commands](../CONTRIBUTING.md) for local checks. The
 [Windows build helper](../script/windows/BuildTools.psm1) selects the compiler
@@ -61,14 +61,18 @@ describes how to restrict reports to the expected app.
 
 ## Read a run correctly
 
-- First-run images and synthetic window recordings are diagnostic artifacts.
-  Check the individual step outcome and receipt. Some captures can fail or be
-  skipped while the package smoke test passes. On Windows, check the separate
+- The synthetic captures are required on both systems: a missing control, a
+  changed sentence or a scene that never appears fails the job. Only the
+  uploads of their images are optional. On Windows, check the separate
   release fixture build first. Capture runs only if Cargo identified exactly
-  one test executable for the desktop binary.
+  one test executable for the desktop binary. On the Mac the scenes need a
+  pinned speech model, so an outage of its host can also fail the step.
+- The Mac text-size measurement needs the runner's Screen Recording grant.
+  Without it the step leaves a notice and goes on.
 - Manual dispatch can run Windows application loopback, text size discovery,
   installed text sizing, ONNX replay or the isolated LM Studio adapter. Pick
-  one diagnostic at a time. For installed Windows checks supply the successful
+  one diagnostic at a time. A manual run reports as **Rust desktop manual
+  run** and never satisfies the branch rules. For installed Windows checks supply the successful
   PR run ID and the independently verified package provenance digests for the
   requested architectures.
 - A green build leaves live audio, external accounts, physical input, speech

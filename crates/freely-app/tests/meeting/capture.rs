@@ -142,6 +142,9 @@ async fn explicit_microphone_retry_preserves_its_uid_and_the_other_source() {
 
     let microphone = capture.mic_ingress.lock().as_ref().unwrap().clone();
     let system_audio = capture.sys_ingress.lock().as_ref().unwrap().clone();
+    for ingress in [&microphone, &system_audio] {
+        assert_eq!(ingress.maximum_duration, LOCAL_QUEUE_SECONDS);
+    }
     coordinator.resume_failed_source(source);
     microphone.fail("microphone disconnected");
     eventually(|| {

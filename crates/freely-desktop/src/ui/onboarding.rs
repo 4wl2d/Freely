@@ -27,13 +27,6 @@ pub enum Step {
     Ready,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StepCopy {
-    pub title: &'static str,
-    pub description: &'static str,
-    pub next: &'static str,
-}
-
 impl Step {
     pub const COUNT: usize = 5;
 
@@ -47,63 +40,60 @@ impl Step {
         }
     }
 
-    pub fn copy(self, russian: bool) -> StepCopy {
-        let (title, description, next) = match (self, russian) {
-            (Self::Welcome, false) => (
-                "Welcome to Freely",
-                "Follow both sides of a call in a live transcript. Set up your audio and speech model first. AI answers are optional.",
-                "Set up audio",
-            ),
-            (Self::Welcome, true) => (
-                "Добро пожаловать в Freely",
-                "Читайте расшифровку разговора прямо во время встречи. Сначала настроим звук и распознавание речи. Ответы ИИ можно подключить по желанию.",
-                "Настроить звук",
-            ),
-            (Self::Audio, false) => (
-                "Choose your audio",
-                "Select a microphone for your voice, a meeting app for everyone else, or both.",
-                "Set up speech",
-            ),
-            (Self::Audio, true) => (
-                "Выберите источники звука",
-                "Для своего голоса выберите микрофон, для голосов собеседников — приложение встречи. Можно включить оба источника.",
-                "Настроить речь",
-            ),
-            (Self::Speech, false) => (
-                "Set up transcription",
-                "A local model turns speech into text on this device. After the download, it works offline.",
-                "Continue",
-            ),
-            (Self::Speech, true) => (
-                "Настройте расшифровку",
-                "Локальная модель превращает речь в текст на этом устройстве. После загрузки она работает без интернета.",
-                "Далее",
-            ),
-            (Self::Answers, false) => (
-                "Add AI answers?",
-                "Freely can draft replies and summarize the conversation. You can also start with a transcript and connect AI later in Settings.",
-                "Transcription only",
-            ),
-            (Self::Answers, true) => (
-                "Подключить ответы ИИ?",
-                "Freely может предложить ответ и подвести итоги разговора. Можно начать с расшифровки и подключить ИИ позже в настройках.",
-                "Только расшифровка",
-            ),
-            (Self::Ready, false) => (
-                "Ready for your first meeting",
-                "Review your choices. Audio capture begins when you start the meeting.",
-                "Start meeting",
-            ),
-            (Self::Ready, true) => (
-                "Всё готово к первой встрече",
-                "Проверьте настройки. Захват звука начнётся при запуске встречи.",
-                "Начать встречу",
-            ),
-        };
-        StepCopy {
-            title,
-            description,
-            next,
+    /// Every step in order. Both guides number all five, Welcome included.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Welcome,
+        Self::Audio,
+        Self::Speech,
+        Self::Answers,
+        Self::Ready,
+    ];
+
+    /// The short name shown in the step indicator.
+    pub const fn label(self, russian: bool) -> &'static str {
+        match (self, russian) {
+            (Self::Welcome, false) => "Welcome",
+            (Self::Welcome, true) => "Начало",
+            (Self::Audio, false) => "Audio",
+            (Self::Audio, true) => "Звук",
+            (Self::Speech, false) => "Transcription",
+            (Self::Speech, true) => "Расшифровка",
+            (Self::Answers, false) => "AI answers",
+            (Self::Answers, true) => "Ответы ИИ",
+            (Self::Ready, false) => "Review",
+            (Self::Ready, true) => "Проверка",
+        }
+    }
+
+    /// The position in all five steps, as both guides number them:
+    /// "Step 2 / 5", with Welcome as step 1.
+    pub fn position(self, russian: bool) -> String {
+        format!(
+            "{} {} / {}",
+            if russian { "Шаг" } else { "Step" },
+            self.number(),
+            Self::COUNT
+        )
+    }
+
+    /// Spoken and shown position, such as "Audio · Step 2 / 5".
+    pub fn progress(self, russian: bool) -> String {
+        format!("{} · {}", self.label(russian), self.position(russian))
+    }
+
+    /// What the way forward from this step says.
+    pub const fn next(self, russian: bool) -> &'static str {
+        match (self, russian) {
+            (Self::Welcome, false) => "Set up audio",
+            (Self::Welcome, true) => "Настроить звук",
+            (Self::Audio, false) => "Set up transcription",
+            (Self::Audio, true) => "Настроить расшифровку",
+            (Self::Speech, false) => "Continue",
+            (Self::Speech, true) => "Далее",
+            (Self::Answers, false) => "Transcription only",
+            (Self::Answers, true) => "Только расшифровка",
+            (Self::Ready, false) => "Start meeting",
+            (Self::Ready, true) => "Начать встречу",
         }
     }
 }
@@ -123,26 +113,31 @@ mod tests {
     }
 
     #[test]
-    fn every_step_has_a_localized_primary_action_and_progress_position() {
-        let steps = [
-            Step::Welcome,
-            Step::Audio,
-            Step::Speech,
-            Step::Answers,
-            Step::Ready,
-        ];
-        assert_eq!(steps.len(), Step::COUNT);
-        for (index, step) in steps.into_iter().enumerate() {
+    fn both_guides_number_all_five_steps_from_welcome() {
+        for (index, step) in Step::ALL.into_iter().enumerate() {
             assert_eq!(step.number(), index + 1);
-            let (en, ru) = (step.copy(false), step.copy(true));
-            for (english, russian) in [
-                (en.title, ru.title),
-                (en.description, ru.description),
-                (en.next, ru.next),
-            ] {
-                assert!(!english.is_empty() && !russian.is_empty());
-                assert_ne!(english, russian);
-            }
+            assert_ne!(step.label(false), step.label(true));
+        }
+        // The same numbers as the Windows guide, where Welcome is step 1.
+        assert_eq!(Step::Welcome.position(false), "Step 1 / 5");
+        assert_eq!(Step::Welcome.position(true), "Шаг 1 / 5");
+        assert_eq!(Step::Welcome.progress(false), "Welcome · Step 1 / 5");
+        assert_eq!(Step::Speech.progress(false), "Transcription · Step 3 / 5");
+        assert_eq!(Step::Ready.progress(true), "Проверка · Шаг 5 / 5");
+    }
+
+    #[test]
+    fn the_audio_step_leads_to_transcription_in_both_languages() {
+        // The English label is pinned by the Windows hosted welcome probe.
+        assert_eq!(Step::Audio.next(false), "Set up transcription");
+        assert_eq!(Step::Audio.next(true), "Настроить расшифровку");
+    }
+
+    #[test]
+    fn every_step_leads_on_in_both_languages() {
+        for step in Step::ALL {
+            assert!(!step.next(false).is_empty() && !step.next(true).is_empty());
+            assert_ne!(step.next(false), step.next(true));
         }
     }
 }

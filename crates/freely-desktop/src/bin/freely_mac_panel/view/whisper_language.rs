@@ -1,10 +1,14 @@
-use super::{settings_control, PanelView};
-use crate::native::meeting_accessibility::{Frame, Target};
+use super::settings_pages::{labelled, row, settings_segment};
+use super::PanelView;
+use crate::appearance::theme;
+use crate::native::meeting_accessibility::{ControlState, Frame, Target};
 use crate::preparation::Preparation;
 use crate::settings_window::SettingsControl;
 use crate::view::text;
+use freely_desktop::kit;
+use freely_desktop::theme::Tone;
 use freely_mac_host::protocol::{LanguageSaveError, MeetingLanguage, WhisperLanguage};
-use gpui::{div, prelude::*, Context, Div, WindowId};
+use gpui::{prelude::*, Context, Div, SharedString, WindowId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WhisperLanguageControl {
@@ -29,12 +33,17 @@ impl NextWhisperLanguage {
         }
     }
 
-    pub(super) fn is_saving(&self) -> bool {
+    pub(crate) fn is_saving(&self) -> bool {
         self.pending.is_some()
     }
 
     pub(crate) fn blocks_start(&self) -> bool {
-        self.is_saving() || self.error == Some(LanguageSaveError::ReloadRequired)
+        self.is_saving() || self.needs_reload()
+    }
+
+    /// Only a fresh read of the saved settings settles the last save.
+    pub(crate) fn needs_reload(&self) -> bool {
+        self.error == Some(LanguageSaveError::ReloadRequired)
     }
 
     pub(crate) fn control(
@@ -43,7 +52,7 @@ impl NextWhisperLanguage {
         saved: &str,
         selected: WhisperLanguage,
     ) -> Option<WhisperLanguageControl> {
-        (!self.blocks_start() && current_choice(saved) != Some(selected)).then_some(
+        (!self.blocks_start() && saved_choice(saved) != Some(selected)).then_some(
             WhisperLanguageControl {
                 window,
                 selected,
@@ -86,26 +95,47 @@ impl NextWhisperLanguage {
         true
     }
 
-    pub(crate) fn status(&self, language: MeetingLanguage) -> Option<&'static str> {
+    /// The save's progress or problem. `in_settings` picks the recovery
+    /// copy for the Settings window, which cannot reread settings itself.
+    pub(crate) fn status(&self, language: MeetingLanguage, in_settings: bool) -> Option<String> {
         let tr = |english, russian| text(language, english, russian);
         if self.is_saving() {
-            return Some(tr("Saving Whisper language…", "Сохраняем язык Whisper…"));
+            return Some(tr("Saving the speech language…", "Сохраняем язык речи…").into());
         }
         match self.error {
-            Some(LanguageSaveError::ReloadRequired) => Some(tr(
-                "Hide and reopen Freely to reload the saved Whisper language.",
-                "Скройте и снова откройте Freely, чтобы перечитать язык Whisper.",
-            )),
-            Some(LanguageSaveError::Busy | LanguageSaveError::SaveFailed) => Some(tr(
-                "Could not save the Whisper language. Try again.",
-                "Не удалось сохранить язык Whisper. Повторите попытку.",
-            )),
+            Some(LanguageSaveError::ReloadRequired) => {
+                Some(crate::view::reload_copy(in_settings, language).into())
+            }
+            Some(LanguageSaveError::Busy | LanguageSaveError::SaveFailed) => Some(
+                tr(
+                    "Couldn't save the speech language. Try again.",
+                    "Не удалось сохранить язык речи. Повторите попытку.",
+                )
+                .into(),
+            ),
             None => None,
         }
     }
 }
 
-fn current_choice(saved: &str) -> Option<WhisperLanguage> {
+/// The speech language drafted for the next meeting, as the setup pages
+/// show it. A missing draft is English, as in Settings.
+pub(crate) fn draft_choice(prep: &Preparation) -> Option<WhisperLanguage> {
+    saved_choice(prep.choices.speech_language.as_deref().unwrap_or("en"))
+}
+
+/// Short names for the setup segmented control and summaries.
+pub(crate) fn short_label(choice: WhisperLanguage, language: MeetingLanguage) -> &'static str {
+    match choice {
+        WhisperLanguage::Auto => text(language, "Auto", "Авто"),
+        WhisperLanguage::English => text(language, "English", "Английский"),
+        WhisperLanguage::Russian => text(language, "Russian", "Русский"),
+    }
+}
+
+/// The language a saved value stands for, or None for one Freely has no
+/// name for.
+pub(crate) fn saved_choice(saved: &str) -> Option<WhisperLanguage> {
     #[cfg(feature = "whisper-local")]
     let saved = freely_stt::whisper_cpp::normalize_whisper_language(Some(saved))
         .ok()?
@@ -126,14 +156,15 @@ pub(super) fn render(
     accessibility: Option<&Frame>,
     cx: &Context<PanelView>,
 ) -> Div {
+    let theme = theme();
     let language = view.settings_language();
     let tr = |english, russian| text(language, english, russian);
     let saved = prep.choices.speech_language.as_deref().unwrap_or("en");
-    let selected = current_choice(saved);
+    let selected = saved_choice(saved);
     let choices = [
         (
             WhisperLanguage::Auto,
-            tr("Automatically detect", "Определять автоматически"),
+            tr("Detect", "Определять"),
             Target::SettingsSpeechLanguageAuto,
         ),
         (
@@ -147,63 +178,85 @@ pub(super) fn render(
             Target::SettingsSpeechLanguageRussian,
         ),
     ];
-    let mut content = div().flex().flex_col().gap_2().child(if next_meeting {
-        tr(
-            "Whisper speech language for the next meeting",
-            "Язык распознавания Whisper на следующей встрече",
-        )
+    let action = |choice: WhisperLanguage| {
+        if next_meeting {
+            view.next_whisper_language_control(id, choice)
+                .map(SettingsControl::ChooseNextWhisperLanguage)
+        } else {
+            (!prep.local_speech_busy() && selected != Some(choice))
+                .then_some(SettingsControl::ChooseSpeechLanguage(id, choice))
+        }
+    };
+    // The current language reads as selected; the group is dimmed only
+    // while no language can be chosen.
+    let available = choices.iter().any(|(choice, ..)| action(*choice).is_some());
+    let title = tr("Speech language", "Язык речи");
+    let state = &prep.next_whisper_language;
+    // The chosen segment already shows the saved language. A line is drawn
+    // only for a save in progress or its problem; VoiceOver always has the
+    // whole status on the label.
+    let visible = if next_meeting {
+        state.status(language, view.settings.is_some())
     } else {
-        tr("Whisper speech language", "Язык распознавания Whisper")
+        None
+    };
+    let spoken = next_meeting.then(|| {
+        visible.clone().unwrap_or_else(|| {
+            let label = choices
+                .iter()
+                .find_map(|(choice, label, _)| (Some(*choice) == selected).then_some(*label))
+                .unwrap_or(saved);
+            format!(
+                "{} · {label}",
+                tr("Saved speech language", "Сохранённый язык речи")
+            )
+        })
     });
-    if next_meeting {
-        let label = choices
-            .iter()
-            .find_map(|(choice, label, _)| (Some(*choice) == selected).then_some(*label))
-            .unwrap_or(saved);
-        let status = prep.next_whisper_language.status(language).map_or_else(
-            || {
-                format!(
-                    "{} · {label}",
-                    tr("Saved speech language", "Сохранённый язык речи")
-                )
-            },
-            str::to_owned,
-        );
-        content = content.child(div().relative().text_sm().child(status.clone()).when_some(
-            accessibility,
-            |row, frame| {
-                row.child(frame.marker(
-                    Target::SettingsSpeechLanguageStatus,
-                    status.clone(),
-                    Some(status),
-                ))
-            },
-        ));
-    }
-    content.child(
-        div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .children(choices.into_iter().map(|(choice, label, target)| {
-                let action = if next_meeting {
-                    view.next_whisper_language_control(id, choice)
-                        .map(SettingsControl::ChooseNextWhisperLanguage)
-                } else {
-                    (!prep.local_speech_busy())
-                        .then_some(SettingsControl::ChooseSpeechLanguage(id, choice))
-                };
-                settings_control(
-                    choice.preference(),
-                    label,
-                    selected == Some(choice),
-                    action,
+    let label = kit::row_text(theme, title, None::<SharedString>)
+        .relative()
+        .when_some(accessibility.zip(spoken), |label, (frame, spoken)| {
+            label.child(frame.marker(
+                Target::SettingsSpeechLanguageStatus,
+                spoken.clone(),
+                Some(spoken),
+            ))
+        });
+    let segments = kit::segmented(theme)
+        .flex_wrap()
+        .children(choices.into_iter().map(|(choice, label, target)| {
+            let current = selected == Some(choice);
+            let action = action(choice);
+            settings_segment(
+                SharedString::from(format!("whisper-language-{}", choice.preference())),
+                label,
+                current,
+                action,
+                cx,
+            )
+            .when_some(accessibility, |segment, frame| {
+                segment.child(frame.settings_state_marker(
                     target,
-                    accessibility,
-                    cx,
-                )
-            })),
-    )
+                    label.to_owned(),
+                    None,
+                    action,
+                    ControlState::option(current, available),
+                ))
+            })
+        }));
+    row()
+        .child(labelled(label, segments))
+        .when_some(visible, |row, status| {
+            row.child(if state.is_saving() {
+                kit::working_line(theme, "whisper-language-saving", status)
+            } else {
+                let tone = if state.needs_reload() {
+                    Tone::Warning
+                } else {
+                    Tone::Danger
+                };
+                kit::status_line(theme, tone, status)
+            })
+        })
 }
 
 #[cfg(test)]

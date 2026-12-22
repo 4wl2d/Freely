@@ -33,9 +33,15 @@ pub(crate) enum Message {
     SelectAllReading,
     CopySelection(Option<Uuid>),
     SetPositionLock(bool),
+    SetCapturePrivacy(bool),
+    Chrome(crate::view::ChromeAction),
     OpenSettingsSection(SettingsSection),
+    /// ⌘, in the panel, also during a meeting.
+    SettingsShortcut,
     Command(PanelCommand),
     RefreshAppearance,
+    /// Plain Escape in the panel: close the innermost layer, or hide at the base.
+    Escape,
     Action(ShellAction),
     DisplayedAnswer(AnswerAction, AnswerGenerationId),
     SelectRoute(Route),
@@ -43,8 +49,20 @@ pub(crate) enum Message {
         backwards: bool,
     },
     FocusProviderField(crate::native::provider_fields::Field),
+    /// The keyboard goes to the name of a model, over a long list of them.
+    FindModel,
+    /// The text of a field of a connection editor changed.
+    FieldTyped(crate::native::provider_fields::Field),
+    /// Return on a page or in one of its fields: take the page's next step.
+    PageStep,
+    /// The keyboard went to or left a native field, whose edge shows it.
+    FieldFocusChanged,
     JumpToLatest,
+    /// Scroll a long answer to its next lines.
+    ReadOn,
     SetCompactMeeting(bool),
+    /// The list that the strip opened is closed, and the strip comes back.
+    BackToStrip,
     PanelDragStarted {
         origin: [f64; 2],
         compact: bool,
@@ -54,9 +72,17 @@ pub(crate) enum Message {
     ConfirmEnd,
     MeetingAudio(MeetingAudioControl),
     RetryMeetingAudio(MeetingAudioRetryControl),
+    RetryAllMeetingAudio([MeetingAudioRetryControl; 2]),
+    MeetingUi(crate::view::MeetingUiAction),
     ScreenContext(ScreenPickerAction),
     Presentation(PresentationPickerAction),
     SubmitDraft(Option<Uuid>, Option<String>),
+    /// The native question editor gained or lost its words or the focus.
+    QuestionEditor(freely_desktop::macos_question_input::EditorState),
+    /// Ask what the other side asked last, bound to the turn that says it.
+    AnswerThis(crate::view::HeardQuestion),
+    /// Open the page of System Settings that fixes what the meeting says.
+    OpenMeetingFix(crate::view::MeetingFix),
     Welcome(welcome::Action),
     RequestStartPrepared,
     SetupChoice(crate::preparation::SetupChoice),
@@ -65,6 +91,9 @@ pub(crate) enum Message {
     CloseSettingsWindow(WindowId),
     Settings(SettingsControl),
     MeetingContext(MeetingContextAction),
+    /// A native field for notes or instructions has a new focus or little
+    /// room left.
+    ContextText,
     SettingsMeetingContext(WindowId, MeetingContextAction),
     ProfileImported(
         WindowId,
@@ -77,6 +106,7 @@ pub(crate) enum Message {
     LocalAnswer(LocalAnswerAction),
     LocalAnswerFinished(u64, LocalAnswerFinished),
     ApiAnswer(ApiAnswerAction),
+    OpenOfficialPage(crate::official_page::OfficialPage),
     ApiAnswerFinished(u64, ApiAnswerFinished),
     CustomAnswer(CustomAnswerAction),
     CustomAnswerFinished(u64, CustomAnswerFinished),
@@ -111,7 +141,11 @@ impl Message {
                 | Self::ModelFinished(..)
                 | Self::UpdateChecked(..)
                 | Self::RefreshAppearance
+                | Self::FieldFocusChanged
                 | Self::DisplaysChanged
+                // Opening Actions takes the focus from the editor.
+                | Self::QuestionEditor(_)
+                | Self::ContextText
                 | Self::Command(
                     PanelCommand::Session { .. }
                         | PanelCommand::HintShortcutStatus(_)

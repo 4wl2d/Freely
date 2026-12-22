@@ -37,15 +37,15 @@ pub fn message(issue: Issue, russian: bool) -> &'static str {
             "Подключите аккаунт заново и проверьте доступ к модели.",
         ),
         Issue::KeyUnavailable => (
-            "The key is missing or locked. Unlock your credential store or enter a new key.",
-            "Ключ недоступен. Разблокируйте хранилище или введите новый ключ.",
+            "The saved key is missing or locked. Try again, or enter a new key.",
+            "Сохранённый ключ недоступен. Повторите попытку или введите новый ключ.",
         ),
         Issue::Authentication => (
-            "Authentication failed. Check the API key and load the models again.",
-            "Ошибка авторизации. Проверьте ключ API и снова загрузите модели.",
+            "The key wasn't accepted. Check it and try again.",
+            "Ключ не подошёл. Проверьте его и повторите попытку.",
         ),
         Issue::Permission => (
-            "Access denied. Check this key’s project and model permissions.",
+            "Access denied. Check this key's project and model permissions.",
             "Доступ запрещён. Проверьте права ключа на доступ к проекту и модели.",
         ),
         Issue::LocalAuthentication => (
@@ -53,11 +53,11 @@ pub fn message(issue: Issue, russian: bool) -> &'static str {
             "Локальный профиль не отправляет ключ. Если нужен ключ, выберите «Свой сервер».",
         ),
         Issue::LocalUnavailable => (
-            "Start the selected local server, check its address, then choose Load models again.",
-            "Запустите выбранный локальный сервер, проверьте адрес и снова нажмите «Загрузить модели».",
+            "Start the selected local server, check its address, then try again.",
+            "Запустите выбранный локальный сервер, проверьте адрес и повторите попытку.",
         ),
         Issue::Billing => (
-            "Check your provider’s API balance or spending limit before retrying.",
+            "Check your provider's API balance or spending limit before retrying.",
             "Проверьте баланс и лимит расходов на API у провайдера.",
         ),
         Issue::RateLimit => (
@@ -65,8 +65,8 @@ pub fn message(issue: Issue, russian: bool) -> &'static str {
             "Достигнут лимит запросов. Подождите и повторите попытку.",
         ),
         Issue::Unreachable => (
-            "The server did not respond. Check your connection and try again.",
-            "Сервер не ответил. Проверьте подключение и повторите попытку.",
+            "The server didn't respond. Check your internet connection and try again.",
+            "Сервер не ответил. Проверьте интернет и повторите попытку.",
         ),
     };
     if russian {

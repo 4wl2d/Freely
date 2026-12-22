@@ -186,6 +186,51 @@ async fn cloud_speech_revocation_acknowledges_both_sources_after_they_stop() {
 }
 
 #[tokio::test]
+async fn questions_go_on_after_the_meeting_stops_sending_audio() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let coordinator = session_fixture(
+        MockCapture::new(false, false),
+        Arc::new(MockScreen::default()),
+        provider,
+        Arc::new(|_, _, _| panic!("cloud speech must not fall back to a local model")),
+    );
+    let (_, recognizer, recipient) = cloud_fixture(MockCapture::new(false, false));
+    let mut prefs = AppPreferences::default();
+    prefs.audio.system_audio_enabled = false;
+    let grant = CloudSpeechRoute::new(recipient, recognizer.clone()).confirm(prefs.audio.clone());
+    assert!(coordinator.start_with_cloud_speech(
+        prefs,
+        String::new(),
+        String::new(),
+        false,
+        false,
+        grant,
+    ));
+    tokio::time::timeout(Duration::from_secs(3), recognizer.opened.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let refusals = || coordinator.slices.session_status.borrow().refusal_revision;
+    coordinator.pause_or_resume();
+    coordinator.answer_now("While it is paused?", false, false);
+    assert_eq!(refusals(), 1);
+    coordinator.pause_or_resume();
+
+    assert!(coordinator.revoke_cloud_speech());
+    assert_eq!(coordinator.phase(), SessionPhase::Paused);
+    coordinator.answer_now("What did we agree on?", false, false);
+    assert_eq!(refusals(), 1);
+    let (request, _events) = next_request(&mut requests).await;
+    assert!(request.selected_context.contains("What did we agree on?"));
+    // A locked Mac answers nobody.
+    coordinator.pause_for_system_event().await;
+    coordinator.answer_now("Anything else?", false, false);
+    assert_eq!(refusals(), 2);
+    coordinator.stop().await;
+}
+
+#[tokio::test]
 async fn cloud_speech_audio_admission_blocks_start_and_resume_after_signal() {
     let capture = MockCapture::new(false, false);
     let (coordinator, recognizer, recipient) = cloud_fixture(capture.clone());

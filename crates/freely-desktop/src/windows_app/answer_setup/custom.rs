@@ -1,10 +1,10 @@
+use super::unused_key::UnusedKey;
 use super::{AnswerSetup, AnswerSource, CustomAuthChoice, Probe, ResultValue};
 use crate::windows_app::{Desktop, SetupWindow};
 use anyhow::Context as _;
 use freely_desktop::custom_answer::{
     commit_verified_custom_answer, disconnect_custom_answer as disconnect_saved_custom_answer,
-    retire_displaced_credentials, verify_custom_answer, CustomAnswerCommit,
-    DesktopCustomAnswerError, VerifiedCustomAnswer,
+    verify_custom_answer, CustomAnswerCommit, DesktopCustomAnswerError, VerifiedCustomAnswer,
 };
 use freely_llm::{
     desktop_custom_answer_credential_store, CredentialStoreError, CredentialStoring,
@@ -58,20 +58,13 @@ impl AnswerSetup {
         })
     }
 
-    pub(in crate::windows_app) fn canonical_custom_base(&self, cx: &App) -> Option<String> {
-        CustomAnswerEndpoint::new(self.address.read(cx).value(), CustomAnswerAuth::None)
-            .ok()
-            .map(|endpoint| endpoint.base_url)
-    }
-
-    pub(in crate::windows_app) fn custom_test_destination(&self) -> Option<String> {
-        self.custom_scope
-            .as_ref()?
-            .endpoint
-            .parsed_base()?
-            .join("chat/completions")
-            .ok()
-            .map(|url| url.to_string())
+    /// Who receives the test, and whether a key goes with it.
+    pub(in crate::windows_app) fn custom_recipient(&self) -> Option<(String, bool)> {
+        let endpoint = &self.custom_scope.as_ref()?.endpoint;
+        Some((
+            endpoint.base_url.clone(),
+            endpoint.auth.credential_id().is_some(),
+        ))
     }
 
     pub(in crate::windows_app) fn has_staged_custom_key(&self) -> bool {
@@ -200,6 +193,12 @@ impl SetupWindow {
             cx.notify();
             return;
         }
+        if CustomAnswerEndpoint::new(&address, CustomAnswerAuth::None).is_err() {
+            editor.error = Some(super::NO_ADDRESS.into());
+            editor.focus_missing(&desktop.settings, cx);
+            cx.notify();
+            return;
+        }
         let scope = match desktop
             .settings_store
             .read_existing()
@@ -214,15 +213,15 @@ impl SetupWindow {
             Ok(scope) => scope,
             Err(error) => {
                 editor.clear();
-                editor.error = Some(error.to_string());
+                editor.fail(error, &desktop.settings);
+                editor.focus_missing(&desktop.settings, cx);
                 cx.notify();
                 return;
             }
         };
         editor.custom_scope = Some(scope.clone());
         editor.custom_model = None;
-        editor.models = None;
-        editor.page = 0;
+        editor.drop_models(cx);
         editor.start_probe(
             &desktop.runtime,
             Probe::Catalog,
@@ -253,18 +252,6 @@ impl SetupWindow {
             editor.custom_model = Some(model.to_owned());
             editor.revision = editor.revision.wrapping_add(1);
             editor.error = None;
-            cx.notify();
-        }
-    }
-
-    pub(in crate::windows_app) fn cancel_custom_answer_test(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = self
-            .answer_setup
-            .as_mut()
-            .filter(|editor| editor.probing().is_none())
-        {
-            editor.custom_model = None;
-            editor.revision = editor.revision.wrapping_add(1);
             cx.notify();
         }
     }
@@ -363,16 +350,15 @@ fn finish_custom_change(
             desktop.confirm_answers();
             editor.clear();
             editor.allow_saved_key = true;
-            editor.confirmed = desktop.settings.custom_answer.is_some();
-            editor.cleanup_error = retire_displaced_credentials(
+            editor.confirmed = true;
+            editor.left_behind(UnusedKey::after_answers(
                 &desktop.settings_store,
                 change.retired_api,
                 change.retired_custom,
-            )
-            .is_err();
+            ));
         }
         Err(error) => {
-            editor.error = Some(error.to_string());
+            editor.fail(error, &desktop.settings);
             if let Ok(settings) = desktop.settings_store.read_existing() {
                 desktop.settings = settings;
             }

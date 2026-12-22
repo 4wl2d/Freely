@@ -303,7 +303,7 @@ def verify_fixture_windows(preview, evidence, images, *, local=False, hosted_tim
         (preview.fixture / "network-error").touch(exist_ok=False)
         preview.cli("ask", "What is the preview connection test?")
         take("connection-error",
-             lambda s: "connection was interrupted" in (s["session_error"] or "").lower())
+             lambda s: "connection broke off" in (s["session_error"] or "").lower())
     finally:
         stopped = end_session(preview)
         exit_status = stopped["session_exit"]

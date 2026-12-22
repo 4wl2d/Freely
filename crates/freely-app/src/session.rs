@@ -320,7 +320,7 @@ impl SessionCoordinator {
         {
             self.slices.session_status.send_modify(|status| {
                 status.error =
-                    Some("Confirm cloud speech again for the current audio sources.".into());
+                    Some("Confirm cloud transcription again for the current audio sources.".into());
             });
             return false;
         }
@@ -563,7 +563,7 @@ impl SessionCoordinator {
         } else {
             (monotonic_uptime_seconds() - st.session_origin).max(0.0)
         };
-        self.slices.session_status.send_replace(SessionStatusSlice {
+        let next = SessionStatusSlice {
             session_id: st.lifecycle.session_id().map(|id| id.raw_value()),
             phase: st.lifecycle.phase(),
             capture_started: st.capture_started,
@@ -572,12 +572,22 @@ impl SessionCoordinator {
             // Source operations stay registered until capture and streaming workers quiesce.
             cloud_speech_revoked: matches!(st.speech, SessionSpeech::Revoked)
                 && !st.has_source_operations(),
+            refusal_revision: 0,
             preparation_stage: prep,
             sources: st.lifecycle.sources().clone(),
             input_levels: st.input_levels(),
             error: st.status_error(),
             elapsed_seconds: elapsed,
             teardown_seconds: None,
+        };
+        // Refusals are counted in the published status itself, and a caller
+        // may count one at any moment. Keeping the count under the channel's
+        // own lock means none is lost between a read and a replace.
+        self.slices.session_status.send_modify(|status| {
+            *status = SessionStatusSlice {
+                refusal_revision: status.refusal_revision,
+                ..next
+            };
         });
     }
 }

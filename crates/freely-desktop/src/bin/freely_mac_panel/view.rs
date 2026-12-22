@@ -12,14 +12,18 @@ pub(super) mod chatgpt_settings;
 pub(super) mod cloud_speech_ui;
 mod compact;
 mod components;
+mod copied;
 pub(super) mod custom_answers;
 mod diagnostics;
 mod ending;
 pub(super) mod grok_build_settings;
+mod header;
 mod hint_shortcut;
+mod landscape;
 pub(crate) mod local_answers;
 mod meeting;
 pub(super) mod meeting_context;
+mod notices;
 mod panel;
 pub(super) mod presentation;
 mod reading;
@@ -29,28 +33,29 @@ pub(super) mod screen_context;
 mod session;
 mod settings;
 mod settings_pages;
+mod stopped;
 #[cfg(test)]
 pub(super) mod tests;
 pub(crate) mod welcome;
 pub(super) mod whisper_language;
 
-use crate::appearance::{colors, PANEL_INSET};
-use crate::native::meeting_accessibility::{
-    Frame as AccessibilityFrame, MeetingAccessibility, Target,
-};
-use crate::preparation::Preparation;
+use crate::appearance::{theme, PANEL_INSET};
+use crate::native::meeting_accessibility::{Frame as AccessibilityFrame, MeetingAccessibility};
+use crate::preparation::{page, Preparation};
 use crate::Message;
 use answer_models_settings::AnswerLanguageSettings;
 use api_answers::ApiAnswers;
 use chatgpt_settings::ChatGptSettingsPanel;
 use cloud_speech_ui::CloudSpeechPanel;
-use components::{button, panel_surface, settings_control, sharing_control, sharing_text};
-pub(crate) use components::{navigate_tab, option, option_with_label, text};
+use components::panel_surface;
+pub(crate) use components::{meant, move_keyboard, navigate_tab, text};
+pub(crate) use copied::Copied;
 use custom_answers::CustomAnswers;
 use diagnostics::Diagnostics;
 pub(crate) use diagnostics::DiagnosticsOrigin;
 use ending::EndConfirmation;
-pub(crate) use ending::{EndChoice, EndChoiceEffect};
+pub(crate) use ending::{EndChoice, EndChoiceEffect, EndKeep};
+use freely_desktop::horizon::Trace;
 use freely_desktop::updates::UpdateStatus;
 use freely_mac_host::protocol::{
     DisplayShareRecovery, HintShortcutState, MeetingContextSettings, MeetingLanguage,
@@ -64,10 +69,13 @@ use gpui::{div, point, prelude::*, px, rgb, Context, Render, ScrollHandle, Windo
 use grok_build_settings::GrokBuildSettingsPanel;
 use hint_shortcut::HintShortcutPanel;
 use local_answers::LocalAnswers;
+pub(crate) use meeting::{HeardQuestion, MeetingFix};
 use meeting_context::MeetingContextPanel;
+pub(crate) use notices::{reload_copy, ChromeAction};
 use objc2::rc::Weak;
 use presentation::PresentationPicker;
 use screen_context::ScreenPicker;
+pub(crate) use session::{error_key, AnswerRequest, MeetingUiAction, ShownError};
 pub(crate) use settings::{PanelOpacitySettings, SettingsSurface, TextSizeSettings};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -94,19 +102,37 @@ pub struct PanelView {
     actions: Option<actions::Actions>,
     selection: Option<reading_selection::Selection>,
     pub(super) provider_fields: crate::native::provider_fields::ProviderFields,
+    pub(crate) on_return: api_answers::editor::ReturnStep,
     pub(super) drag_header: crate::placement::DragHeader,
     pub(super) position_locked: bool,
+    pub(super) capture_privacy: bool,
     pub(super) position_saving: bool,
     pub(super) position_error: bool,
+    /// The native drag owns the mouse; hover help stays hidden meanwhile.
+    pub(super) dragging: bool,
+    /// Refresh settings was dismissed until the next Show.
+    pub(super) reload_dismissed: bool,
     pub(super) accessibility: Option<Weak<MeetingAccessibility>>,
     pub(super) settings: Option<SettingsSurface>,
     pub(super) settings_error: bool,
+    /// The Settings page last asked for, so Try again opens it rather than
+    /// General.
+    pub(super) settings_retry: Option<crate::settings_window::SettingsSection>,
     pub(super) display_share_recovery: DisplayShareRecovery,
     pub route: Route,
     pub session: SessionSnapshot,
     pub session_running: bool,
+    kept_words: Option<notices::KeptWords>,
+    copied: Option<(Copied, std::time::Instant)>,
     system_audio_seen: bool,
+    no_sound: audio::NoSound,
+    /// Who spoke when in this meeting, for the waterline.
+    trace: Trace,
+    /// The trace has something new since the panel was last drawn.
+    trace_moved: bool,
     pub(super) compact_meeting: bool,
+    pub(super) meeting_ui: session::MeetingUi,
+    pub(super) page: meeting::Page,
     meeting_audio_revision: u64,
     audio_retry_revision: u64,
     pub probe_tick: Option<usize>,
@@ -126,8 +152,12 @@ pub struct PanelView {
     pub(super) screen_picker: ScreenPicker,
     pub(super) presentation_picker: PresentationPicker,
     end_confirmation: Option<EndConfirmation>,
+    ending: ending::Ending,
     diagnostics: Diagnostics,
     scroll: ScrollHandle,
+    /// How many lines the transcript has before those the session sent last.
+    /// They stay while somebody reads further up.
+    read_above: usize,
     pub(super) send: UnboundedSender<Message>,
 }
 
@@ -168,23 +198,35 @@ impl PanelView {
             actions: None,
             selection: None,
             provider_fields: Default::default(),
+            on_return: Default::default(),
             drag_header: Default::default(),
             position_locked: false,
+            capture_privacy: false,
             position_saving: false,
             position_error: false,
+            dragging: false,
+            reload_dismissed: false,
             accessibility: None,
             settings: None,
             settings_error: false,
+            settings_retry: None,
             display_share_recovery: DisplayShareRecovery::default(),
             route: if session_running && session.transcription_only {
                 Route::Transcript
             } else {
                 snapshot.route
             },
+            trace: Trace::default(),
+            trace_moved: false,
             system_audio_seen: audio::has_system_signal(&session),
+            no_sound: Default::default(),
+            kept_words: None,
+            copied: None,
             session,
             session_running,
             compact_meeting: snapshot.compact && session_running && preparation.is_some(),
+            meeting_ui: Default::default(),
+            page: Default::default(),
             meeting_audio_revision: 0,
             audio_retry_revision: 0,
             probe_tick: None,
@@ -208,8 +250,10 @@ impl PanelView {
             presentation_picker: PresentationPicker::default(),
             preparation,
             end_confirmation: None,
+            ending: ending::Ending::default(),
             diagnostics: Diagnostics::default(),
             scroll,
+            read_above: 0,
             send,
         }
     }
@@ -235,12 +279,19 @@ impl PanelView {
     }
 
     pub fn select_route(&mut self, route: Route) {
+        self.meeting_ui.line = if route == Route::Answer {
+            self.meeting_ui.unseen_answer = false;
+            session::StripLineOwner::Opened
+        } else {
+            session::StripLineOwner::Words
+        };
         if self.route != route {
             self.route = route;
             self.selection = None;
             self.audio_retry_revision = self.audio_retry_revision.wrapping_add(1);
             // A queued scroll-to-bottom targets the old route's next layout.
             self.scroll = ScrollHandle::new();
+            self.forget_read_lines();
             self.jump_to_latest();
         }
     }
@@ -252,6 +303,7 @@ impl PanelView {
             && self.end_confirmation.is_none()
         {
             self.selection = None;
+            self.forget_read_lines();
             self.scroll.scroll_to_bottom();
             return true;
         }
@@ -265,40 +317,43 @@ impl PanelView {
 
 impl Render for PanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = colors();
-        if let Some(settings) = self
+        let theme = theme();
+        page::draw_with(theme);
+        let settings = self
             .settings
             .as_ref()
-            .filter(|settings| settings.id == window.window_handle().window_id())
-        {
-            return self.render_settings(settings, cx);
-        }
-        let panel = if self.compact_meeting {
-            self.render_compact_meeting(cx)
+            .filter(|settings| settings.id == window.window_handle().window_id());
+        let panel = if let Some(settings) = settings {
+            self.render_settings(settings, cx)
+        } else if self.compact_meeting {
+            self.render_compact_meeting(window.viewport_size().width, cx)
         } else {
             let size = window.viewport_size();
-            let small_panel = size.width < px(720.0) || size.height < px(600.0);
+            self.page.window(size, window.is_window_active());
+            let small_panel = size.width < px(620.0) || size.height < px(480.0);
             self.render_panel(small_panel, size.width, cx)
         };
-        let root = if colors.needs_content_surface() {
-            // Two eight-point insets retain the total sixteen-point inset
-            // used by the native inputs above the GPUI content.
-            div()
-                .size_full()
-                .p(px(PANEL_INSET / 2.0))
-                .rounded(px(12.0))
-                .bg(colors.panel_fill())
-                .child(
-                    panel
-                        .p(px(PANEL_INSET / 2.0))
-                        .min_h_0()
-                        .bg(rgb(colors.panel)),
-                )
-        } else {
-            panel.bg(colors.panel_fill())
-        };
-        root.relative()
-            .when(!self.compact_meeting && self.can_drag(), |root| {
+        // Settings is an opaque page. AppKit draws the panel's glass behind
+        // GPUI, so the panel itself never gets a fill (see `backdrop`).
+        if settings.is_some() {
+            return panel.bg(rgb(theme.palette.canvas));
+        }
+        // A meeting keeps the keyboard when one of its controls or pages
+        // goes. The pages before a meeting and the End page do so themselves.
+        let focus = self
+            .preparation
+            .as_ref()
+            .and_then(|prep| prep.setup_focus.as_ref())
+            .filter(|_| self.session_running && self.end_confirmation.is_none());
+        div()
+            .size_full()
+            .relative()
+            .when_some(focus, |root, focus| {
+                root.track_focus(focus).on_key_down(navigate_tab)
+            })
+            .child(self.render_horizon())
+            .child(panel.relative())
+            .when(!self.compact_meeting, |root| {
                 let edge = crate::native::RESIZE_EDGE;
                 root.child(
                     self.drag_grip(PANEL_INSET - edge)

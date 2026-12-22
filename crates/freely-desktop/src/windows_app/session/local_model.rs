@@ -45,6 +45,9 @@ pub(in crate::windows_app) struct LocalModelPreparation {
     pub(in crate::windows_app) installation: Option<Arc<ResolvedLocalSpeech>>,
     pub(in crate::windows_app) state: ModelState,
     pub(in crate::windows_app) cancel: Option<Arc<AtomicBool>>,
+    /// The model that was chosen while this one downloads. It waits for the
+    /// answer whether the download may stop.
+    pub(in crate::windows_app) waiting: Option<DesktopLocalSpeechModel>,
 }
 
 impl LocalModelPreparation {
@@ -67,6 +70,7 @@ impl LocalModelPreparation {
             installation,
             state,
             cancel: None,
+            waiting: None,
         }
     }
 

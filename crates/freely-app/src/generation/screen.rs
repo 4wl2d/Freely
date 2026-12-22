@@ -202,12 +202,44 @@ impl GenerationCoordinator {
         };
         let changed = st.screen.mode != mode;
         if !changed && mode != ScreenContextMode::Manual {
+            // Answers kept while another picture was chosen go now as well.
+            if mode == ScreenContextMode::Off && self.invalidate_visual_locked(&mut st) {
+                self.publish_answer(&st);
+            }
             return st.screen.revision;
         }
+        // Turning on from Off withdraws nothing.
+        let withdrawn = changed && st.screen.mode != ScreenContextMode::Off;
         st.screen.advance(mode);
-        if changed && self.invalidate_visual_locked(&mut st) {
+        if withdrawn && self.invalidate_visual_locked(&mut st) {
             self.publish_answer(&st);
         }
+        st.screen.revision
+    }
+
+    /// Choose a picture for another question. A one-frame approval is used up
+    /// by its own question, so finished answers stay and only one still being
+    /// written is given up. Automatic sharing is withdrawn with all it showed.
+    pub fn prepare_screen_review(&self, selection: Option<ScreenSelection>) -> u64 {
+        let mut st = self.state.lock();
+        if !st.active {
+            return st.screen.revision;
+        }
+        let mut finished = std::mem::take(&mut st.visual_answers);
+        let running = st.foreground().map(|answer| answer.identity);
+        if st.screen.mode == ScreenContextMode::Automatic {
+            std::mem::swap(&mut st.visual_answers, &mut finished);
+        } else {
+            st.visual_answers
+                .extend(running.filter(|identity| finished.contains(identity)));
+            finished.retain(|identity| Some(*identity) != running);
+        }
+        st.screen.selection = selection;
+        st.screen.advance(ScreenContextMode::Off);
+        if self.invalidate_visual_locked(&mut st) {
+            self.publish_answer(&st);
+        }
+        st.visual_answers.append(&mut finished);
         st.screen.revision
     }
 

@@ -137,7 +137,7 @@ impl Host {
                     self.start();
                 }
             }
-            ShellAction::Ask { question } => self.session_command(SessionCommand::Ask { question }),
+            ShellAction::Ask { question } => self.ask(question),
             ShellAction::QuickAction { action } => self.quick_action(action),
             ShellAction::StopAnswer { generation } => {
                 self.session_command(SessionCommand::StopAnswer { generation });

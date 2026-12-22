@@ -162,7 +162,7 @@ if ($Worker) {
                 throw 'Live Text size proof requires Windows 11 25H2 or newer client.'
             }
             . (Join-Path $PSScriptRoot 'InstalledUpgrade.ps1')
-            $stem = 'Freely-1.1.1-windows-arm64'
+            $stem = 'Freely-1.2.0-windows-arm64'
             $dist = Join-Path $checkout 'dist'
             $provenancePath = Join-Path $dist "$stem-provenance.json"
             $msiPath = Join-Path $dist "$stem.msi"

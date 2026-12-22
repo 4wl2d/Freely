@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Optional, hosted-only fixture. Always try to preserve verified early frames.
+# Hosted-only fixture. Always try to preserve verified early frames.
 set -euo pipefail
 : "${RUNNER_TEMP:?}" "${GITHUB_OUTPUT:?}"
 work="$(mktemp -d "$RUNNER_TEMP/freely-preview-surfaces.XXXXXX")"
@@ -12,7 +12,7 @@ app="$PWD/dist/Freely Rust Preview.app"
 manifest="$app/Contents/Resources/model-manifest.json"
 cmp "$manifest" Benchmarks/STT/tdt-model-manifest.json
 model_directory="$(jq -er '.id + "-" + .revision' "$manifest")"
-[[ "$model_directory" =~ ^[a-z0-9-]+-[0-9a-f]{40}$ ]]
+[[ "$model_directory" =~ ^[a-z0-9-]+-[0-9a-f]{40}$ ]] || exit 1
 python3 Benchmarks/STT/fetch_verified_model.py --output "$work/models/$model_directory"
 report="$work/receipt.json"
 status=0

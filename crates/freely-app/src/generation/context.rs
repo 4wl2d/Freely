@@ -1,17 +1,26 @@
 //! Build and retain a snapshot only for the current text request. Corrections
 //! invalidate it before a retry or a late stream event can publish stale data.
 
+use super::controls::DETAILED_INSTRUCTION;
 use super::failure::RunError;
 use super::{GenerationCoordinator, GenerationState, PendingIntent, TextContext};
 use crate::GenerationDiagnostics;
 use freely_core::{
     AnswerLifecycle, AnswerStyle, AudioSource, ContextSnapshot, ConversationEngine,
-    GenerationIdentity,
+    GenerationIdentity, QuestionState, QuestionTrigger,
 };
 use freely_diag::{DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticValue};
 use freely_storage::UserProfile;
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// Whether the meeting still asks a detected question in these words.
+fn still_asked(conversation: &ConversationEngine, question: &QuestionState) -> bool {
+    conversation
+        .recent_questions()
+        .iter()
+        .any(|asked| asked.id == question.id && asked.revision == question.revision)
+}
 
 impl GenerationCoordinator {
     pub fn configure_context(
@@ -74,18 +83,22 @@ impl GenerationCoordinator {
                 .as_ref()
                 .is_some_and(|saved| saved.id == id)
         };
-        let pending = st.pending.as_ref().is_some_and(selected);
-        if !pending
-            && st.answer_context_id != Some(id)
+        if let Some(intent) = st.pending.as_mut().filter(|intent| selected(intent)) {
+            // A repeated request still waiting for the provider takes the
+            // corrected conversation when its turn comes.
+            intent.text_context = None;
+            self.conversation
+                .lock()
+                .discard_suggestions(self.session_epoch);
+            return;
+        }
+        if st.answer_context_id != Some(id)
             && !st
                 .retry
                 .as_ref()
                 .is_some_and(|retry| selected(&retry.intent))
         {
             return;
-        }
-        if pending {
-            st.pending = None;
         }
         if let Some(identity) = st.foreground().map(|answer| answer.identity) {
             self.trace(
@@ -96,11 +109,24 @@ impl GenerationCoordinator {
                 None,
             );
         }
-        self.invalidate_foreground(&mut st, false);
-        st.retry = None;
         self.conversation
             .lock()
             .discard_suggestions(self.session_epoch);
+        if Self::awaits_deliberate_answer(&st) {
+            self.renew_or_explain(&mut st);
+            return;
+        }
+        if Self::failed_without_text(&st) {
+            // Nothing on screen came from the old words. The reason and the
+            // offer to ask again stand, now about the corrected conversation.
+            st.answer_context_id = None;
+            if let Some(retry) = st.retry.as_mut() {
+                retry.intent.text_context = None;
+            }
+            return;
+        }
+        self.invalidate_foreground(&mut st, false);
+        st.retry = None;
         st.diagnostics.status =
             "Selected conversation was corrected · request an updated answer".to_string();
         self.publish_answer(&st);
@@ -108,7 +134,7 @@ impl GenerationCoordinator {
 
     pub(super) fn prepare_context(
         &self,
-        intent: &PendingIntent,
+        intent: &mut PendingIntent,
         identity: GenerationIdentity,
     ) -> Result<(ContextSnapshot, Uuid), RunError> {
         // Profile selection can be expensive. Work on a copy outside either lock,
@@ -128,7 +154,13 @@ impl GenerationCoordinator {
             };
             let mut config = st.context_config.clone();
             config.task = intent.task;
+            config.live_speech = intent.live_speech();
             config.maximum_input_tokens = config.maximum_input_tokens.min(input_limit);
+            if intent.expanded {
+                config.maximum_input_tokens = config
+                    .maximum_input_tokens
+                    .saturating_sub(DETAILED_INSTRUCTION.len());
+            }
             if intent.detailed {
                 config.output_reserve = st.options.detailed_output_tokens;
             }
@@ -152,15 +184,45 @@ impl GenerationCoordinator {
                 return Err(RunError::Cancelled);
             }
             let mut conversation = self.conversation.lock();
+            if intent.text_context.is_none()
+                && intent.about_detected_question()
+                && !still_asked(&conversation, &intent.question)
+            {
+                // The conversation took a correction that is still on its way
+                // to `question_invalidated`. A context built around the old
+                // wording would look current and answer it.
+                intent.ask_about_conversation();
+                if let Some(attempt) = st
+                    .retry
+                    .as_mut()
+                    .filter(|attempt| attempt.generation == identity.generation_id)
+                {
+                    attempt.intent.question = intent.question.clone();
+                }
+                Self::begin_presentation(&mut st, identity, intent.question.clone());
+            }
             let (snapshot, context_id, limited) = if let Some(saved) = &intent.text_context {
                 (saved.snapshot.clone(), saved.id, saved.limited)
             } else {
-                let (snapshot, id) = if intent.speculative {
+                let (mut snapshot, id) = if intent.speculative {
                     conversation.context_for_speculation(intent.question.clone(), &config)
                 } else {
                     conversation.context_for_generation(intent.question.clone(), &config)
                 }
-                .map_err(RunError::Core)?;
+                .map_err(|error| match intent.renews {
+                    // There was a conversation when the answer was asked for.
+                    Some(_) if error == freely_core::insufficient_conversation_context() => {
+                        RunError::ConversationChanged
+                    }
+                    _ => RunError::Core(error),
+                })?;
+                if intent.lost_its_subject(&snapshot) {
+                    return Err(RunError::ConversationChanged);
+                }
+                if intent.expanded {
+                    snapshot.trusted_instructions.push_str(DETAILED_INSTRUCTION);
+                    snapshot.estimated_tokens += DETAILED_INSTRUCTION.len();
+                }
                 let limited = !snapshot.limitations.is_empty() || profile_limited;
                 if !intent.visual.is_requested() {
                     let saved = Arc::new(TextContext {
@@ -230,8 +292,13 @@ impl GenerationCoordinator {
             .presentation
             .latest_replacement()
             .or_else(|| st.presentation.displayed());
+        // Help with a question outlives its first wording. A later question
+        // under the same name must not take that answer for its own.
         if let Some(answer) = answer.filter(|answer| {
-            answer.identity == identity && answer.lifecycle == AnswerLifecycle::Completed
+            answer.identity == identity
+                && answer.lifecycle == AnswerLifecycle::Completed
+                && (answer.question.trigger_reason == QuestionTrigger::Manual
+                    || still_asked(conversation, &answer.question))
         }) {
             conversation.record_suggestion(
                 answer.question.clone(),

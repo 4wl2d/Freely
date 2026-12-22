@@ -76,23 +76,25 @@ pub enum Action {
 pub struct Guide {
     pub step: Step,
     pub audio: Audio,
-    speech_ready: bool,
+    /// Transcription is ready, or its model is on the way. A download never
+    /// holds the setup up: only Start waits for it.
+    speech_settled: bool,
     has_answers: bool,
 }
 
 impl Guide {
-    pub fn new(requested: Step, audio: Audio, speech_ready: bool, has_answers: bool) -> Self {
+    pub fn new(requested: Step, audio: Audio, speech_settled: bool, has_answers: bool) -> Self {
         // Recheck earlier dependencies on resume, model change or source loss.
         let step = match requested {
             Step::Welcome => Step::Welcome,
             _ if audio != Audio::Selected => Step::Audio,
-            Step::Answers | Step::Ready if !speech_ready => Step::Speech,
+            Step::Answers | Step::Ready if !speech_settled => Step::Speech,
             step => step,
         };
         Self {
             step,
             audio,
-            speech_ready,
+            speech_settled,
             has_answers,
         }
     }
@@ -103,7 +105,7 @@ impl Guide {
         Some(match (self.step, action) {
             (Step::Welcome, Begin) => Step::Audio,
             (Step::Audio, ConfirmAudio) if self.audio == Audio::Selected => Step::Speech,
-            (Step::Speech, ConfirmSpeech) if self.speech_ready => Step::Answers,
+            (Step::Speech, ConfirmSpeech) if self.speech_settled => Step::Answers,
             (Step::Answers, TranscriptionOnly) => Step::Ready,
             (Step::Answers, UseAnswers) if self.has_answers => Step::Ready,
             (Step::Audio, Back) => Step::Welcome,
@@ -112,6 +114,21 @@ impl Guide {
             (Step::Ready, Back) => Step::Answers,
             _ => return None,
         })
+    }
+
+    /// Where an action leads on a step that Review opened: back to it, once
+    /// the step has what it needs. What was decided about AI answers stays
+    /// decided when somebody only looks at them.
+    pub fn next_in_review(self, action: Action) -> Option<Step> {
+        use Action::*;
+        match (self.step, action) {
+            (Step::Audio, ConfirmAudio | Back) if self.audio == Audio::Selected => {
+                Some(Step::Ready)
+            }
+            (Step::Speech, ConfirmSpeech | Back) if self.speech_settled => Some(Step::Ready),
+            (Step::Answers, Back) => Some(Step::Ready),
+            _ => self.next(action),
+        }
     }
 }
 
@@ -217,6 +234,28 @@ mod tests {
         assert_eq!(selected.next(Action::UseAnswers), Some(Step::Ready));
         assert_eq!(selected.next(Action::TranscriptionOnly), Some(Step::Ready));
         assert_eq!(selected.next(Action::ConfirmSpeech), None);
+    }
+
+    #[test]
+    fn a_step_that_review_opened_leads_back_to_it_once_it_is_settled() {
+        let step = |step, audio, settled| Guide::new(step, audio, settled, true);
+        for (page, confirm) in [
+            (Step::Audio, Action::ConfirmAudio),
+            (Step::Speech, Action::ConfirmSpeech),
+            (Step::Answers, Action::UseAnswers),
+        ] {
+            let settled = step(page, Audio::Selected, true);
+            for action in [confirm, Action::Back] {
+                assert_eq!(settled.next_in_review(action), Some(Step::Ready));
+            }
+        }
+        // Until then the guide goes on as it does the first time.
+        let silent = step(Step::Audio, Audio::MissingMicrophone, true);
+        assert_eq!(silent.next_in_review(Action::ConfirmAudio), None);
+        assert_eq!(silent.next_in_review(Action::Back), Some(Step::Welcome));
+        let missing = step(Step::Speech, Audio::Selected, false);
+        assert_eq!(missing.next_in_review(Action::ConfirmSpeech), None);
+        assert_eq!(missing.next_in_review(Action::Back), Some(Step::Audio));
     }
 
     #[test]

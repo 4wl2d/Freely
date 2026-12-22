@@ -25,6 +25,15 @@ pub(in crate::windows_app) enum RecoveryAction {
 }
 
 impl RecoveryAction {
+    /// The keys as people read them. `register` below asks Windows for the
+    /// same ones.
+    pub(in crate::windows_app) fn keys(self) -> &'static str {
+        match self {
+            Self::Unlock => "Ctrl+Alt+Shift+F8",
+            Self::Show => "Ctrl+Alt+Shift+F9",
+        }
+    }
+
     fn id(self) -> i32 {
         match self {
             Self::Unlock => 1,

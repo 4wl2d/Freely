@@ -4,9 +4,10 @@ use freely_core::AnswerStyle;
 use freely_llm::OutputTokenLimits;
 use freely_storage::{ApiAnswerProvider, DesktopSettings, PreferencesError, XaiReasoningEffort};
 
+/// A step a form takes from the saved value. Style and reasoning are picked
+/// directly instead, as a [`Choice`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
-    Style,
     LowerRate,
     RaiseRate,
     EnableAutomatic,
@@ -19,12 +20,10 @@ pub enum Action {
     RaiseNormal,
     LowerDetailed,
     RaiseDetailed,
-    Reasoning,
 }
 
 impl Action {
-    const ALL: [Self; 14] = [
-        Self::Style,
+    const ALL: [Self; 12] = [
         Self::LowerRate,
         Self::RaiseRate,
         Self::EnableAutomatic,
@@ -37,17 +36,15 @@ impl Action {
         Self::RaiseNormal,
         Self::LowerDetailed,
         Self::RaiseDetailed,
-        Self::Reasoning,
     ];
 
     pub fn label(self, russian: bool) -> &'static str {
         let (en, ru) = match self {
-            Self::Style => ("Next answer style", "Следующий стиль ответа"),
-            Self::LowerRate => ("−1 request/min", "−1 запрос/мин"),
-            Self::RaiseRate => ("+1 request/min", "+1 запрос/мин"),
+            Self::LowerRate => ("Fewer requests per minute", "Меньше запросов в минуту"),
+            Self::RaiseRate => ("More requests per minute", "Больше запросов в минуту"),
             Self::EnableAutomatic => (
                 "Allow automatic answers and summaries",
-                "Разрешить автоответы и итоги",
+                "Разрешить автоматические ответы и итоги",
             ),
             Self::DisableAutomatic => ("Switch to manual only", "Только вручную"),
             Self::EnableMicrophone => {
@@ -63,11 +60,10 @@ impl Action {
             Self::DisableSpeculation => {
                 ("Wait for complete questions", "Дожидаться полного вопроса")
             }
-            Self::LowerNormal => ("− Normal tokens", "− Токены ответа"),
-            Self::RaiseNormal => ("+ Normal tokens", "+ Токены ответа"),
-            Self::LowerDetailed => ("− Detailed tokens", "− Токены подробного ответа"),
-            Self::RaiseDetailed => ("+ Detailed tokens", "+ Токены подробного ответа"),
-            Self::Reasoning => ("Next reasoning level", "Следующий уровень рассуждений"),
+            Self::LowerNormal => ("Shorter normal answers", "Обычные ответы короче"),
+            Self::RaiseNormal => ("Longer normal answers", "Обычные ответы длиннее"),
+            Self::LowerDetailed => ("Shorter detailed answers", "Подробные ответы короче"),
+            Self::RaiseDetailed => ("Longer detailed answers", "Подробные ответы длиннее"),
         };
         if russian {
             ru
@@ -78,6 +74,95 @@ impl Action {
 }
 
 const CAPS: [usize; 9] = [128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
+
+/// The request limit moves in steps of ten, between one and 120 per minute.
+pub const RATE_STEP: usize = 10;
+const RATE_LIMIT: usize = 120;
+/// A form shows at most this many answer-length choices for one kind of answer.
+const CAP_CHOICES: usize = 4;
+
+/// About how many words fit in an answer of `tokens`: three words for every
+/// four tokens, rounded to ten. Settings keep and send tokens; people read
+/// words.
+pub fn approximate_words(tokens: usize) -> usize {
+    (tokens.saturating_mul(3).saturating_add(20) / 40 * 10).max(10)
+}
+
+/// "about 770 words" or "около 770 слов". Every multiple of ten takes the
+/// same Russian plural.
+pub fn about_words(tokens: usize, russian: bool) -> String {
+    let words = approximate_words(tokens);
+    if russian {
+        format!("около {words} слов")
+    } else {
+        format!("about {words} words")
+    }
+}
+
+/// Plain names for the answer-length steps a form offers, shortest first.
+const LENGTH_NAMES: [(&str, &str); CAP_CHOICES] = [
+    ("Short", "Короткий"),
+    ("Medium", "Средний"),
+    ("Long", "Длинный"),
+    ("Longest", "Самый длинный"),
+];
+
+fn next_rate(requests: usize, increase: bool) -> usize {
+    if increase {
+        (requests / RATE_STEP + 1) * RATE_STEP
+    } else {
+        requests.div_ceil(RATE_STEP).saturating_sub(1) * RATE_STEP
+    }
+    .clamp(1, RATE_LIMIT)
+}
+
+/// A value picked directly in a form, rather than stepped by an [`Action`].
+/// Each choice is checked against the values the form showed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Choice {
+    Style(AnswerStyle),
+    NormalCap(usize),
+    DetailedCap(usize),
+    Reasoning(XaiReasoningEffort),
+}
+
+/// The order and names of the reasoning levels a form offers.
+pub const REASONING_LEVELS: [XaiReasoningEffort; 4] = [
+    XaiReasoningEffort::Low,
+    XaiReasoningEffort::Medium,
+    XaiReasoningEffort::High,
+    XaiReasoningEffort::Xhigh,
+];
+
+pub fn style_label(style: AnswerStyle, russian: bool) -> &'static str {
+    let (en, ru) = match style {
+        AnswerStyle::Concise => ("Brief", "Кратко"),
+        AnswerStyle::Normal => ("Normal", "Обычно"),
+        AnswerStyle::Technical => ("Technical", "Технично"),
+        AnswerStyle::Bullet => ("Points", "Пункты"),
+        AnswerStyle::Explanatory => ("Explain", "Объяснять"),
+        AnswerStyle::Code => ("Code", "Код"),
+    };
+    if russian {
+        ru
+    } else {
+        en
+    }
+}
+
+pub fn reasoning_label(level: XaiReasoningEffort, russian: bool) -> &'static str {
+    let (en, ru) = match level {
+        XaiReasoningEffort::Low => ("Low", "Низкий"),
+        XaiReasoningEffort::Medium => ("Medium", "Средний"),
+        XaiReasoningEffort::High => ("High", "Высокий"),
+        XaiReasoningEffort::Xhigh => ("Highest", "Максимум"),
+    };
+    if russian {
+        ru
+    } else {
+        en
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TokenLimits {
@@ -117,6 +202,33 @@ impl TokenLimits {
 
     fn effective(self) -> (usize, usize) {
         (self.current.normal, self.current.detailed)
+    }
+
+    /// The largest few steps the route allows, shortest first.
+    fn steps(self, detailed: bool) -> Vec<usize> {
+        let maximum = if detailed {
+            self.maximum.detailed
+        } else {
+            self.maximum.normal
+        };
+        let allowed: Vec<_> = CAPS.into_iter().filter(|cap| *cap <= maximum).collect();
+        allowed[allowed.len().saturating_sub(CAP_CHOICES)..].to_vec()
+    }
+
+    /// The steps plus the current value when it is not one of them, so the
+    /// selected value is always one of the choices.
+    fn choices(self, detailed: bool) -> Vec<usize> {
+        let current = if detailed {
+            self.current.detailed
+        } else {
+            self.current.normal
+        };
+        let mut choices = self.steps(detailed);
+        if !choices.contains(&current) {
+            choices.push(current);
+            choices.sort_unstable();
+        }
+        choices
     }
 }
 
@@ -158,11 +270,9 @@ impl Options {
                 .parsed_base()
                 .map(|url| format!("{} · {}", url.origin().ascii_serialization(), custom.model))
         } else if let Some(plan) = &settings.chatgpt_answer {
-            Some(format!(
-                "OpenAI · ChatGPT {} · {}",
-                &plan.account_id.to_string()[..8],
-                plan.model_slug
-            ))
+            // The account is the signed-in plan; its id means nothing to
+            // the reader.
+            Some(format!("OpenAI · ChatGPT · {}", plan.model_slug))
         } else {
             settings
                 .grok_build_answer
@@ -187,6 +297,133 @@ impl Options {
         }
     }
 
+    pub fn style(&self) -> AnswerStyle {
+        self.style
+    }
+
+    pub fn requests_per_minute(&self) -> usize {
+        self.requests
+    }
+
+    /// Whether the selected connection can answer without a click at all.
+    pub fn automatic_supported(&self) -> bool {
+        self.automatic_supported
+    }
+
+    pub fn automatic(&self) -> bool {
+        self.automatic
+    }
+
+    pub fn microphone(&self) -> bool {
+        self.microphone
+    }
+
+    pub fn speculative(&self) -> bool {
+        self.speculative
+    }
+
+    /// The model and recipient that receive meeting text, when one is selected.
+    pub fn destination(&self) -> Option<&str> {
+        self.destination.as_deref()
+    }
+
+    pub fn reasoning(&self) -> Option<XaiReasoningEffort> {
+        self.reasoning
+    }
+
+    /// The effective normal and detailed answer lengths, when this connection
+    /// lets Freely choose them.
+    pub fn token_caps(&self) -> Option<(usize, usize)> {
+        self.token_limits.map(TokenLimits::effective)
+    }
+
+    /// The answer lengths a form offers, capped by the selected provider.
+    pub fn cap_choices(&self, detailed: bool) -> Vec<usize> {
+        self.token_limits
+            .map(|limits| limits.choices(detailed))
+            .unwrap_or_default()
+    }
+
+    /// The plain name of an answer-length choice: Short, Medium, Long and
+    /// Longest up the steps this connection offers. A saved value between
+    /// the steps is named by its size instead.
+    pub fn length_name(&self, cap: usize, detailed: bool, russian: bool) -> String {
+        let steps = self
+            .token_limits
+            .map(|limits| limits.steps(detailed))
+            .unwrap_or_default();
+        match steps.iter().position(|step| *step == cap) {
+            Some(index) => {
+                let (en, ru) = LENGTH_NAMES[index];
+                if russian { ru } else { en }.to_owned()
+            }
+            None => {
+                let words = approximate_words(cap);
+                if russian {
+                    format!("Около {words} слов")
+                } else {
+                    format!("About {words} words")
+                }
+            }
+        }
+    }
+
+    /// Whether a direct choice would change a shown value.
+    pub fn allows_choice(&self, choice: Choice) -> bool {
+        match choice {
+            Choice::Style(style) => style != self.style,
+            Choice::Reasoning(level) => self.reasoning.is_some_and(|current| current != level),
+            Choice::NormalCap(cap) => {
+                self.token_caps().is_some_and(|(normal, _)| normal != cap)
+                    && self.cap_choices(false).contains(&cap)
+            }
+            Choice::DetailedCap(cap) => {
+                self.token_caps()
+                    .is_some_and(|(_, detailed)| detailed != cap)
+                    && self.cap_choices(true).contains(&cap)
+            }
+        }
+    }
+
+    /// Apply a direct choice with the same compare-before-save rule as
+    /// [`Options::apply`].
+    pub fn choose(
+        &self,
+        choice: Choice,
+        settings: &mut DesktopSettings,
+    ) -> Result<(), PreferencesError> {
+        if !self.allows_choice(choice) || *self != Self::new(settings) {
+            return Err(PreferencesError::InvalidConfiguration);
+        }
+        let ai = &mut settings.preferences.ai;
+        match choice {
+            Choice::Style(style) => ai.answer_style = style,
+            Choice::Reasoning(level) => ai.reasoning_effort = level,
+            Choice::NormalCap(cap) => ai.normal_output_tokens = cap,
+            Choice::DetailedCap(cap) => ai.detailed_output_tokens = cap,
+        }
+        Ok(())
+    }
+
+    /// The billing note for automatic answers, shown beside that switch.
+    pub fn automatic_disclosure(&self, russian: bool) -> Option<&'static str> {
+        (self.destination.is_some() && self.automatic_supported).then_some(if russian {
+            "Freely отвечает сам, когда кто-то задаёт вопрос. Для этого он отправляет ИИ сказанное и ваши заметки, в том числе для итогов в фоне. Это может расходовать лимит плана или стоить денег."
+        } else {
+            "Freely answers by itself when someone asks a question. For that it sends the AI what was said and your notes, also for summaries in the background. This can use up your plan or cost money."
+        })
+    }
+
+    /// The billing note for early requests, shown beside that switch.
+    pub fn speculation_disclosure(&self, russian: bool) -> &'static str {
+        match (self.speculative, russian) {
+            (true, false) => "Experimental early requests are on. Partial meeting questions may be sent and billed before the speaker finishes.",
+            (true, true) => "Ранние запросы включены. Это экспериментальная функция: часть вопроса может быть отправлена и оплачена до конца реплики.",
+            (false, false) => "Early requests can send partial questions before the speaker finishes. Cancelled requests may still incur charges.",
+            (false, true) => "Ранние запросы могут отправить часть вопроса до конца реплики. Даже отменённые запросы могут быть платными.",
+        }
+    }
+
     pub fn actions(&self) -> impl Iterator<Item = Action> + '_ {
         Action::ALL
             .into_iter()
@@ -196,7 +433,6 @@ impl Options {
     pub fn allows(&self, action: Action) -> bool {
         use Action::*;
         match action {
-            Style => true,
             LowerRate => self.requests > 1,
             RaiseRate => self.requests < 120,
             EnableAutomatic => {
@@ -213,7 +449,6 @@ impl Options {
             LowerNormal | RaiseNormal | LowerDetailed | RaiseDetailed => {
                 self.next_cap(action).is_some()
             }
-            Reasoning => self.reasoning.is_some(),
         }
     }
 
@@ -244,15 +479,8 @@ impl Options {
         use Action::*;
         let ai = &mut settings.preferences.ai;
         match action {
-            Style => {
-                let index = AnswerStyle::ALL
-                    .iter()
-                    .position(|style| *style == self.style)
-                    .unwrap();
-                ai.answer_style = AnswerStyle::ALL[(index + 1) % AnswerStyle::ALL.len()];
-            }
-            LowerRate => ai.requests_per_minute -= 1,
-            RaiseRate => ai.requests_per_minute += 1,
+            LowerRate => ai.requests_per_minute = next_rate(self.requests, false),
+            RaiseRate => ai.requests_per_minute = next_rate(self.requests, true),
             EnableAutomatic | DisableMicrophone => settings.approve_automatic_answers(false)?,
             EnableMicrophone => settings.approve_automatic_answers(true)?,
             EnableSpeculation | DisableSpeculation => {
@@ -269,61 +497,41 @@ impl Options {
                     .next_cap(action)
                     .ok_or(PreferencesError::InvalidConfiguration)?
             }
-            Reasoning => {
-                use XaiReasoningEffort::*;
-                ai.reasoning_effort = match ai.reasoning_effort {
-                    Low => Medium,
-                    Medium => High,
-                    High => Xhigh,
-                    Xhigh => Low,
-                };
-            }
         }
         Ok(())
     }
 
     pub fn summary(&self, russian: bool) -> String {
-        let style = if russian {
-            match self.style {
-                AnswerStyle::Concise => "кратко",
-                AnswerStyle::Normal => "обычный",
-                AnswerStyle::Technical => "технический",
-                AnswerStyle::Bullet => "по пунктам",
-                AnswerStyle::Explanatory => "с объяснением",
-                AnswerStyle::Code => "код",
-            }
-        } else {
-            self.style.raw_value()
-        };
+        // "Name: value" reads correctly for every style in both languages.
+        let style = style_label(self.style, russian);
         let mut lines = vec![if russian {
             format!(
-                "Со следующей встречи · стиль {style} · до {} запросов в минуту",
+                "Со следующей встречи · Стиль ответа: {} · до {} запросов в минуту",
+                style.to_lowercase(),
                 self.requests
             )
         } else {
             format!(
-                "From the next meeting · {style} style · up to {} requests per minute",
+                "From the next meeting · Style: {style} · up to {} requests per minute",
                 self.requests
             )
         }];
         if let Some(limits) = self.token_limits {
             let (normal, detailed) = limits.effective();
+            let (normal, detailed) = (about_words(normal, russian), about_words(detailed, russian));
             lines.push(if russian {
-                format!("Для этого подключения · до {normal} токенов ответа, до {detailed} для подробного. Изменения применяются ко всем моделям с учётом их лимитов.")
+                format!("Для этого подключения · обычный ответ {normal}, подробный — {detailed}. Изменения применяются ко всем моделям с учётом их лимитов.")
             } else {
-                format!("This connection · up to {normal} tokens for normal answers and {detailed} for detailed answers. Changes apply across models, subject to their limits.")
+                format!("This connection · normal answers {normal}, detailed answers {detailed}. Changes apply across models, subject to their limits.")
             });
         }
         if let Some(reasoning) = self.reasoning {
-            lines.push(format!(
-                "{} · {}",
-                if russian {
-                    "Рассуждения xAI"
-                } else {
-                    "xAI reasoning"
-                },
-                reasoning.raw_value()
-            ));
+            let level = reasoning_label(reasoning, russian);
+            lines.push(if russian {
+                format!("Рассуждения xAI: {}", level.to_lowercase())
+            } else {
+                format!("xAI reasoning: {level}")
+            });
         }
         if let Some(destination) = &self.destination {
             lines.push(format!(
@@ -334,12 +542,8 @@ impl Options {
                     "Recipient"
                 }
             ));
-            if self.automatic_supported {
-                lines.push(if russian {
-                    "При включении вопросы из звука встречи запускают ответы. Фрагменты расшифровки и контекст отправляются автоматически, включая фоновую подготовку итогов. Возможны списания или расход лимита плана."
-                } else {
-                    "When enabled, meeting audio questions trigger answers. Relevant transcript and context are sent automatically, including for background summaries. Requests can use plan limits or incur charges."
-                }.into());
+            if let Some(disclosure) = self.automatic_disclosure(russian) {
+                lines.push(disclosure.into());
             }
             let (en, ru) = if self.automatic && self.microphone {
                 (
@@ -356,14 +560,7 @@ impl Options {
             };
             lines.push(if russian { ru } else { en }.into());
             if self.automatic {
-                let (en, ru) = if self.speculative {
-                    ("Experimental early requests are on. Partial meeting questions may be sent and billed before the speaker finishes.",
-                     "Ранние запросы включены. Часть вопроса может быть отправлена и оплачена до конца реплики.")
-                } else {
-                    ("Early requests can send partial questions before the speaker finishes. Cancelled requests may still incur charges.",
-                     "Дополнительная функция позволяет отправлять вопрос до конца реплики. Даже отменённые запросы могут быть платными.")
-                };
-                lines.push(if russian { ru } else { en }.into());
+                lines.push(self.speculation_disclosure(russian).into());
             }
         }
         lines.join("\n")

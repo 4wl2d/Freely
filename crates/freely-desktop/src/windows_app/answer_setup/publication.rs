@@ -1,5 +1,6 @@
 //! Commit only the verified answer route. Hold the writer across readback so
 //! cleanup never deletes the credential still referenced by the saved route.
+use super::unused_key::{Retired, UnusedKey};
 use super::{same_api_model, AnswerSelection};
 use freely_llm::{CredentialStoreError, CredentialStoring};
 use freely_storage::{ApiAnswerSettings, DesktopSettings, DesktopSettingsStore};
@@ -11,7 +12,7 @@ pub(super) fn publish_answer_selection(
     selection: AnswerSelection,
     expected_routes: Option<&DesktopSettings>,
     vault: impl Fn(&ApiAnswerSettings) -> Arc<dyn CredentialStoring>,
-) -> anyhow::Result<Option<CredentialStoreError>> {
+) -> anyhow::Result<Option<UnusedKey>> {
     let mut writer = store.open_writer()?;
     let mut next = store.read_existing()?;
     if expected_routes.is_some_and(|expected| !next.same_answer_routes(expected)) {
@@ -28,7 +29,7 @@ pub(super) fn publish_answer_selection(
             );
             if next.chatgpt_answer.is_some() || next.grok_build_answer.is_some() {
                 *current = next;
-                anyhow::bail!("Open the selected plan’s settings to disconnect the account.");
+                anyhow::bail!("Open the selected plan's settings to disconnect the account.");
             }
             next.clear_answer_routes();
             None
@@ -96,18 +97,19 @@ pub(super) fn publish_answer_selection(
         "The saved answer connection could not be confirmed."
     );
 
-    let cleanup_error = previous_api
+    let api = previous_api
         .filter(|previous| {
             !next
                 .api_answer
                 .as_ref()
                 .is_some_and(|selected| selected.same_credential(previous))
         })
-        .and_then(|previous| vault(&previous).delete().err());
-    let custom_cleanup = previous_custom.as_ref().and_then(|previous| {
-        freely_desktop::custom_answer::retire_unreferenced_custom(current, previous).err()
+        .filter(|previous| vault(previous).delete().is_err());
+    let custom = previous_custom.filter(|previous| {
+        freely_desktop::custom_answer::retire_unreferenced_custom(current, previous).is_err()
     });
-    Ok(cleanup_error.or(custom_cleanup))
+    let left = api.map(Retired::Api).into_iter();
+    Ok(UnusedKey::of(left.chain(custom.map(Retired::Custom))))
 }
 
 #[cfg(test)]

@@ -2,9 +2,10 @@
 //! originating session, window, or revision before applying a delayed action.
 
 use super::{Flow, PanelRuntime};
+use crate::native::provider_fields::Field;
 use crate::settings_window::SettingsScope;
 use crate::Message;
-use freely_mac_host::protocol::PanelCommand;
+use freely_mac_host::protocol::{PanelCommand, ShellAction};
 use gpui::AsyncApp;
 
 impl PanelRuntime {
@@ -38,6 +39,8 @@ impl PanelRuntime {
 
             Message::Actions(input) => self.actions(cx, input, running)?,
             Message::SetPositionLock(locked) => self.set_position_lock(cx, locked)?,
+            Message::SetCapturePrivacy(enabled) => self.set_capture_privacy(cx, enabled)?,
+            Message::Chrome(action) => self.chrome(cx, action, running)?,
             Message::FocusReading => self.focus_reading(running),
             Message::SelectAllReading => self.select_all_reading(cx, running)?,
             Message::CopySelection(expected) => self.copy_selection(cx, running, expected)?,
@@ -45,20 +48,58 @@ impl PanelRuntime {
             Message::RefreshAppearance => self.refresh_appearance(cx)?,
             Message::SelectRoute(route) => self.change_route(cx, route)?,
             Message::FocusProviderField(row) => self.focus_provider_field(cx, row, running)?,
+            Message::FindModel => self.panel.focus_speech_model(),
+            Message::FieldTyped(field) => self.window.update(cx, |view, _, cx| {
+                if field == Field::Model {
+                    view.find_model(&self.panel.speech_model());
+                    if view.model_search().is_some() {
+                        // The page is as long as what was found. The field
+                        // stays in sight, with the first models under it.
+                        view.provider_fields.show(Field::Model);
+                    }
+                }
+                view.typed_in(field, &self.panel);
+                cx.notify();
+            })?,
+            Message::FieldFocusChanged => {
+                // A click leaves the keyboard with the page: Return stays with
+                // the page's next step instead of the control under the mouse.
+                let writing = self.panel.field_has_keyboard();
+                self.window.update(cx, |view, window, cx| {
+                    if !writing {
+                        view.focus_setup(window);
+                    }
+                    cx.notify();
+                })?
+            }
+            Message::PageStep => {
+                let step = self.window.read_with(cx, |view, _| view.page_step())?;
+                if let Some(step) = step.filter(|_| !self.hidden) {
+                    return self.dispatch(cx, step);
+                }
+            }
             Message::FocusPanelControl { backwards } => self.focus_control(cx, backwards)?,
             Message::JumpToLatest => self.jump_to_latest(cx)?,
+            Message::ReadOn => self.window.update(cx, |view, _, cx| {
+                view.read_on();
+                cx.notify();
+            })?,
             Message::SetCompactMeeting(compact) => {
                 if self.desktop && running && self.panel.window.isVisible() {
                     self.set_compact(cx, compact)?;
                 }
             }
+            Message::BackToStrip => self.back_to_strip(cx, running)?,
             Message::PanelDragStarted { origin, compact } => {
                 self.begin_drag(cx, origin, compact)?
             }
-            Message::PanelDragEnded => self.end_drag()?,
+            Message::PanelDragEnded => self.drag_ended(cx)?,
             Message::DisplaysChanged => self.displays_changed(),
 
+            Message::SettingsShortcut => self.settings_shortcut(cx, running)?,
             Message::OpenSettingsSection(section) => {
+                self.window
+                    .update(cx, |view, _, _| view.settings_retry = Some(section))?;
                 self.open_settings(cx, SettingsScope::Preparation, Some(section))?
             }
             Message::OpenMeetingPrivacy => {
@@ -97,6 +138,7 @@ impl PanelRuntime {
             }
             Message::ModelFinished(identity, state) => self.model_finished(cx, identity, state)?,
             Message::MeetingContext(action) => self.meeting_context(cx, action, running)?,
+            Message::ContextText => self.window.update(cx, |_, _, cx| cx.notify())?,
             Message::LocalAnswer(action) => self.local_answer(cx, action)?,
             Message::LocalAnswerFinished(revision, finished) => {
                 self.local_finished(cx, revision, finished)?
@@ -115,16 +157,49 @@ impl PanelRuntime {
             }
             Message::ChatGptSettings(action) => self.chatgpt(cx, action)?,
             Message::GrokBuildSettings(action) => self.grok_build(cx, action)?,
+            Message::OpenOfficialPage(page) => crate::official_page::open(page),
 
+            Message::Escape => {
+                // The view resolves the innermost layer; its Back runs through
+                // the same guarded handler as the visible control.
+                let back = self.window.update(cx, |view, window, cx| {
+                    let mut back = view.escape();
+                    // The choices behind a row of Prepare close before the
+                    // panel does.
+                    if matches!(back, Some(Message::Action(ShellAction::Hide)))
+                        && view.close_setup_section()
+                    {
+                        view.focus_setup(window);
+                        back = None;
+                    }
+                    cx.notify();
+                    back
+                })?;
+                if let Some(back) = back {
+                    return self.dispatch(cx, back);
+                }
+            }
             Message::Action(action) => self.shell_action(cx, action)?,
             Message::DisplayedAnswer(action, generation) => {
                 self.displayed_answer(cx, action, generation, running)?
             }
             Message::MeetingAudio(control) => self.audio_control(cx, control, running)?,
             Message::RetryMeetingAudio(control) => self.retry_audio(cx, control, running)?,
+            Message::RetryAllMeetingAudio(controls) => {
+                for control in controls {
+                    self.retry_audio(cx, control, running)?;
+                }
+            }
+            Message::MeetingUi(action) => self.meeting_ui(cx, action, running)?,
             Message::SubmitDraft(session, submitted) => {
                 self.submit_draft(cx, session, submitted, running)?
             }
+            Message::QuestionEditor(state) => self.window.update(cx, |view, _, cx| {
+                view.page.editor = state;
+                cx.notify();
+            })?,
+            Message::AnswerThis(question) => self.answer_this(cx, question, running)?,
+            Message::OpenMeetingFix(fix) => self.open_meeting_fix(cx, fix, running)?,
             Message::ScreenContext(action) => self.screen_action(cx, action)?,
             Message::Presentation(action) => self.presentation_action(cx, action)?,
             Message::ConfirmEnd => self.confirm_end(cx, false)?,
@@ -161,10 +236,7 @@ impl PanelRuntime {
                     self.focus_question(cx)?;
                 }
             }
-            ShowAnswer => {
-                self.set_compact(cx, false)?;
-                self.change_route(cx, freely_mac_host::protocol::Route::Answer)?;
-            }
+            ShowAnswer { asked } => self.show_requested_answer(cx, asked)?,
             Session { running, snapshot } => self.update_session(cx, running, *snapshot)?,
             MeetingStarted(request_id) => self.meeting_started(cx, request_id)?,
             MeetingShortcut {
@@ -178,16 +250,14 @@ impl PanelRuntime {
             PositionLockResult(result) => self.position_saved(cx, result)?,
             PanelOpacityResult(result) => self.opacity_saved(cx, result)?,
             TextSizeResult(result) => self.text_size_saved(cx, result)?,
-            HintShortcutStatus(status) => self.hint_status(cx, status)?,
-            ToggleShortcutStatus(status) => {
-                if self.toggle_shortcut != Some(status) {
-                    self.toggle_shortcut = Some(status);
-                    let language = self
-                        .window
-                        .read_with(cx, |view, _| view.settings_language())?;
-                    self.refresh_menu(language, running);
-                }
+            HintShortcutStatus(status) => {
+                self.hint_status(cx, status)?;
+                // The empty question field names the shortcut.
+                self.window.read_with(cx, |view, _| {
+                    self.panel.set_question_prompt(&view.question_prompt());
+                })?;
             }
+            ToggleShortcutStatus(status) => self.toggle_status(cx, status, running)?,
             HintShortcutResult(result) => self.hint_saved(cx, result)?,
             AnswerLanguageResult { request_id, result } => {
                 self.answer_language_saved(cx, request_id, result)?

@@ -395,3 +395,197 @@ fn evicted_summary_evidence_remains_watched_until_corrected() {
     assert!(!engine.generation_context_is_current(second));
     assert!(engine.rolling_summary().unwrap().facts.is_empty());
 }
+
+#[test]
+fn a_context_that_allows_the_speaker_to_go_on_lapses_only_when_words_change() {
+    for (first, last, current) in [
+        (
+            "The deadline is Wednesday",
+            "The deadline is Wednesday, at noon.",
+            true,
+        ),
+        (
+            "The deadline is Wednesday",
+            "The deadline is Thursday.",
+            false,
+        ),
+        ("The limit is 20", "The limit is 200.", false),
+        ("The limit is", "The limit was 20.", false),
+    ] {
+        let epoch = SessionEpoch::new(1);
+        let mut engine = ConversationEngine::default();
+        engine.begin(SessionId::new(), epoch, false);
+        let partial = TranscriptSegment {
+            finality: TranscriptFinality::Partial,
+            ..segment(first)
+        };
+        engine.apply(TranscriptEvent::Insert(partial.clone()), epoch, 2.0);
+        let question = QuestionState::manual("What is it?");
+        let config = ContextConfiguration {
+            live_speech: LiveSpeech::MayContinue,
+            ..Default::default()
+        };
+        let (_, id) = engine
+            .context_for_generation(question.clone(), &config)
+            .unwrap();
+        let (_, strict) = engine
+            .context_for_speculation(question, &ContextConfiguration::default())
+            .unwrap();
+        let update = engine.apply(
+            TranscriptEvent::Finalize(TranscriptSegment {
+                text: last.into(),
+                finality: TranscriptFinality::Final,
+                revision: 2,
+                ..partial
+            }),
+            epoch,
+            2.3,
+        );
+        assert_eq!(update.invalidated_context_id, (!current).then_some(id));
+        assert_eq!(engine.generation_context_is_current(id), current, "{last}");
+        assert!(!engine.generation_context_is_current(strict), "{last}");
+    }
+}
+
+#[test]
+fn a_context_without_live_speech_keeps_the_finalized_start_of_a_turn() {
+    let epoch = SessionEpoch::new(1);
+    let mut engine = ConversationEngine::default();
+    engine.begin(SessionId::new(), epoch, false);
+    engine.apply(
+        TranscriptEvent::Insert(segment("The launch is in May.")),
+        epoch,
+        2.0,
+    );
+    let live = TranscriptSegment {
+        finality: TranscriptFinality::Partial,
+        ..timed_segment("The budget may", 2, 2.2, 3.0)
+    };
+    let update = engine.apply(TranscriptEvent::Insert(live.clone()), epoch, 3.0);
+    assert_eq!(update.turns.len(), 1, "one turn is still being spoken");
+    let config = ContextConfiguration {
+        live_speech: LiveSpeech::Omit,
+        ..Default::default()
+    };
+    let (context, id) = engine
+        .context_for_generation(QuestionState::manual("When is the launch?"), &config)
+        .unwrap();
+    assert!(context.user_context.contains("The launch is in May."));
+    assert!(!context.user_context.contains("The budget may"));
+    engine.apply(
+        TranscriptEvent::Finalize(TranscriptSegment {
+            text: "Their budget is forty.".into(),
+            finality: TranscriptFinality::Final,
+            revision: 2,
+            ..live
+        }),
+        epoch,
+        3.4,
+    );
+    assert!(engine.generation_context_is_current(id));
+}
+
+#[test]
+fn a_detected_question_is_evidence_even_when_its_turn_does_not_fit() {
+    let epoch = SessionEpoch::new(1);
+    let mut engine = ConversationEngine::default();
+    engine.begin(SessionId::new(), epoch, false);
+    let asked = segment(&format!("What is {} budget?", "the quarterly ".repeat(80)));
+    let question = engine
+        .apply(TranscriptEvent::Insert(asked.clone()), epoch, 3.0)
+        .new_question
+        .expect("question");
+    // Leave room for the question itself, but not for its whole turn as well.
+    let mut silent = ConversationEngine::default();
+    silent.begin(SessionId::new(), epoch, false);
+    let alone = silent
+        .context_for_generation(
+            QuestionState::manual(question.text.clone()),
+            &ContextConfiguration::default(),
+        )
+        .unwrap()
+        .0;
+    let config = ContextConfiguration {
+        // The builder also reserves 500 for notices and separators.
+        maximum_input_tokens: alone.estimated_tokens + 600,
+        ..Default::default()
+    };
+    let (context, id) = engine.context_for_generation(question, &config).unwrap();
+    assert!(context.provenance.iter().all(|p| p.segment_ids.is_empty()));
+    engine.apply(
+        TranscriptEvent::Revise(TranscriptSegment {
+            text: "The budget is fine.".into(),
+            revision: 2,
+            ..asked
+        }),
+        epoch,
+        4.0,
+    );
+    assert!(!engine.generation_context_is_current(id));
+}
+
+#[test]
+fn a_pause_keeps_the_words_of_an_unfinished_sentence_and_a_failure_does_not() {
+    for paused in [true, false] {
+        let mut engine = ConversationEngine::default();
+        let epoch = SessionEpoch::new(1);
+        let source = AudioSource::SystemAudio;
+        engine.begin(SessionId::new(), epoch, false);
+        let asked = engine
+            .apply(
+                TranscriptEvent::Upsert(timed_segment("What is the plan?", 1, 1.0, 2.0)),
+                epoch,
+                3.0,
+            )
+            .new_question
+            .expect("question");
+        let live = TranscriptSegment {
+            finality: TranscriptFinality::Partial,
+            ..timed_segment("How should we release the new", 2, 2.5, 4.0)
+        };
+        engine.apply(TranscriptEvent::Upsert(live.clone()), epoch, 4.0);
+        let config = ContextConfiguration {
+            live_speech: LiveSpeech::MayContinue,
+            ..Default::default()
+        };
+        let (_, deliberate) = engine
+            .context_for_generation(QuestionState::manual("Help"), &config)
+            .unwrap();
+        let (_, unasked) = engine
+            .context_for_speculation(QuestionState::manual("Help"), &config)
+            .unwrap();
+
+        let next = SourceEpoch::new(live.stream_epoch.raw_value() + 1);
+        let update = if paused {
+            engine.pause_source_epoch(next, source, epoch)
+        } else {
+            engine.set_source_epoch(next, source, epoch)
+        };
+        assert_eq!(update.segments.len(), if paused { 2 } else { 1 });
+        assert!(update
+            .segments
+            .iter()
+            .all(|segment| segment.finality == TranscriptFinality::Final));
+        assert_eq!(engine.generation_context_is_current(deliberate), paused);
+        assert!(!engine.generation_context_is_current(unasked));
+        if paused {
+            // Half a sentence is no question, however long the pause lasts,
+            // and the one before it stays asked.
+            assert!(update.invalidated_question_ids.is_empty());
+            assert_eq!(engine.tick(60.0, Some(epoch)).new_question, None);
+            assert_eq!(engine.recent_questions(), [asked]);
+        }
+        // The recognizer was retired, so its last word on the matter is late.
+        let late = engine.apply(
+            TranscriptEvent::Finalize(TranscriptSegment {
+                text: "How should we release the new app?".into(),
+                revision: live.revision + 5,
+                finality: TranscriptFinality::Final,
+                ..live
+            }),
+            epoch,
+            61.0,
+        );
+        assert_eq!(late.result, ReconciliationResult::WrongEpoch);
+    }
+}

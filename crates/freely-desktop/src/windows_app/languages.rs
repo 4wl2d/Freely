@@ -7,7 +7,16 @@ use freely_storage::{DesktopLocalSpeechModel, DesktopSettings, InterfaceLanguage
 use gpui::{Context, Window};
 use uuid::Uuid;
 
+/// Whether the speech language of the next meeting is a choice: Parakeet
+/// hears it by itself, and some services keep theirs with the connection.
 pub(super) fn can_choose_whisper_language(settings: &DesktopSettings) -> bool {
+    settings.cloud_speech.as_ref().map_or_else(
+        || listens_with_whisper(settings),
+        |saved| freely_desktop::cloud_speech::uses_speech_language(saved.provider),
+    )
+}
+
+fn listens_with_whisper(settings: &DesktopSettings) -> bool {
     freely_desktop::local_speech::WHISPER_ENGINE_LINKED
         && settings.cloud_speech.is_none()
         && matches!(
@@ -42,10 +51,10 @@ fn set_next_answer_language(
         "{}",
         match settings.interface_language {
             InterfaceLanguage::English => {
-                "The saved answer language changed. Reopen Freely to load it."
+                "The answer language was changed in another window. Close Freely and open it again."
             }
             InterfaceLanguage::Russian => {
-                "Сохранённый язык ответов изменился. Откройте Freely заново."
+                "Язык ответов изменили в другом окне. Закройте Freely и откройте снова."
             }
         }
     );
@@ -59,16 +68,43 @@ fn set_whisper_language(
     language: &str,
 ) -> Result<()> {
     anyhow::ensure!(
-        can_choose_whisper_language(settings)
+        listens_with_whisper(settings)
             && settings.local_speech == expected.model
             && settings.preferences.audio.speech_language == expected.language,
         "{}",
         match settings.interface_language {
             InterfaceLanguage::English => {
-                "The saved Whisper model or language changed. Reopen Freely to load it."
+                "The Whisper model or its language was changed in another window. Close Freely and open it again."
             }
             InterfaceLanguage::Russian => {
-                "Сохранённая модель Whisper или язык изменились. Откройте Freely заново."
+                "Модель Whisper или её язык изменили в другом окне. Закройте Freely и откройте снова."
+            }
+        }
+    );
+    settings.preferences.audio.speech_language = language.to_owned();
+    Ok(())
+}
+
+/// The same for the settings pages, where the language may belong to a
+/// cloud service.
+fn set_speech_language(
+    settings: &mut DesktopSettings,
+    shown: &DesktopSettings,
+    language: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        can_choose_whisper_language(settings)
+            && settings.cloud_speech == shown.cloud_speech
+            && settings.local_speech == shown.local_speech
+            && settings.preferences.audio.speech_language
+                == shown.preferences.audio.speech_language,
+        "{}",
+        match settings.interface_language {
+            InterfaceLanguage::English => {
+                "How speech becomes text was changed in another window. Close Freely and open it again."
+            }
+            InterfaceLanguage::Russian => {
+                "Способ расшифровки изменили в другом окне. Закройте Freely и откройте снова."
             }
         }
     );
@@ -87,11 +123,15 @@ impl SetupWindow {
             && self
                 .active_guide()
                 .is_some_and(|page| page.step == super::Step::Speech);
+        let prepare = self.primary_window(window)
+            && self.prepare_part == Some(super::preparation::Part::Transcription);
+        // The page of the saved cloud service has the same choice.
+        let editor = self.primary_window(window) && self.speech_setup.is_some();
         let settings = self
             .settings_for_window(window)
             .is_some_and(|settings| settings.section == settings_window::Section::Audio);
         if !self.settings_accepts_control(window)
-            || !(guide || settings)
+            || !(guide || prepare || editor || settings)
             || !self.settings_chrome_visible()
             || self
                 .display_share
@@ -108,14 +148,51 @@ impl SetupWindow {
         if !desktop.is_idle() || !can_choose_whisper_language(&desktop.settings) {
             return;
         }
-        let expected = WhisperLanguageSelection {
-            model: desktop.settings.local_speech.clone(),
-            language: desktop.settings.preferences.audio.speech_language.clone(),
-        };
+        let shown = desktop.settings.clone();
         desktop.error = desktop
-            .edit_settings_checked(|settings| set_whisper_language(settings, &expected, language))
+            .edit_settings_checked(|settings| set_speech_language(settings, &shown, language))
             .err()
             .map(|error| error.to_string());
+        cx.notify();
+    }
+
+    /// Changes the speech language of a cloud service before its audio is
+    /// allowed. What the person would agree to is then another request, so
+    /// Freely asks again with the new words.
+    pub(super) fn choose_consent_language(
+        &mut self,
+        request: Uuid,
+        language: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.primary_window(window) {
+            return;
+        }
+        let Some(desktop) = self
+            .desktop
+            .as_mut()
+            .filter(|desktop| can_choose_whisper_language(&desktop.settings))
+        else {
+            return;
+        };
+        let asked = self
+            .speech_consent
+            .as_ref()
+            .is_some_and(|start| start.id == request && start.consent.matches(&desktop.settings));
+        if !asked || desktop.settings.preferences.audio.speech_language == language {
+            return;
+        }
+        let shown = desktop.settings.clone();
+        if let Err(error) = desktop
+            .edit_settings_checked(|settings| set_speech_language(settings, &shown, language))
+        {
+            desktop.error = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        self.speech_consent = None;
+        self.start_meeting(window, cx);
         cx.notify();
     }
 
@@ -160,7 +237,7 @@ impl SetupWindow {
         if self.pending_plan_start.is_some()
             || self.speech_consent.is_some()
             || !desktop.pending_settings.is_idle()
-            || !can_choose_whisper_language(&desktop.settings)
+            || !listens_with_whisper(&desktop.settings)
             || model != &desktop.settings.local_speech
         {
             return None;
@@ -262,13 +339,42 @@ impl SetupWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freely_storage::DesktopSettingsStore;
+    use freely_storage::{
+        CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings, DesktopSettingsStore,
+    };
+
+    fn cloud(provider: CloudSpeechProvider) -> DesktopSettings {
+        let mut settings = DesktopSettings::default();
+        settings.cloud_speech = Some(CloudSpeechSettings::new(
+            provider,
+            CloudSpeechRegion::Global,
+            "fixture".into(),
+        ));
+        settings
+    }
+
+    #[test]
+    fn a_service_that_takes_the_speech_language_offers_it_like_whisper() {
+        assert!(!can_choose_whisper_language(&DesktopSettings::default()));
+        assert!(can_choose_whisper_language(&cloud(
+            CloudSpeechProvider::Deepgram
+        )));
+        assert!(!can_choose_whisper_language(&cloud(
+            CloudSpeechProvider::GoogleCloudSpeech
+        )));
+        // A choice never lands on another service or an older language.
+        let shown = cloud(CloudSpeechProvider::Deepgram);
+        let mut saved = cloud(CloudSpeechProvider::AssemblyAi);
+        assert!(set_speech_language(&mut saved, &shown, "ru").is_err());
+        let mut saved = shown.clone();
+        set_speech_language(&mut saved, &shown, "ru").unwrap();
+        assert_eq!(saved.preferences.audio.speech_language, "ru");
+        assert!(set_speech_language(&mut saved, &shown, "auto").is_err());
+    }
 
     #[cfg(feature = "whisper-local")]
     #[test]
     fn whisper_language_edit_preserves_the_rest_of_the_saved_configuration() {
-        use freely_storage::{CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings};
-
         let root = tempfile::tempdir().unwrap();
         let store = DesktopSettingsStore::new(root.path());
         let mut writer = store.open_writer().unwrap();

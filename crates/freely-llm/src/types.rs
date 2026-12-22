@@ -308,9 +308,7 @@ pub enum XaiError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum GrokBuildError {
-    #[error(
-        "Install the official Grok Build app helper, then return here and click Connect Grok."
-    )]
+    #[error("Install the official Grok Build app and connect it again.")]
     NotInstalled,
     #[error("Sign in to Grok Build with your grok.com account to use your subscription. An API-key login cannot be used for this connection.")]
     SignInRequired,

@@ -338,7 +338,7 @@ pub enum PreferencesError {
         "The selected profile is unavailable. Explicitly select another profile or select None."
     )]
     MissingSelectedProfile,
-    #[error("The profile exceeds a field limit. Shorten it or import a text file no larger than 128 KiB.")]
+    #[error("The profile exceeds a field limit. Shorten it or import a text file no larger than 128 KB.")]
     ProfileTooLarge,
     #[error("The settings file is unreadable or corrupted. It has been preserved. Clear local settings explicitly to restore defaults.")]
     CorruptConfiguration,
@@ -348,7 +348,7 @@ pub enum PreferencesError {
     StorageUnavailable,
     #[error("Freely Desktop settings already have an active writer.")]
     SettingsInUse,
-    #[error("Import a text or Markdown file no larger than 128 KiB.")]
+    #[error("Import a text or Markdown file no larger than 128 KB.")]
     ImportTooLarge,
     #[error("Choose a local .txt, .md or .markdown file. PDF and scanned document import are not supported.")]
     UnsupportedImport,

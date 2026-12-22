@@ -3,18 +3,20 @@
 //! Bind every result to both its meeting and the current review revision.
 
 mod picker;
+mod picture;
 mod view;
 
-pub(super) use view::render;
+pub(super) use view::{render, sheet};
 
 use super::session::{Meeting, ScreenApproval};
 use super::text_field::TextField;
+use super::view::sheet::Place;
 use super::{LiveMeeting, SetupWindow};
 use freely_core::{GenerationId, SessionPhase, VisualSnapshotId};
 use freely_desktop::windows_screen_context::{
     ScreenCrop, ScreenPreview, ScreenSize, WindowsScreenSource,
 };
-use gpui::{prelude::*, Context, Entity, RenderImage, Window};
+use gpui::{prelude::*, App, Context, Entity, RenderImage, Window};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::runtime::Handle;
@@ -41,6 +43,19 @@ pub(super) struct ScreenControls {
     preview: Option<ReviewedFrame>,
     region: Option<RegionFields>,
     notice: Option<Notice>,
+    /// Automatic screen context ended by itself. Said once, until it is
+    /// closed or the person asks about the screen again.
+    ended: Option<Ended>,
+    /// Where the page is scrolled to.
+    place: Place,
+}
+
+/// Why automatic screen context ended by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    Hidden,
+    Paused,
+    SourceLost,
 }
 
 struct ReviewedFrame {
@@ -48,9 +63,46 @@ struct ReviewedFrame {
     image: Arc<RenderImage>,
 }
 
+impl ReviewedFrame {
+    /// The picture's own pixels.
+    fn size(&self) -> [u32; 2] {
+        let size = self.image.size(0);
+        [size.width.0, size.height.0].map(|edge| edge.max(1) as u32)
+    }
+}
+
 struct RegionFields {
     extent: ScreenSize,
     fields: [Entity<TextField>; 4],
+}
+
+impl RegionFields {
+    /// The part as the four fields say it, if it lies inside the picture.
+    fn part(&self, cx: &App) -> Option<[u32; 4]> {
+        let [x, y, width, height] = self
+            .fields
+            .each_ref()
+            .map(|field| field.read(cx).value().trim().parse::<u32>().ok());
+        let part = [x?, y?, width?, height?];
+        let [x, y, width, height] = part;
+        (width > 0
+            && height > 0
+            && x.checked_add(width)? <= self.extent.width
+            && y.checked_add(height)? <= self.extent.height)
+            .then_some(part)
+    }
+
+    /// The part once it is large enough to send.
+    fn crop(&self, cx: &App) -> Option<ScreenCrop> {
+        let [x, y, width, height] = self.part(cx)?;
+        crop_in_extent(self.extent, x, y, width, height)
+    }
+
+    fn set(&self, part: [u32; 4], cx: &mut App) {
+        for (field, value) in self.fields.iter().zip(part) {
+            field.update(cx, |field, cx| field.set(value.to_string(), cx));
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +137,25 @@ struct ReviewTicket {
     revision: u64,
 }
 
+impl LiveMeeting {
+    /// The question went out with its picture, so its words leave the field
+    /// as typed ones do. Words that were changed since are the next question.
+    fn screen_question_sent(
+        &mut self,
+        question: String,
+        refusals: u64,
+        cx: &mut Context<SetupWindow>,
+    ) {
+        let Some(field) = self.question.as_ref().map(|composer| &composer.input) else {
+            return;
+        };
+        if field.read(cx).question_to_send() == Some(&question) {
+            field.update(cx, |field, cx| field.set(String::new(), cx));
+            self.view.typed(question, refusals);
+        }
+    }
+}
+
 impl ReviewTicket {
     fn new(live: &LiveMeeting) -> Self {
         Self {
@@ -105,6 +176,15 @@ impl ReviewTicket {
 }
 
 impl ScreenControls {
+    /// The page that asks what to look at.
+    #[cfg(test)]
+    pub(super) fn reviewing() -> Self {
+        Self {
+            panel: ScreenPanel::Review(ReviewAction::Question),
+            ..Self::default()
+        }
+    }
+
     fn review(&self) -> Option<ReviewAction> {
         match self.panel {
             ScreenPanel::Review(action) => Some(action),
@@ -136,8 +216,36 @@ impl ScreenControls {
         self.panel == ScreenPanel::Automatic
     }
 
-    pub(super) fn blocks_questions(&self) -> bool {
-        self.review().is_some() || self.picking
+    /// Whether a page about the screen holds back every other question. A
+    /// page that a paused meeting does not show holds back nothing.
+    pub(super) fn blocks_questions(&self, phase: SessionPhase) -> bool {
+        self.on_page(phase) || self.picking
+    }
+
+    /// Whether the meeting shows a page about the screen. A paused meeting
+    /// keeps it but shows the answer.
+    pub(super) fn on_page(&self, phase: SessionPhase) -> bool {
+        self.review().is_some() && active(phase)
+    }
+
+    /// Whether the meeting has something to say about the screen outside the
+    /// pages of the review.
+    pub(super) fn speaks(&self) -> bool {
+        self.automatic() || self.picking || self.review().is_some() || self.ended.is_some()
+    }
+
+    /// Hiding Freely ends screen context, and the meeting says so once it is
+    /// back.
+    pub(super) fn retire_for_display_share(&mut self) -> Option<Arc<RenderImage>> {
+        let ended = self.automatic().then_some(Ended::Hidden).or(self.ended);
+        let image = self.retire();
+        self.ended = ended;
+        image
+    }
+
+    /// The next page starts at its top.
+    fn turn_page(&self) {
+        self.place.turn();
     }
 
     fn accepts_approval(&self, revision: u64, reviewed: VisualSnapshotId) -> bool {
@@ -162,6 +270,8 @@ impl ScreenControls {
         self.source_label = None;
         self.region = None;
         self.notice = None;
+        self.ended = None;
+        self.turn_page();
         self.preview.take().map(|preview| preview.image)
     }
 
@@ -171,6 +281,16 @@ impl ScreenControls {
         if let Some(action) = review {
             self.panel = ScreenPanel::Review(action.without_automatic());
         }
+        image
+    }
+
+    /// The source can't be used any more. A review says so, and automatic
+    /// screen context says why it ended.
+    fn lose_source(&mut self, (notice, ended): (Notice, Ended)) -> Option<Arc<RenderImage>> {
+        let ended = self.automatic().then_some(ended);
+        let image = self.clear_source_for_review();
+        self.notice = Some(notice);
+        self.ended = ended;
         image
     }
 
@@ -192,22 +312,26 @@ impl ScreenControls {
         if self.source.is_none() {
             return;
         }
-        let notice = if !active(phase)
-            || (self.automatic() && !meeting.automatic_screen_is_active())
+        // The window is still there after a pause, only the picture is old.
+        let lost = if !active(phase) {
+            (Notice::Stale, Ended::Paused)
+        } else if (self.automatic() && !meeting.automatic_screen_is_active())
             || meeting.screen.refresh_source_availability().is_err()
         {
-            Some(Notice::SourceLost)
+            (Notice::SourceLost, Ended::SourceLost)
         } else if meeting.screen.expire_preview() {
-            Some(Notice::Stale)
+            (Notice::Stale, Ended::SourceLost)
         } else {
-            None
+            return;
         };
-        if let Some(notice) = notice {
+        if self.preview.is_some() && active(phase) {
+            // Nobody approved this picture, so no answer rests on it.
+            meeting.review_screen(runtime);
+        } else {
             meeting.revoke_screen(runtime);
-            if let Some(image) = self.clear_source_for_review() {
-                let _ = window.drop_image(image);
-            }
-            self.notice = Some(notice);
+        }
+        if let Some(image) = self.lose_source(lost) {
+            let _ = window.drop_image(image);
         }
     }
 }
@@ -231,24 +355,76 @@ impl SetupWindow {
                 && !live.confirm_end
                 && live.screen_control.panel == ScreenPanel::Closed
             {
+                live.leave_pages();
                 live.screen_control.panel = ScreenPanel::Review(ReviewAction::Question);
+                live.screen_control.ended = None;
+                live.screen_control.turn_page();
                 cx.notify();
             }
         }
     }
 
+    /// Escape and Back go one step back: from a part or the question about
+    /// automatic screen context to the picture, and from there to the
+    /// meeting.
     pub(super) fn close_screen_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let step = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.meeting.as_ref())
+            .map(|live| &live.screen_control)
+            .is_some_and(|state| {
+                state.preview.is_some()
+                    && (state.region.is_some() || state.review() == Some(ReviewAction::Automatic))
+            });
+        if step {
+            self.back_to_screen_preview(cx);
+        } else {
+            self.end_screen_context(window, cx);
+        }
+    }
+
+    /// A page about the screen that leaves the panel with the meeting's page
+    /// closes, so that it holds nothing back unseen. A question that is on
+    /// its way goes on.
+    pub(super) fn leave_screen_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.meeting.as_ref())
+            .map(|live| &live.screen_control)
+            .is_some_and(|state| state.review().is_some() && state.pending_approval.is_none());
+        if open {
+            self.end_screen_context(window, cx);
+        }
+    }
+
+    /// Leaves the screen alone: the picture under review is given up, and
+    /// automatic screen context is off. Finished answers to questions about
+    /// approved pictures stay.
+    pub(super) fn end_screen_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(desktop) = self.desktop.as_mut() else {
             return;
         };
         let Some(live) = desktop.meeting.as_mut() else {
             return;
         };
-        live.meeting.revoke_screen(&desktop.runtime);
+        live.meeting.review_screen(&desktop.runtime);
         if let Some(image) = live.screen_control.retire() {
             let _ = window.drop_image(image);
         }
         cx.notify();
+    }
+
+    fn dismiss_screen_message(&mut self, cx: &mut Context<Self>) {
+        if let Some(live) = self
+            .desktop
+            .as_mut()
+            .and_then(|desktop| desktop.meeting.as_mut())
+        {
+            live.screen_control.ended = None;
+            cx.notify();
+        }
     }
 
     fn edit_screen_region(&mut self, cx: &mut Context<Self>) {
@@ -267,11 +443,12 @@ impl SetupWindow {
         else {
             return;
         };
-        let defaults = [0, 0, extent.width, extent.height];
         state.region = Some(RegionFields {
             extent,
-            fields: defaults.map(|value| cx.new(|cx| TextField::endpoint(value.to_string(), cx))),
+            fields: picture::first_part(extent)
+                .map(|value| cx.new(|cx| TextField::endpoint(value.to_string(), cx))),
         });
+        state.turn_page();
         state.notice = None;
         cx.notify();
     }
@@ -288,17 +465,7 @@ impl SetupWindow {
         let Some(region) = &state.region else {
             return;
         };
-        let [x, y, width, height] = region
-            .fields
-            .each_ref()
-            .map(|field| field.read(cx).value().trim().parse::<u32>().ok());
-        let crop = match [x, y, width, height] {
-            [Some(x), Some(y), Some(width), Some(height)] => {
-                crop_in_extent(region.extent, x, y, width, height)
-            }
-            _ => None,
-        };
-        let Some(crop) = crop else {
+        let Some(crop) = region.crop(cx) else {
             state.notice = Some(Notice::Region);
             cx.notify();
             return;
@@ -316,6 +483,7 @@ impl SetupWindow {
             state.region = None;
             state.reset_review_action();
             state.notice = None;
+            state.turn_page();
             cx.notify();
         }
     }
@@ -334,6 +502,7 @@ impl SetupWindow {
             {
                 state.panel = ScreenPanel::Review(ReviewAction::Automatic);
                 state.notice = None;
+                state.turn_page();
                 cx.notify();
             }
         }
@@ -371,6 +540,7 @@ impl SetupWindow {
         }) else {
             return;
         };
+        let mut asked = None;
         let approval = match action {
             ReviewAction::Question => {
                 let Some(question) = live
@@ -382,6 +552,7 @@ impl SetupWindow {
                     cx.notify();
                     return;
                 };
+                asked = Some(question.to_owned());
                 ScreenApproval::Question(question)
             }
             ReviewAction::Retry(generation) => ScreenApproval::Retry(generation),
@@ -394,8 +565,21 @@ impl SetupWindow {
             &desktop.runtime,
         );
         state.forget_preview(window);
+        // A sent screen question is an explicit request: the answer card
+        // names it and comes into view.
+        let refusals = live.status.refusal_revision;
+        let asked = asked.filter(|_| result.is_ok());
+        if let Some(question) = asked.clone() {
+            live.note_request(super::meeting_layout::AnswerRequest::Screen(question));
+        }
+        let state = &mut live.screen_control;
         match result {
-            Ok(None) => state.approved(action),
+            Ok(None) => {
+                state.approved(action);
+                if let Some(question) = asked {
+                    live.screen_question_sent(question, refusals, cx);
+                }
+            }
             Ok(Some(reply)) => {
                 state.pending_approval = Some(reviewed);
                 state.panel = ScreenPanel::Review(action);
@@ -411,6 +595,11 @@ impl SetupWindow {
                     };
                     let _ = handle.update(cx, |_, window, cx| {
                         let _ = this.update(cx, |this, cx| {
+                            if let Some(question) = asked {
+                                this.settle_screen_question(
+                                    &ticket, question, refusals, accepted, cx,
+                                );
+                            }
                             this.finish_screen_approval(
                                 ticket, reviewed, action, accepted, window, cx,
                             );
@@ -437,6 +626,31 @@ impl SetupWindow {
         cx.notify();
     }
 
+    /// The meeting took the question about a picture, or never asked it. Both
+    /// hold even when its review was closed or replaced in the meantime.
+    fn settle_screen_question(
+        &mut self,
+        ticket: &ReviewTicket,
+        question: String,
+        refusals: u64,
+        accepted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let meeting = self
+            .desktop
+            .as_mut()
+            .and_then(|desktop| desktop.meeting.as_mut());
+        let Some(live) = meeting.filter(|live| ticket.owns(live)) else {
+            return;
+        };
+        if accepted {
+            live.screen_question_sent(question, refusals, cx);
+        } else {
+            live.view.screen_question_dropped();
+        }
+        cx.notify();
+    }
+
     fn finish_screen_approval(
         &mut self,
         ticket: ReviewTicket,
@@ -450,14 +664,15 @@ impl SetupWindow {
         let Some(desktop) = self.desktop.as_mut() else {
             return;
         };
-        let Some(live) = desktop.meeting.as_mut().filter(|live| {
-            ticket.owns(live)
-                && live
-                    .screen_control
-                    .accepts_approval(ticket.revision, reviewed)
-        }) else {
+        let Some(live) = desktop.meeting.as_mut().filter(|live| ticket.owns(live)) else {
             return;
         };
+        if !live
+            .screen_control
+            .accepts_approval(ticket.revision, reviewed)
+        {
+            return;
+        }
         let state = &mut live.screen_control;
         let may_finish = visible && !live.confirm_end && active(live.status.phase);
         if accepted
@@ -486,8 +701,8 @@ fn crop_in_extent(
     width: u32,
     height: u32,
 ) -> Option<ScreenCrop> {
-    (width >= 8
-        && height >= 8
+    (width >= picture::LEAST
+        && height >= picture::LEAST
         && x.checked_add(width)? <= extent.width
         && y.checked_add(height)? <= extent.height)
         .then_some(ScreenCrop {
@@ -501,8 +716,11 @@ fn crop_in_extent(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
+    /// Asks about the screen. Windows shows its list at once.
     Open,
     Close,
+    /// Closes the message that automatic screen context ended.
+    Dismiss,
     Choose,
     Edit(VisualSnapshotId),
     Region(VisualSnapshotId),
@@ -548,8 +766,19 @@ impl Action {
             }
         }
         match self {
-            Self::Open => view.open_screen_context(cx),
-            Self::Close => view.close_screen_context(window, cx),
+            Self::Open => {
+                let closed = view
+                    .desktop
+                    .as_ref()
+                    .and_then(|desktop| desktop.meeting.as_ref())
+                    .is_some_and(|live| live.screen_control.panel == ScreenPanel::Closed);
+                view.open_screen_context(cx);
+                if closed {
+                    view.choose_screen_source(window, cx);
+                }
+            }
+            Self::Close => view.end_screen_context(window, cx),
+            Self::Dismiss => view.dismiss_screen_message(cx),
             Self::Choose => view.choose_screen_source(window, cx),
             Self::Approve(reviewed, action) => {
                 view.apply_screen_approval(reviewed, action, window, cx)
@@ -603,12 +832,29 @@ mod tests {
             ..ScreenControls::default()
         };
         let _ = state.clear_source_for_review();
-        assert!(state.blocks_questions());
+        assert!(state.blocks_questions(SessionPhase::Running));
         assert_eq!(state.review(), Some(ReviewAction::Retry(generation)));
 
         let _ = state.retire();
-        assert!(!state.blocks_questions());
+        assert!(!state.blocks_questions(SessionPhase::Running));
         assert_eq!(state.panel, ScreenPanel::Closed);
+    }
+
+    #[test]
+    fn a_page_that_a_paused_meeting_does_not_show_holds_nothing_back() {
+        let mut state = ScreenControls {
+            panel: ScreenPanel::Review(ReviewAction::Question),
+            ..ScreenControls::default()
+        };
+        assert!(state.on_page(SessionPhase::Running));
+        assert!(state.blocks_questions(SessionPhase::Recovering));
+        for phase in [SessionPhase::Paused, SessionPhase::Idle] {
+            assert!(!state.on_page(phase));
+            assert!(!state.blocks_questions(phase));
+        }
+        // The list of windows is on the screen whatever the meeting does.
+        state.picking = true;
+        assert!(state.blocks_questions(SessionPhase::Paused));
     }
 
     #[test]
@@ -623,7 +869,7 @@ mod tests {
         assert_ne!(state.revision, revision);
         assert_eq!(state.panel, ScreenPanel::Closed);
         assert!(state.picking());
-        assert!(state.blocks_questions());
+        assert!(state.blocks_questions(SessionPhase::Running));
     }
 
     #[test]
@@ -637,9 +883,53 @@ mod tests {
         assert!(!state.automatic());
         state.approved(ReviewAction::Automatic);
         assert!(state.automatic());
-        assert!(!state.blocks_questions());
+        assert!(!state.blocks_questions(SessionPhase::Running));
         let _ = state.retire();
         assert!(!state.automatic());
+    }
+
+    #[test]
+    fn a_lost_source_is_said_where_it_was_used() {
+        let state = |panel| ScreenControls {
+            panel,
+            ..ScreenControls::default()
+        };
+        let paused = (Notice::Stale, Ended::Paused);
+        let mut automatic = state(ScreenPanel::Automatic);
+        let _ = automatic.lose_source(paused);
+        assert!(!automatic.automatic());
+        assert!(!automatic.on_page(SessionPhase::Running));
+        assert_eq!(automatic.ended, Some(Ended::Paused));
+
+        // Nothing was sent from a review, so nothing ended either.
+        let mut review = state(ScreenPanel::Review(ReviewAction::Automatic));
+        let _ = review.lose_source(paused);
+        assert_eq!(review.review(), Some(ReviewAction::Question));
+        assert!(matches!(review.notice, Some(Notice::Stale)));
+        assert_eq!(review.ended, None);
+    }
+
+    #[test]
+    fn automatic_context_that_hiding_ended_is_said_once_freely_is_back() {
+        let mut state = ScreenControls {
+            panel: ScreenPanel::Automatic,
+            ..ScreenControls::default()
+        };
+        let _ = state.retire_for_display_share();
+        assert!(!state.automatic());
+        assert!(!state.blocks_questions(SessionPhase::Running));
+        assert_eq!(state.ended, Some(Ended::Hidden));
+        assert!(state.speaks());
+        // Hidden again before it was read.
+        let _ = state.retire_for_display_share();
+        assert_eq!(state.ended, Some(Ended::Hidden));
+        let _ = state.retire();
+        assert!(!state.speaks());
+
+        // A review that hiding closed never sent anything.
+        state.panel = ScreenPanel::Review(ReviewAction::Automatic);
+        let _ = state.retire_for_display_share();
+        assert!(!state.speaks());
     }
 
     #[test]

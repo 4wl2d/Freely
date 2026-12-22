@@ -92,7 +92,7 @@ class MacQaIsolation(unittest.TestCase):
 
     def test_upgrade_stages_only_signed_bundles_and_a_synthetic_profile(self):
         old = self.root / "previous/Freely.app"
-        for app, version in ((old, "1.0.0"), (self.app, "1.1.1")):
+        for app, version in ((old, "1.0.0"), (self.app, "1.2.0")):
             executable = app / "Contents/MacOS/Freely"
             executable.parent.mkdir(parents=True)
             executable.write_text(version)
@@ -264,6 +264,25 @@ class MacQaAcceptance(unittest.TestCase):
         self.assertEqual([call.args for call in probe.call_args_list],
                          [("scroll-up", 380, 348), ("press", 120, "freely-quick-hint")])
         self.assertEqual(run.events[0]["stage"], "scroll-to-meeting-controls")
+
+    def test_press_waits_for_a_dimmed_control_to_become_enabled(self):
+        run = journey.Journey({})
+        run.panel = 120
+        row = {"id": "freely-local-speech-variant-1"}
+        states = [{}, {row["id"]: dict(row, enabled=False)}, {row["id"]: dict(row, enabled=False)},
+                  {}, {row["id"]: dict(row, enabled=True)}]
+        with (patch.object(run, "controls", side_effect=states),
+              patch.object(journey, "probe") as probe, patch.object(journey.time, "sleep"),
+              contextlib.redirect_stdout(io.StringIO())):
+            run.press("local-speech-variant-1")
+        probe.assert_called_once_with("press", 120, row["id"])
+        disabled = {row["id"]: dict(row, enabled=False)}
+        with (patch.object(run, "controls", return_value=disabled),
+              patch.object(journey, "probe") as probe, patch.object(journey.time, "sleep"),
+              patch.object(journey.time, "monotonic", side_effect=[0, 0, 0, 13])):
+            with self.assertRaisesRegex(TimeoutError, "Disabled action: local-speech-variant-1"):
+                run.press("local-speech-variant-1")
+        probe.assert_not_called()
 
     def test_transcription_must_advance_even_if_an_old_line_expires(self):
         before = dict(transcript_segments=10, latest_final_start_seconds=540, audio_seconds=90)

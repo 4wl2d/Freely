@@ -9,6 +9,17 @@ use std::fs;
 use tempfile::TempDir;
 
 #[test]
+fn new_and_upgraded_panels_share_the_default_without_rewriting_existing_choices() {
+    let mut settings = DesktopSettings::default();
+    assert_eq!(settings.preferences.overlay.opacity, 0.76);
+    for (saved, displayed) in [(0.94, 0.76), (0.85, 0.85), (1., 1.), (0.42, 0.42)] {
+        settings.preferences.overlay.opacity = saved;
+        assert_eq!(settings.panel_opacity(), displayed);
+        assert_eq!(settings.preferences.overlay.opacity, saved);
+    }
+}
+
+#[test]
 fn desktop_text_size_is_optional_on_disk_and_rejects_invalid_values() {
     let root = TempDir::new().unwrap();
     let store = DesktopSettingsStore::new(root.path());

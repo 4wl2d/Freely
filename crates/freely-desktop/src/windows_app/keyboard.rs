@@ -9,6 +9,8 @@ pub(super) fn command_key(key: &str) -> &str {
         "л" | "Л" => "k",
         "х" | "Х" => "[",
         "б" | "Б" => ",",
+        "я" | "Я" => "z",
+        "н" | "Н" => "y",
         _ => key,
     }
 }
@@ -27,12 +29,14 @@ mod tests {
             ("л", "Л", "k"),
             ("х", "Х", "["),
             ("б", "Б", ","),
+            ("я", "Я", "z"),
+            ("н", "Н", "y"),
         ] {
             assert_eq!(command_key(lower), key);
             assert_eq!(command_key(upper), key);
             assert_eq!(command_key(key), key);
         }
-        assert_eq!(command_key("я"), "я");
+        assert_eq!(command_key("ж"), "ж");
         assert_eq!(command_key("enter"), "enter");
     }
 }
