@@ -47,7 +47,7 @@ libc = "0.2"
 zeroize = "1.9"
 
 # Platform & UI
-gpui = "0.2.2"
+gpui = "0.3.0"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray"] }
 objc2 = "0.6"
 objc2-foundation = "0.3"
