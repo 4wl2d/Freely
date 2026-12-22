@@ -2099,7 +2099,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-security",
  "parking_lot",
- "png 0.17.16",
+ "png 0.18.1",
  "rand 0.10.4",
  "reqwest",
  "serde",
